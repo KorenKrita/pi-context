@@ -76,8 +76,7 @@ function receiptIdentity(message: AgentMessage): string | undefined {
 }
 
 function isIdealFreeformHandoff(summary: string): boolean {
-  if (!summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER)) return false;
-  return summary.slice(ACM_IDEAL_CONTINUATION_MARKER.length).trim().length > 0;
+  return summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER);
 }
 
 function trustedTravelSummaryDetails(entry: SessionEntry | undefined): TrustedAcmTravelSummaryDetails | undefined {
@@ -252,6 +251,8 @@ interface TrustedContinuationMetadata {
   target?: string;
   targetMode?: string;
   fromOffPath?: boolean;
+  deferredFold?: boolean;
+  preservedTimelines?: string[];
   returnTicket?: string;
 }
 
@@ -289,6 +290,10 @@ function trustedContinuationQueues(
       ...(typeof details.target === "string" && details.target.length > 0 ? { target: details.target } : {}),
       ...(typeof details.targetMode === "string" && details.targetMode.length > 0 ? { targetMode: details.targetMode } : {}),
       ...(details.fromOffPath === true ? { fromOffPath: true } : {}),
+      ...(details.deferredFold === true ? { deferredFold: true } : {}),
+      ...(Array.isArray(details.preservedTimelines) && details.preservedTimelines.length > 0
+        ? { preservedTimelines: details.preservedTimelines.filter((s): s is string => typeof s === "string" && s.length > 0).slice(0, 3) }
+        : {}),
       ...(typeof details.backupCurrentHeadAs === "string" && details.backupCurrentHeadAs.length > 0
         ? { returnTicket: details.backupCurrentHeadAs }
         : {}),
@@ -322,15 +327,23 @@ function projectContinuation(message: AgentMessage, metadata: TrustedContinuatio
   if (message.role !== "branchSummary" || typeof message.summary !== "string") return message;
   if (message.summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER)) {
     const summaryText = message.summary.slice(ACM_IDEAL_CONTINUATION_MARKER.length).replace(/^\n/, "");
-    const headerLine = metadata.fromOffPath
-      ? "Arrived at a preserved timeline with new insight grafted below. Resume seamlessly from this restored context without repeating the archived side investigation."
-      : metadata.targetMode === "turn"
-        ? "Folded earlier exploration in this turn back to the active user request above. Continue directly from your handoff below without repeating folded steps."
-        : "Travel completed. Earlier requests visible above are historical context — do not repeat them unless your handoff below continues them.";
+    const hasBody = summaryText.trim().length > 0;
+    const headerLine = metadata.deferredFold
+      ? "Folded earlier exploration from the preceding turn; the final reply delivered to the user follows below."
+      : metadata.fromOffPath
+        ? (hasBody
+          ? "Arrived at a preserved timeline with new insight grafted below. Resume seamlessly from this restored context without repeating the archived side investigation."
+          : "Arrived at a preserved timeline. Resume seamlessly from this restored context.")
+        : metadata.targetMode === "turn"
+          ? "Folded earlier exploration in this turn back to the active user request above. Continue directly from your handoff below without repeating folded steps."
+          : "Travel completed. Earlier requests visible above are historical context — do not repeat them unless your handoff below continues them.";
     const locationLine = metadata.target
       ? metadata.fromOffPath
         ? `Restored timeline '${metadata.target}'. The branch you traveled from stays archived in the session tree${metadata.returnTicket ? ` (return ticket: '${metadata.returnTicket}')` : ""}.`
         : `Folded back to '${metadata.target}'. Replaced history stays in the session tree${metadata.returnTicket ? ` (return ticket: '${metadata.returnTicket}')` : ""}.`
+      : null;
+    const timelineIndexLine = metadata.preservedTimelines && metadata.preservedTimelines.length > 0
+      ? `Preserved timelines: ${metadata.preservedTimelines.map((t) => `'${t}'`).join(", ")} (pass "back" or a name to acm_travel to leap there).`
       : null;
     return {
       role: "custom",
@@ -339,11 +352,11 @@ function projectContinuation(message: AgentMessage, metadata: TrustedContinuatio
         "[ACM CONTINUATION]",
         headerLine,
         ...(locationLine ? [locationLine] : []),
+        ...(timelineIndexLine ? [timelineIndexLine] : []),
         ...(metadata.currentUserTurnOpen ? [
           "The current user turn is still open; continue until you deliver the answer to the user.",
         ] : []),
-        "",
-        summaryText,
+        ...(hasBody ? ["", summaryText] : []),
       ].join("\n"),
       display: false,
       details: { kind: "acm-continuation", version: 2, fromId: message.fromId },
