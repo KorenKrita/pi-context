@@ -70,7 +70,7 @@ export function buildPreservedStack(entries: readonly SessionEntry[], labelMaps:
 }
 
 export function deriveReturnTicket(hint: string, isTaken: (name: string) => boolean): string {
-  const slug = hint.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "branch";
+  const slug = hint.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "") || "branch";
   const base = `archive-${slug}`;
   if (!isTaken(base) && !isReservedName(base)) return base;
   for (let n = 2; n < 10_000; n++) {
