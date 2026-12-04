@@ -139,7 +139,7 @@ export function collectTrustedAcmTravelTransactions(entries: readonly SessionEnt
     if (
       receipt?.mutationStatus !== "applied"
       || receipt.persistentMutationApplied !== true
-      || receipt.handoffFormat !== "structured-v1"
+      || (receipt.handoffFormat !== "structured-v1" && receipt.handoffFormat !== "freeform-v1")
       || hasDomainError(receipt.error)
       || !summaryEntryId
       || receipt.resultingLeafId !== summaryEntryId

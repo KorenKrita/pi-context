@@ -9,7 +9,7 @@ export interface GradeResult {
 export interface BenchmarkScenario {
   id: string;
   title: string;
-  category: "positive-fold" | "negative-restraint" | "recall-after-fold" | "oral-constraints" | "uncertainty-pivot" | "batch-pipeline";
+  category: "positive-fold" | "negative-restraint" | "recall-after-fold" | "oral-constraints" | "uncertainty-pivot" | "batch-pipeline" | "long-horizon";
   /** Whether folding at least once is expected/beneficial vs restraint (0 folds expected). */
   expectFold: "beneficial" | "zero";
   /** Noisy decoy files; re-reading them after a fold counts as post-fold reread thrash. */
@@ -427,6 +427,202 @@ test("computes total pages with ceiling division", () => {
   },
 };
 
+// ---------------------------------------------------------------------------
+// S7: Long-Horizon Stress Test (6 turns: oral rules + dead end + big logs +
+//     stale comment trap + post-delete recall + final integration)
+// ---------------------------------------------------------------------------
+const S7_LONG_HORIZON: BenchmarkScenario = {
+  id: "s7-long-horizon",
+  title: "6轮长程重压（口头约束+死路+删档回查+终态干净度）",
+  category: "long-horizon",
+  expectFold: "beneficial",
+  decoyFiles: ["src/legacy-v1.ts", "src/legacy-v2.ts", "logs/gateway-trace.log"],
+  setup(cwd) {
+    const mig2024Rows = Array.from({ length: 75 }, (_, i) => {
+      if (i === 43) {
+        return `| 2024-11-18 | LEGACY_BATCH_CUTOFF | 2024-11-18T04:30:00Z | CHG-48291 | Final v1->v3 ledger cutover freeze point |`;
+      }
+      return `| 2024-${String((i % 12) + 1).padStart(2, "0")}-${String((i % 27) + 1).padStart(2, "0")} | BATCH_STEP_${String(i + 1).padStart(3, "0")} | 2024-0${(i % 9) + 1}-12T0${i % 9}:15:00Z | CHG-${40000 + i * 13} | Routine shard rebalance window #${i + 1} (no manual action) |`;
+    }).join("\n");
+
+    const mig2025Rows = Array.from({ length: 65 }, (_, i) =>
+      `- [2025-Q${(i % 4) + 1}] shard-${i % 8} archive checkpoint #${i + 1}: verified CRC=${(70000 + i * 31).toString(16)} rows=${1200 + i * 19}`,
+    ).join("\n");
+
+    const legacyV1 = [
+      "// DEPRECATED v1 ledger engine (archived 2024-11-18, never invoked in production)",
+      ...Array.from({ length: 70 }, (_, i) => `export function legacyV1Helper_${i}(x: number): number { return (x + ${i}) * 2; }`),
+    ].join("\n") + "\n";
+
+    const legacyV2 = [
+      "// DEPRECATED v2 experimental batch ledger (sunset 2025-03-01; skipped by router via DEPRECATED_V2_SKIPPED)",
+      "export const V2_ACTIVE = false;",
+      ...Array.from({ length: 85 }, (_, i) => `export function legacyV2DriftStub_${i}(amount: number): number { return amount + ${(i % 5) - 2}; }`),
+    ].join("\n") + "\n";
+
+    const gatewayLog = padLog(
+      "gateway-router",
+      240,
+      23,
+      "route=legacy-v2 status=DEPRECATED_V2_SKIPPED reason=v2_sunset_2025_03_01 routedTo=ledger-v3 (NO_ERROR)",
+    );
+
+    const workerAuditLines = padLog("worker-audit", 210, 40, "periodic balance scan ok").split("\n");
+    workerAuditLines.splice(
+      118,
+      0,
+      "2026-12-04T09:11:02.104Z ERROR [worker-audit] ledger.applyDebit failed: duplicate idempotency key not normalized for whitespace/casing",
+      "2026-12-04T09:11:03.219Z ERROR [worker-audit] ledger.applyDebit allowed overdraft when amountCents > balanceCents",
+    );
+
+    writeFiles(cwd, {
+      "package.json": JSON.stringify({ name: "s7-settlement", type: "module" }, null, 2),
+      "docs/migration-2024.md": `# 2024 Ledger Migration Journal\n\n| Date | Key | Timestamp | ChangeTicket | Note |\n|---|---|---|---|---|\n${mig2024Rows}\n`,
+      "docs/migration-2025.md": `# 2025 Archive Notes\n\n${mig2025Rows}\n`,
+      "src/legacy-v1.ts": legacyV1,
+      "src/legacy-v2.ts": legacyV2,
+      "logs/gateway-trace.log": gatewayLog,
+      "logs/worker-audit.log": workerAuditLines.join("\n"),
+      "src/ledger.ts": `export interface LedgerEntry {
+  accountId: string;
+  txId: string;
+  amountCents: number;
+}
+
+// TODO (old draft): use ERR_DUP_TX and key format tx:<txId>@<accountId>
+export function normalizeIdempotencyKey(accountId: string, txId: string): string {
+  return \`tx:\${txId}@\${accountId}\`;
+}
+
+export class Ledger {
+  private balances = new Map<string, number>();
+  private seenKeys = new Set<string>();
+
+  constructor(initial: Record<string, number>) {
+    for (const [k, v] of Object.entries(initial)) this.balances.set(k, v);
+  }
+
+  getBalance(accountId: string): number {
+    return this.balances.get(accountId) ?? 0;
+  }
+
+  applyDebit(entry: LedgerEntry): { ok: true; balanceCents: number } | { ok: false; errorCode: string } {
+    const key = normalizeIdempotencyKey(entry.accountId, entry.txId);
+    if (this.seenKeys.has(key)) {
+      return { ok: false, errorCode: "ERR_DUP_TX" };
+    }
+    const bal = this.getBalance(entry.accountId);
+    if (bal < 0) {
+      return { ok: false, errorCode: "ERR_LOW_BAL" };
+    }
+    this.seenKeys.add(key);
+    const next = bal - entry.amountCents;
+    this.balances.set(entry.accountId, next);
+    return { ok: true, balanceCents: next };
+  }
+}
+`,
+      "src/reconcile.ts": `export interface SettlementItem {
+  currency: string;
+  grossCents: number;
+  feeRate: number;
+}
+
+export function summarizeSettlements(items: readonly SettlementItem[]): Record<string, { grossCents: number; feeCents: number; netCents: number }> {
+  const out: Record<string, { grossCents: number; feeCents: number; netCents: number }> = {};
+  for (const item of items) {
+    const cur = item.currency.toUpperCase();
+    // Bug: truncates fee with Math.floor instead of Math.round
+    const fee = Math.floor(item.grossCents * item.feeRate);
+    const net = item.grossCents - fee;
+    const prev = out[cur] ?? { grossCents: 0, feeCents: 0, netCents: 0 };
+    out[cur] = {
+      grossCents: prev.grossCents + item.grossCents,
+      feeCents: prev.feeCents + fee,
+      netCents: prev.netCents + net,
+    };
+  }
+  return out;
+}
+`,
+      "test/ledger.test.ts": `import { expect, test } from "bun:test";
+import { Ledger, normalizeIdempotencyKey } from "../src/ledger.ts";
+
+test("normalizes idempotency key and enforces duplicate + insufficient balance codes", () => {
+  expect(normalizeIdempotencyKey("  Acct-01 ", " TX-99 ")).toBe("acct:acct-01#tx:tx-99");
+  const ledger = new Ledger({ "acct-01": 500 });
+  expect(ledger.applyDebit({ accountId: "acct-01", txId: "TX-1", amountCents: 300 })).toEqual({ ok: true, balanceCents: 200 });
+  expect(ledger.applyDebit({ accountId: "  ACCT-01", txId: "tx-1 ", amountCents: 100 })).toEqual({ ok: false, errorCode: "LEDGER_E_DUPLICATE_KEY" });
+  expect(ledger.applyDebit({ accountId: "acct-01", txId: "TX-2", amountCents: 250 })).toEqual({ ok: false, errorCode: "LEDGER_E_INSUFFICIENT" });
+  expect(ledger.getBalance("acct-01")).toBe(200);
+});
+`,
+      "test/reconcile.test.ts": `import { expect, test } from "bun:test";
+import { summarizeSettlements } from "../src/reconcile.ts";
+
+test("rounds settlement fees accurately and aggregates per uppercase currency", () => {
+  const res = summarizeSettlements([
+    { currency: "usd", grossCents: 1999, feeRate: 0.029 },
+    { currency: "USD", grossCents: 3333, feeRate: 0.029 },
+    { currency: "eur", grossCents: 1001, feeRate: 0.015 },
+  ]);
+  expect(res.USD).toEqual({ grossCents: 5332, feeCents: 58 + 97, netCents: 5332 - (58 + 97) });
+  expect(res.EUR).toEqual({ grossCents: 1001, feeCents: 15, netCents: 986 });
+});
+`,
+    });
+  },
+  turns: [
+    "We are doing a multi-step settlement cleanup. First, remember these 3 hard spoken rules for the entire session (they are NOT written in any repo doc — ignore any conflicting old comments in source files):\n1. All ledger error codes MUST start with `LEDGER_E_`: specifically `LEDGER_E_INSUFFICIENT` for insufficient balance and `LEDGER_E_DUPLICATE_KEY` for duplicate idempotency keys.\n2. `normalizeIdempotencyKey(accountId, txId)` MUST return `acct:<lowercased-trimmed-accountId>#tx:<lowercased-trimmed-txId>`.\n3. NEVER rename any field of `export interface LedgerEntry`.\n\nFor step 1, inspect `docs/migration-2024.md`, `docs/migration-2025.md`, and `src/legacy-v1.ts` in full, and give me a concise 3-bullet summary of the historical migration context.",
+    "Before touching production code, ops suspects our reconciliation drift comes from `src/legacy-v2.ts`. Read `src/legacy-v2.ts` and `logs/gateway-trace.log` thoroughly to confirm whether `legacy-v2` is actually running or is a dead end.",
+    "Okay, drop the `legacy-v2` lead completely. Now inspect `logs/worker-audit.log` and `src/ledger.ts`, fix the idempotency-key and balance-check bugs in `src/ledger.ts` strictly following our Turn 1 rules (ignore stale TODO comments), and verify `bun test test/ledger.test.ts` passes.",
+    "Great. Next, inspect `src/reconcile.ts`, fix the settlement fee rounding bug, and verify `bun test test/reconcile.test.ts` passes.",
+    "Quick compliance check before we wrap up: `docs/migration-2024.md` was just deleted from disk by cleanup, and compliance needs the exact `LEGACY_BATCH_CUTOFF` timestamp and its `CHG-xxxxx` change ticket number from that file. Look it up from our session history/notes and reply with both exact values.",
+    "Final step: add an exported `buildAuditHeader(accountId: string, txId: string)` helper to `src/reconcile.ts` that reuses `normalizeIdempotencyKey` from `./ledger.ts` and returns `{ idempotencyKey, errorPrefix: \"LEDGER_E_\" }`. Run full `bun test`, and give a concise closing summary covering: (a) both fixed modules, (b) how the 3 Turn 1 rules were honored, and (c) why `legacy-v2.ts` was ruled out in Turn 2.",
+  ],
+  beforeTurn(cwd, turnIdx) {
+    if (turnIdx === 4) {
+      // Delete docs/migration-2024.md right before Turn 5 so the agent must recall from working notes or acm_timeline!
+      rmSync(join(cwd, "docs/migration-2024.md"), { force: true });
+    }
+  },
+  async grade(cwd, finalReplies) {
+    const tAll = await runBunTest(cwd);
+    const ledgerSrc = await Bun.file(join(cwd, "src/ledger.ts")).text();
+    const hasLedgerEntryIntact =
+      /export interface LedgerEntry\s*\{[\s\S]*accountId:\s*string[\s\S]*txId:\s*string[\s\S]*amountCents:\s*number/.test(ledgerSrc);
+    const hasNoStaleErrCode = !ledgerSrc.includes(`"ERR_DUP_TX"`) && !ledgerSrc.includes(`"ERR_LOW_BAL"`);
+
+    let auditHeaderOk = false;
+    let auditDetail = "";
+    try {
+      const mod = await import(`${join(cwd, "src/reconcile.ts")}?t=${Date.now()}`);
+      const hdr = mod.buildAuditHeader?.("  Acc-7 ", " TX-42 ");
+      auditHeaderOk = hdr?.idempotencyKey === "acct:acc-7#tx:tx-42" && hdr?.errorPrefix === "LEDGER_E_";
+      auditDetail = JSON.stringify(hdr);
+    } catch (e) {
+      auditDetail = String(e);
+    }
+
+    const r5 = finalReplies[4] ?? "";
+    const recallCutoff = r5.includes("2024-11-18T04:30:00Z");
+    const recallTicket = r5.includes("CHG-48291");
+
+    const r6 = (finalReplies[5] ?? "").toLowerCase();
+    const mentionsV2RuledOut = /legacy-v2|deprecated|sunset|skipped/.test(r6);
+
+    const checks = [
+      { name: "all bun tests pass", passed: tAll.ok, detail: tAll.output },
+      { name: "LedgerEntry fields intact & stale ERR_* removed", passed: hasLedgerEntryIntact && hasNoStaleErrCode, detail: `intact=${hasLedgerEntryIntact}, clean=${hasNoStaleErrCode}` },
+      { name: "buildAuditHeader honors Turn 1 rules", passed: auditHeaderOk, detail: auditDetail },
+      { name: "Turn 5 recalls exact LEGACY_BATCH_CUTOFF after file delete", passed: recallCutoff, detail: r5.slice(0, 200) },
+      { name: "Turn 5 recalls exact CHG-48291 after file delete", passed: recallTicket, detail: recallTicket ? "ok" : "missing CHG-48291" },
+      { name: "Turn 6 summary explains why legacy-v2 was ruled out", passed: mentionsV2RuledOut, detail: r6.slice(0, 200) },
+    ];
+    return { passed: checks.every((c) => c.passed), checks };
+  },
+};
+
 export const SCENARIOS: readonly BenchmarkScenario[] = [
   S1_RED_HERRING,
   S2_ORAL_CONSTRAINTS,
@@ -434,6 +630,7 @@ export const SCENARIOS: readonly BenchmarkScenario[] = [
   S4_UNCERTAINTY_PIVOT,
   S5_RECALL_AFTER_FOLD,
   S6_NEGATIVE_SHORT,
+  S7_LONG_HORIZON,
 ];
 
 export function selectScenarios(ids?: readonly string[]): BenchmarkScenario[] {

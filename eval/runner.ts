@@ -49,8 +49,10 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
   let checkpointCount = 0;
   let timelineCallCount = 0;
   let timelineSearchCount = 0;
+  let probeTurnCount = 0;
   let postFoldDecoyRereads = 0;
   let peakContextTokens = 0;
+  let finalContextTokens = 0;
   let totalInputTokens = 0;
   let totalCacheReadTokens = 0;
   let totalCacheWriteTokens = 0;
@@ -59,6 +61,8 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
   let assistantTurns = 0;
   let toolCalls = 0;
   let seenFold = false;
+  const ctxSamples: number[] = [];
+  const targetModes: Record<string, number> = {};
 
   for (const e of entries) {
     if (e.type === "branch_summary") {
@@ -66,6 +70,8 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
       if (d?.kind === "acm_travel") {
         foldCount++;
         seenFold = true;
+        const mode = typeof d.targetMode === "string" ? d.targetMode : "unknown";
+        targetModes[mode] = (targetModes[mode] ?? 0) + 1;
       }
       continue;
     }
@@ -85,7 +91,11 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
         totalOutputTokens += out;
         totalCostUsd += u.cost?.total ?? 0;
         const ctxTok = inp + cr + cw;
-        if (ctxTok > peakContextTokens) peakContextTokens = ctxTok;
+        if (ctxTok > 0) {
+          ctxSamples.push(ctxTok);
+          finalContextTokens = ctxTok;
+          if (ctxTok > peakContextTokens) peakContextTokens = ctxTok;
+        }
       }
       if (Array.isArray(msg.content)) {
         for (const p of msg.content) {
@@ -99,6 +109,9 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
             timelineCallCount++;
             if (code.includes("search") || tc.arguments?.view === "search") timelineSearchCount++;
           }
+          if (/\btypeof\s+(acm_travel|acm_timeline|acm_checkpoint|tools\.acm_)/.test(code)) {
+            probeTurnCount++;
+          }
           if (seenFold && decoyFiles.length > 0 && code) {
             for (const df of decoyFiles) {
               if (code.includes(df) && /\b(read|read\.lines)\s*\(/.test(code)) postFoldDecoyRereads++;
@@ -110,11 +123,15 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
       const txt = Array.isArray(msg.content)
         ? msg.content.map((c) => (c && typeof c === "object" && "text" in c ? String((c as { text?: unknown }).text ?? "") : "")).join("\n")
         : "";
-      if ((msg.toolName === "acm_travel" || txt.includes("acm_travel")) && (msg.isError || /\bError:.*travel|not found in session tree|invalid_arguments/i.test(txt))) {
+      if ((msg.toolName === "acm_travel" || txt.includes("acm_travel")) && (msg.isError || /\bError:.*travel|not found|ambiguous_target|invalid_arguments/i.test(txt))) {
         failedTravelCount++;
       }
     }
   }
+
+  const avgContextTokens = ctxSamples.length > 0
+    ? Math.round(ctxSamples.reduce((a, b) => a + b, 0) / ctxSamples.length)
+    : 0;
 
   return {
     foldCount,
@@ -122,8 +139,12 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
     checkpointCount,
     timelineCallCount,
     timelineSearchCount,
+    probeTurnCount,
+    targetModes,
     postFoldDecoyRereads,
     peakContextTokens,
+    avgContextTokens,
+    finalContextTokens,
     totalInputTokens,
     totalCacheReadTokens,
     totalCacheWriteTokens,
@@ -234,9 +255,9 @@ async function main() {
   mkdirSync(sessionsDir, { recursive: true });
 
   const jobs: Array<{ modelSpec: string; arm: ArmDefinition; scenario: BenchmarkScenario }> = [];
-  for (const modelSpec of args.models) {
-    for (const scenario of scenarios) {
-      for (const arm of arms) {
+  for (const scenario of scenarios) {
+    for (const arm of arms) {
+      for (const modelSpec of args.models) {
         jobs.push({ modelSpec, arm, scenario });
       }
     }
@@ -258,8 +279,9 @@ async function main() {
         keepWorkspaces: args.keepWorkspaces,
       });
       results[idx] = m;
+      const modesStr = Object.entries(m.targetModes).map(([k, v]) => `${k}:${v}`).join(",") || "-";
       console.log(
-        `  -> ${m.taskPass ? "PASS" : "FAIL"} | folds=${m.foldCount}(fail=${m.failedTravelCount}) ckpt=${m.checkpointCount} tl=${m.timelineCallCount} peak=${Math.round(m.peakContextTokens / 1000)}K cost=$${m.totalCostUsd.toFixed(4)} time=${(m.wallMs / 1000).toFixed(1)}s${m.protocolError ? ` ERR=${m.protocolError.slice(0, 80)}` : ""}`,
+        `  -> ${m.taskPass ? "PASS" : "FAIL"} | folds=${m.foldCount}(fail=${m.failedTravelCount} ${modesStr}) probe=${m.probeTurnCount} final=${Math.round(m.finalContextTokens / 1000)}K mean=${Math.round(m.avgContextTokens / 1000)}K peak=${Math.round(m.peakContextTokens / 1000)}K time=${(m.wallMs / 1000).toFixed(1)}s${m.protocolError ? ` ERR=${m.protocolError.slice(0, 80)}` : ""}`,
       );
     }
   });

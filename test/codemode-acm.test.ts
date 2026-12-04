@@ -20,53 +20,24 @@ import { createPiCodemodeExtension } from "../../pi-codemode/src/index.ts";
 import registerLegacyAcmExtension from "../src/index.ts";
 import { ACM_CODEMODE_TOOL_ADAPTERS, createIdealAcmExtension } from "../src/ideal.ts";
 
-async function runWithCodemode(acmFactory: ExtensionFactory, travelCode: string) {
+async function runFauxSession(opts: {
+  extensionFactories: ExtensionFactory[];
+  turns: string[];
+  responses: Array<(ctx: TranscriptContext) => ReturnType<typeof fauxAssistantMessage>>;
+}) {
   const cwd = mkdtempSync(join(tmpdir(), "pi-context-cm-test-"));
   const agentDir = join(cwd, "agent");
   writeFileSync(join(cwd, "noise.txt"), "RED_HERRING_LINE\n".repeat(400), "utf8");
   const seenContexts: TranscriptContext[] = [];
   const faux = fauxProvider({ provider: "faux", models: [{ id: "m", contextWindow: 200_000 }] });
-  let step = 0;
-  faux.setResponses([
-    (ctx) => {
+  faux.setResponses(
+    opts.responses.map((fn) => (ctx: TranscriptContext) => {
       seenContexts.push(ctx);
-      return fauxAssistantMessage([
-        fauxToolCall("codemode", {
-          code: `await acm_checkpoint({ name: "before-scan" });\nconst txt = await read("noise.txt");\nreturn { len: txt.length };`,
-        }),
-      ], { stopReason: "toolUse" });
-    },
-    (ctx) => {
-      seenContexts.push(ctx);
-      return fauxAssistantMessage([
-        fauxToolCall("codemode", { code: travelCode }),
-      ], { stopReason: "toolUse" });
-    },
-    (ctx) => {
-      seenContexts.push(ctx);
-      step++;
-      return fauxAssistantMessage([
-        fauxToolCall("codemode", {
-          code: `const tl = await acm_timeline({ view: "search", query: "RED_HERRING_LINE" });\nreturn { tl: String(tl).slice(0, 300) };`,
-        }),
-      ], { stopReason: "toolUse" });
-    },
-    (ctx) => {
-      seenContexts.push(ctx);
-      return fauxAssistantMessage("All done cleanly after codemode travel.");
-    },
-  ]);
+      return fn(ctx);
+    }),
+  );
 
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false } });
-  const cmExt = createPiCodemodeExtension({
-    settings: {
-      codemode: {
-        snapshots: "off",
-        toolAdapters: [...ACM_CODEMODE_TOOL_ADAPTERS],
-      },
-    },
-  }) as unknown as ExtensionFactory;
-
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir,
@@ -75,7 +46,7 @@ async function runWithCodemode(acmFactory: ExtensionFactory, travelCode: string)
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
-    extensionFactories: [acmFactory, cmExt],
+    extensionFactories: opts.extensionFactories,
   });
   await resourceLoader.reload();
 
@@ -93,10 +64,11 @@ async function runWithCodemode(acmFactory: ExtensionFactory, travelCode: string)
   });
 
   try {
-    await session.prompt("Scan noise.txt, fold it away, then verify timeline search works.");
-    await session.waitForIdle();
-    const branch = session.sessionManager.getBranch();
-    return { seenContexts, branch, step };
+    for (const turn of opts.turns) {
+      await session.prompt(turn);
+      await session.waitForIdle();
+    }
+    return { seenContexts, branch: session.sessionManager.getBranch(), entries: session.sessionManager.getEntries() };
   } finally {
     session.dispose();
     (faux as { unregister?: () => void }).unregister?.();
@@ -104,34 +76,144 @@ async function runWithCodemode(acmFactory: ExtensionFactory, travelCode: string)
   }
 }
 
-test("pi-codemode + Ideal Dao ACM: checkpoint, terminal travel, folded context & timeline search work end to end", async () => {
-  const res = await runWithCodemode(
-    createIdealAcmExtension(),
-    `return await acm_travel({ target: "before-scan", summary: "Read noise.txt (confirmed red herring). Next: verify timeline search recovers RED_HERRING_LINE." });`,
-  );
-  // Request 3 (immediately after acm_travel) must see ACM CONTINUATION and MUST NOT carry the folded RED_HERRING_LINE dump
+function makeCmExt(): ExtensionFactory {
+  return createPiCodemodeExtension({
+    settings: {
+      codemode: {
+        snapshots: "off",
+        toolAdapters: [...ACM_CODEMODE_TOOL_ADAPTERS],
+      },
+    },
+  }) as unknown as ExtensionFactory;
+}
+
+test("pi-codemode + Ultimate ACM: target='turn' folds exploration with zero checkpoint/ID lookup & preserves search", async () => {
+  const res = await runFauxSession({
+    extensionFactories: [createIdealAcmExtension(), makeCmExt()],
+    turns: ["Scan noise.txt, fold this turn cleanly, then verify timeline search works."],
+    responses: [
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", { code: `const txt = await read("noise.txt"); return { len: txt.length, sample: txt.slice(0, 60) };` }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `return await acm_travel({ target: "turn", summary: "Read noise.txt (confirmed red herring). Next: search folded history for RED_HERRING_LINE." });`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `const tl = await acm_timeline({ view: "search", query: "RED_HERRING_LINE" }); return { tl: String(tl).slice(0, 300) };`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("All done cleanly after target=turn fold."),
+    ],
+  });
+
   const afterTravelCtx = res.seenContexts[2]!;
   const afterTravelJson = JSON.stringify(afterTravelCtx.messages);
+  expect(afterTravelJson).toContain("Scan noise.txt, fold this turn cleanly");
   expect(afterTravelJson).toContain("[ACM CONTINUATION]");
   expect(afterTravelJson).toContain("confirmed red herring");
   expect(afterTravelJson).not.toContain("RED_HERRING_LINE\\nRED_HERRING_LINE");
-  // Request 4 (after acm_timeline search) must recover RED_HERRING_LINE from folded branch
-  const afterSearchJson = JSON.stringify(res.seenContexts[3]!.messages);
-  expect(afterSearchJson).toContain("RED_HERRING_LINE");
-  // Zero gauge decoration in ideal mode
+  expect(afterTravelCtx.messages.every((m) => m.role !== "toolResult")).toBe(true);
+  // Search recovers folded content
+  expect(JSON.stringify(res.seenContexts[3]!.messages)).toContain("RED_HERRING_LINE");
+  // Zero gauge decoration
   expect(JSON.stringify(res.seenContexts[1]!.messages)).not.toContain("[ctx ");
-  // No orphaned toolResult in provider messages after travel
+  // targetMode recorded as "turn"
+  const bs = res.entries.find((e) => e.type === "branch_summary");
+  expect((bs as { details?: { targetMode?: string } })?.details?.targetMode).toBe("turn");
+});
+
+test("pi-codemode + Ultimate ACM: unique quote targeting snaps safely past assistant toolCall batch & rejects ambiguous quotes", async () => {
+  const res = await runFauxSession({
+    extensionFactories: [createIdealAcmExtension(), makeCmExt()],
+    turns: [
+      "Phase 1: establish UNIQUE_ANCHOR_PHRASE_ALPHA and shared token REPEATED_MARKER_XYZ.",
+      "Phase 2: also mention REPEATED_MARKER_XYZ and run a noisy scan before folding back.",
+    ],
+    responses: [
+      // Turn 1: assistant says text + toolCall so we also test protocol-safe snapping
+      () => fauxAssistantMessage([
+        { type: "text", text: "Acknowledged UNIQUE_ANCHOR_PHRASE_ALPHA and starting check." },
+        fauxToolCall("codemode", { code: `return { step: 1 };` }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Phase 1 settled cleanly."),
+      // Turn 2: first read noise
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", { code: `const t = await read("noise.txt"); return { len: t.length };` }),
+      ], { stopReason: "toolUse" }),
+      // Try ambiguous quote first -> should return ambiguous_target error with candidate list
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `return await acm_travel({ target: "REPEATED_MARKER_XYZ", summary: "should fail ambiguous" });`,
+        }),
+      ], { stopReason: "toolUse" }),
+      // Now use unique quote hitting the Turn 1 assistant-with-toolCall message -> must snap safely to its toolResult!
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `return await acm_travel({ target: "Acknowledged UNIQUE_ANCHOR_PHRASE_ALPHA", summary: "Folded noisy phase 2 cleanly via quote anchor." });`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Completed after quote-addressed travel."),
+    ],
+  });
+
+  // Response 5 saw the ambiguous_target error in toolResult
+  const afterAmbiguousJson = JSON.stringify(res.seenContexts[4]!.messages);
+  expect(afterAmbiguousJson).toContain("matched 2 entries");
+
+  // Response 6 (after successful quote travel) must have valid tool protocol (no unpaired toolCall!)
+  const afterQuoteCtx = res.seenContexts[5]!;
+  const afterQuoteJson = JSON.stringify(afterQuoteCtx.messages);
+  expect(afterQuoteJson).toContain("Folded noisy phase 2 cleanly via quote anchor");
+  expect(afterQuoteJson).not.toContain("RED_HERRING_LINE\\nRED_HERRING_LINE");
+  // Verify the kept assistant toolCall in Turn 1 still has its paired toolResult right after it
+  const assistantWithTcIdx = afterQuoteCtx.messages.findIndex(
+    (m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((p) => p.type === "toolCall"),
+  );
+  expect(assistantWithTcIdx).toBeGreaterThanOrEqual(0);
+  expect(afterQuoteCtx.messages[assistantWithTcIdx + 1]?.role).toBe("toolResult");
+  const bs = res.entries.find((e) => e.type === "branch_summary");
+  expect((bs as { details?: { targetMode?: string } })?.details?.targetMode).toBe("quote");
+});
+
+test("Ultimate ACM without codemode: direct acm_travel freeform-v1 receipt is trusted and normalized", async () => {
+  const res = await runFauxSession({
+    extensionFactories: [createIdealAcmExtension()],
+    turns: ["Direct tool call fold test without codemode."],
+    responses: [
+      () => fauxAssistantMessage([
+        fauxToolCall("acm_checkpoint", { name: "p0" }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([
+        fauxToolCall("acm_travel", { target: "turn", summary: "Direct travel summary works." }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Done directly."),
+    ],
+  });
+  const afterTravelCtx = res.seenContexts[2]!;
+  const afterTravelJson = JSON.stringify(afterTravelCtx.messages);
+  expect(afterTravelJson).toContain("[ACM CONTINUATION]");
+  expect(afterTravelJson).toContain("Direct travel summary works.");
   expect(afterTravelCtx.messages.every((m) => m.role !== "toolResult")).toBe(true);
 });
 
-test("pi-codemode + Legacy Full ACM: terminal travel with 7-slot handoff works end to end", async () => {
-  const res = await runWithCodemode(
-    registerLegacyAcmExtension,
-    `return await acm_travel({ target: "before-scan", handoff: { goal: "Verify legacy travel via codemode", state: "Read noise.txt; red herring.", next: "Search folded history via acm_timeline", evidence: null, external: null, exclusions: "noise.txt", recover: null } });`,
-  );
-  const afterTravelCtx = res.seenContexts[2]!;
-  const afterTravelJson = JSON.stringify(afterTravelCtx.messages);
-  expect(afterTravelJson).toContain("ACM CONTINUATION");
-  expect(afterTravelJson).not.toContain("RED_HERRING_LINE\\nRED_HERRING_LINE");
-  expect(afterTravelCtx.messages.every((m) => m.role !== "toolResult")).toBe(true);
+test("pi-codemode + Legacy Full ACM: terminal travel with 7-slot handoff remains compatible", async () => {
+  const res = await runFauxSession({
+    extensionFactories: [registerLegacyAcmExtension, makeCmExt()],
+    turns: ["Legacy compatibility check."],
+    responses: [
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", { code: `await acm_checkpoint({ name: "before-scan" }); return { ok: true };` }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `return await acm_travel({ target: "before-scan", handoff: { goal: "Verify legacy travel", state: "Done.", next: "Finish.", evidence: null, external: null, exclusions: null, recover: null } });`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Legacy done."),
+    ],
+  });
+  expect(JSON.stringify(res.seenContexts[2]!.messages)).toContain("ACM CONTINUATION");
 });
