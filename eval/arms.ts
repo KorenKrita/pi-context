@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import { ModelRuntime, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { createPiCodemodeExtension } from "../../pi-codemode/src/index.ts";
-import { ACM_CODEMODE_TOOL_ADAPTERS, createIdealAcmExtension } from "../src/ideal.ts";
+import { ACM_CODEMODE_TOOL_ADAPTERS, createAcmExtension } from "../src/index.ts";
 
 export type ArmId = "off" | "acm";
 
@@ -37,7 +37,7 @@ export const ARMS: Record<ArmId, ArmDefinition> = {
     label: "ACM (Pure Dao Ultimate)",
     description:
       "Pure Dao guidance prioritizing context cleanliness, zero gauge, free-form summary, zero-lookup targeting (\"turn\", \"root\", active-path quote), and direct codemode globals.",
-    createExtensions: () => [createIdealAcmExtension(), makeCodemodeFactory(true)],
+    createExtensions: () => [createAcmExtension(), makeCodemodeFactory(true)],
   },
 };
 

@@ -1,35 +1,26 @@
 {
   "name": "pi-context",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
-  "description": "Agentic Context Management for Pi — checkpoint, timeline, and time-travel tools",
+  "description": "Agentic Context Management for Pi — two-way time-tree travel, zero-extra-turn post-reply folding, and timeline search",
   "files": [
     "src",
-    "guidance",
-    "README.md",
-    "AGENTS.md"
+    "README.md"
   ],
   "scripts": {
     "test": "bun test",
-    "generate:guidance": "bun scripts/generate-guidance.mjs",
-    "test:guidance": "bun test scripts/generate-guidance.test.mjs test/guidance-quality.test.ts",
-    "test:host": "cd test/host-fixture && bun run verify",
     "typecheck": "tsc --noEmit",
-    "verify:acm": "bun scripts/generate-guidance.mjs --check && bun run test && bun run typecheck && bun run test:host",
-    "bench": "bun bench/hot-paths.bench.ts"
+    "verify": "bun test && tsc --noEmit"
   },
   "keywords": [
     "pi-agent",
     "pi-package",
     "context-management",
-    "context-optimization",
-    "time-travel",
-    "checkpoint"
+    "time-travel"
   ],
   "type": "module",
   "author": "KorenKrita",
   "license": "MIT",
-  "packageManager": "npm@11.13.0",
   "engines": {
     "node": ">=22.19.0"
   },
@@ -55,8 +46,5 @@
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0"
-  },
-  "dependencies": {
-    "proper-lockfile": "4.1.2"
   }
 }
