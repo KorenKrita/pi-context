@@ -30,7 +30,7 @@ export const ACM_FOLD_AFTER_DESCRIPTION =
   "Non-blocking post-reply fold — arms a zero-extra-turn fold inside your final working cell that commits atomically after your reply lands while keeping that reply on the clean branch.";
 
 export const ACM_FOLD_AFTER_GUIDELINES: readonly string[] = [
-  "Direct global in codemode (non-blocking — does NOT seal the cell): `await acm_fold_after({ target, summary, backupCurrentHeadAs? })`. Use inside your last working cell right before delivering your final reply when this turn accumulated heavy reads, logs, or dead ends; the reply streams normally and the fold commits on completion with zero extra round-trip. Target accepts `\"turn\"` (default), a unique active-path message/cell quote, a node ID, or `\"root\"`. Automatically disarms if you take another tool turn afterward.",
+  "Direct global in codemode (non-blocking — does NOT seal the cell): `await acm_fold_after({ summary, target?, backupCurrentHeadAs? })`. Use inside your last working cell right before delivering your final reply when this turn accumulated heavy reads, logs, or dead ends; the reply streams normally and the fold commits on completion with zero extra round-trip. Target accepts `\"turn\"` (default), a unique active-path message/cell quote, a node ID, or `\"root\"`. Automatically disarms if you take another tool turn afterward.",
 ];
 
 export const ACM_TIMELINE_DESCRIPTION =
@@ -53,7 +53,7 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     global: "acm_fold_after",
     kind: "direct" as const,
     readOnly: false,
-    stateDoc: "- await acm_fold_after({ target, summary, backupCurrentHeadAs? }): non-blocking post-reply fold (zero extra turn; commits after your final reply lands while keeping that reply; auto-disarms if another tool turn runs)",
+    stateDoc: "- await acm_fold_after({ summary, target?, backupCurrentHeadAs? }): non-blocking post-reply fold (zero extra turn; commits after your final reply lands while keeping that reply; auto-disarms if another tool turn runs)",
   },
   {
     tool: "acm_travel",

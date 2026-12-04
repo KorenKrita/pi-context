@@ -51,14 +51,28 @@ export function buildLabelMaps(entries: readonly SessionEntry[]): LabelMaps {
   return { entryToLabel, labelToEntryId };
 }
 
-/** Deterministic off-path preserved timeline stack reconstructed from persisted branch_summary entries. */
+/**
+ * Deterministic off-path preserved timeline stack reconstructed from persisted
+ * branch_summary entries:
+ * - Skips routine deferredFold (`acm_fold_after`) archives so they stay searchable
+ *   without clobbering suspended mainlines for `target: "back"`.
+ * - On `targetMode === "back"`, removes the specific restored timeline (by target
+ *   name or ID) rather than blindly popping whatever sits on top.
+ */
 export function buildPreservedStack(entries: readonly SessionEntry[], labelMaps: LabelMaps, activeIds: ReadonlySet<string>) {
   const stack: Array<{ name: string; entryId: string }> = [];
   for (const e of entries) {
     if (e.type !== "branch_summary") continue;
     const d = e.details as Record<string, unknown> | undefined;
     if (d?.kind !== "acm_travel") continue;
-    if (d.targetMode === "back") { stack.pop(); continue; }
+    if (d.targetMode === "back") {
+      const restoredName = typeof d.target === "string" ? d.target.trim() : "";
+      const restoredId = typeof d.targetId === "string" ? d.targetId : "";
+      const idx = stack.findIndex((x) => (restoredName && x.name === restoredName) || (restoredId && x.entryId === restoredId));
+      if (idx >= 0) stack.splice(idx, 1);
+      continue;
+    }
+    if (d.deferredFold === true) continue;
     const ticket = typeof d.backupCurrentHeadAs === "string" ? d.backupCurrentHeadAs.trim() : "";
     const ownerId = ticket ? labelMaps.labelToEntryId.get(ticket) : undefined;
     if (!ticket || !ownerId) continue;
@@ -90,22 +104,50 @@ export function findInTree(nodes: readonly SessionTreeNode[], pred: (n: SessionT
   return undefined;
 }
 
+/** Snap an assistant entry with toolCalls forward to the last matching toolResult (skipping non-message metadata entries). */
 function snapPastToolBatch(branch: readonly SessionEntry[], idx: number, bound: number) {
   const callIds = getAssistantToolCallIds(branch[idx]!);
   if (callIds.length === 0) return { ok: true as const, entryId: branch[idx]!.id };
   const needed = new Set(callIds);
   for (let i = idx + 1; i < bound; i++) {
     const e = branch[i]!;
-    if (e.type !== "message" || e.message.role !== "toolResult") break;
+    if (e.type !== "message") continue; // skip custom, label, session_info metadata between call and result
+    if (e.message.role !== "toolResult") break;
     if (needed.delete(e.message.toolCallId) && needed.size === 0) return { ok: true as const, entryId: e.id };
   }
-  return { ok: false as const, message: `Matched assistant entry ${branch[idx]!.id} has unclosed tool calls; use "turn", "root", or quote a settled message/cell.` };
+  return { ok: false as const, message: `Matched assistant entry ${branch[idx]!.id} has unclosed tool calls; use "turn", "root", or a settled message/cell.` };
+}
+
+/** Resolve safe snap for a target entry located anywhere in the tree (active branch or off-path branch). */
+function snapResolvedNode(targetId: string, branch: readonly SessionEntry[], tree: readonly SessionTreeNode[], bound: number, fromOffPath: boolean) {
+  if (!fromOffPath) {
+    const idx = branch.findIndex((e) => e.id === targetId);
+    if (idx >= 0) return snapPastToolBatch(branch, idx, bound);
+  }
+  const node = findInTree(tree, (n) => n.entry.id === targetId);
+  if (!node || getAssistantToolCallIds(node.entry).length === 0) return { ok: true, entryId: targetId };
+  // Off-path assistant with toolCalls: follow linear toolResult descendants when unambiguous
+  const needed = new Set(getAssistantToolCallIds(node.entry));
+  let cur: SessionTreeNode = node;
+  while (needed.size > 0) {
+    const next = cur.children.find((c) => c.entry.type !== "message" || (c.entry.message.role === "toolResult" && needed.has(c.entry.message.toolCallId)));
+    if (!next) break;
+    cur = next;
+    if (cur.entry.type === "message" && cur.entry.message.role === "toolResult") needed.delete(cur.entry.message.toolCallId);
+  }
+  return needed.size === 0
+    ? { ok: true, entryId: cur.entry.id }
+    : { ok: false, message: `Target assistant entry ${targetId} has unclosed tool calls.` };
 }
 
 function entryText(entry: SessionEntry, forQuote = false): string {
   if (entry.type === "branch_summary" || entry.type === "compaction") {
     const raw = entry.summary || "";
     return (raw.startsWith(ACM_CONTINUATION_MARKER) ? raw.slice(ACM_CONTINUATION_MARKER.length) : raw).trim();
+  }
+  if (entry.type === "custom_message") {
+    if (forQuote && (entry as { display?: boolean }).display === false) return "";
+    return extractText((entry as { content?: unknown }).content);
   }
   if (entry.type !== "message") return "";
   const msg = entry.message;
@@ -117,11 +159,24 @@ function entryText(entry: SessionEntry, forQuote = false): string {
 function entryRole(e: SessionEntry): string {
   if (e.type === "branch_summary") return "SUMMARY";
   if (e.type === "compaction") return "COMPACTION";
+  if (e.type === "custom_message") return `CUSTOM:${(e as { customType?: string }).customType ?? "msg"}`;
   if (e.type !== "message") return e.type.toUpperCase();
   return e.message.role === "assistant" ? "AI" : e.message.role === "user" ? "USER" : e.message.role === "toolResult" ? `TOOL:${e.message.toolName}` : e.message.role.toUpperCase();
 }
 
-/** Resolve destination in order: root -> turn -> back -> label -> node ID -> unique active-path quote. */
+function isAcmSelfEcho(entry: SessionEntry, labelMaps: LabelMaps): boolean {
+  if (entry.type !== "message" || entry.message.role !== "toolResult" || labelMaps.entryToLabel.has(entry.id)) return false;
+  const name = entry.message.toolName ?? "";
+  if (name.startsWith("acm_")) return true;
+  if (name === "codemode") {
+    const nested = (entry.message as { nestedCalls?: { calls?: Array<{ name?: string }> } }).nestedCalls?.calls;
+    if (Array.isArray(nested) && nested.length > 0 && nested.every((c) => typeof c?.name === "string" && c.name.startsWith("acm_"))) return true;
+    if (entryText(entry).startsWith("[ACM Timeline · view=")) return true;
+  }
+  return false;
+}
+
+/** Resolve destination: root (latest compaction or tree[0]) -> turn -> back -> label -> node ID -> unique active-path quote. */
 export function resolveTarget(opts: { entries: readonly SessionEntry[]; branch: readonly SessionEntry[]; tree: readonly SessionTreeNode[]; labelMaps: LabelMaps; targetRaw: string; containingBatchIndex?: number | undefined }): TargetResolution {
   const { entries, branch, tree, labelMaps, containingBatchIndex } = opts;
   const trimmed = opts.targetRaw.trim();
@@ -130,6 +185,10 @@ export function resolveTarget(opts: { entries: readonly SessionEntry[]; branch: 
   const bound = containingBatchIndex !== undefined && containingBatchIndex >= 0 ? containingBatchIndex : branch.length;
 
   if (lower === "root") {
+    // Anchor at latest compaction entry on active branch when coexisting with pi-curate, else tree root
+    for (let i = Math.min(bound, branch.length) - 1; i >= 0; i--) {
+      if (branch[i]!.type === "compaction") return { ok: true, targetId: branch[i]!.id, mode: "root", fromOffPath: false };
+    }
     const id = tree[0]?.entry.id ?? "";
     return id ? { ok: true, targetId: id, mode: "root", fromOffPath: !activeIds.has(id) } : { ok: false, error: "target_not_found", message: "Error: session tree has no root." };
   }
@@ -141,19 +200,19 @@ export function resolveTarget(opts: { entries: readonly SessionEntry[]; branch: 
     }
     return { ok: false, error: "target_not_found", message: "Error: no current user message found for target 'turn'." };
   }
+  const snapResult = (id: string, mode: TargetMode, off: boolean, ticket?: string): TargetResolution => {
+    const s = snapResolvedNode(id, branch, tree, bound, off);
+    return s.ok ? { ok: true, targetId: s.entryId!, mode, fromOffPath: off, ...(ticket ? { resolvedTicketName: ticket } : {}) } : { ok: false, error: "unsafe_target_boundary", message: `Error: ${s.message}` };
+  };
   if (lower === "back") {
     const top = buildPreservedStack(entries, labelMaps, activeIds).at(-1);
     return top && findInTree(tree, (n) => n.entry.id === top.entryId)
-      ? { ok: true, targetId: top.entryId, mode: "back", fromOffPath: true, resolvedTicketName: top.name }
+      ? snapResult(top.entryId, "back", true, top.name)
       : { ok: false, error: "target_not_found", message: "Error: no preserved off-path timeline available for target 'back'." };
   }
   const labeledId = labelMaps.labelToEntryId.get(trimmed);
-  if (labeledId && findInTree(tree, (n) => n.entry.id === labeledId)) {
-    return { ok: true, targetId: labeledId, mode: "checkpoint", fromOffPath: !activeIds.has(labeledId), resolvedTicketName: trimmed };
-  }
-  if (findInTree(tree, (n) => n.entry.id === trimmed)) {
-    return { ok: true, targetId: trimmed, mode: "id", fromOffPath: !activeIds.has(trimmed) };
-  }
+  if (labeledId && findInTree(tree, (n) => n.entry.id === labeledId)) return snapResult(labeledId, "checkpoint", !activeIds.has(labeledId), trimmed);
+  if (findInTree(tree, (n) => n.entry.id === trimmed)) return snapResult(trimmed, "id", !activeIds.has(trimmed));
 
   const needle = normWs(trimmed);
   if (needle.length >= 8) {
@@ -184,11 +243,15 @@ export function renderTimelineView(branch: readonly SessionEntry[], entries: rea
   const view = params.view ?? "active";
   const limit = Math.max(1, Math.min(params.limit ?? 40, 200));
   const activeIds = new Set(branch.map((e) => e.id));
-  const head = `[ACM Timeline · view=${view} · ${branch.length} nodes on active path]\n---------------------------------------------------`;
+  // Count nodes in current compaction window for cleaner display alongside pi-curate
+  let winStart = 0;
+  for (let i = branch.length - 1; i >= 0; i--) { if (branch[i]!.type === "compaction") { winStart = i; break; } }
+  const windowBranch = branch.slice(winStart);
+  const head = `[ACM Timeline · view=${view} · ${windowBranch.length} active nodes]\n---------------------------------------------------`;
 
   if (view === "active") {
-    const rows = branch
-      .filter((e) => params.verbose || e.id === leafId || labelMaps.entryToLabel.has(e.id) || e.type === "branch_summary" || e.type === "compaction" || (e.type === "message" && (e.message.role === "user" || e.message.role === "assistant")))
+    const rows = windowBranch
+      .filter((e) => params.verbose || e.id === leafId || labelMaps.entryToLabel.has(e.id) || e.type === "branch_summary" || e.type === "compaction" || e.type === "custom_message" || (e.type === "message" && (e.message.role === "user" || e.message.role === "assistant")))
       .slice(-limit)
       .map((e) => `${e.id}${labelMaps.entryToLabel.has(e.id) ? ` [${cleanText(labelMaps.entryToLabel.get(e.id)!)}]` : ""}${e.id === leafId ? " (HEAD)" : ""} ${entryRole(e)}: ${snippet(entryText(e))}`);
     return { text: `${head}\n${rows.join("\n") || "(empty)"}` };
@@ -213,7 +276,7 @@ export function renderTimelineView(branch: readonly SessionEntry[], entries: rea
     for (let i = entries.length - 1; i >= 0 && scanned < 5_000 && hits.length < limit; i--) {
       const e = entries[i]!;
       scanned++;
-      if (e.type === "message" && e.message.role === "toolResult" && e.message.toolName?.startsWith("acm_") && !labelMaps.entryToLabel.has(e.id)) continue;
+      if (isAcmSelfEcho(e, labelMaps)) continue;
       const onActive = activeIds.has(e.id);
       if ((params.scope === "active" && !onActive) || (params.scope === "archive" && onActive)) continue;
       if (params.type) {

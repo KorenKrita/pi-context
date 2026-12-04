@@ -12,13 +12,13 @@ export { buildLabelMaps, buildPreservedStack, resolveTarget, renderTimelineView 
 const TravelParams = Type.Object({
   target: Type.String({ minLength: 1, description: 'Anchor: "turn", "back", unique active-path quote, timeline name, node ID, or "root".' }),
   summary: Type.Optional(Type.String({ description: "Free-form insight carried across the crossing (required when folding back; optional when restoring a preserved timeline)." })),
-  backupCurrentHeadAs: Type.Optional(Type.String({ description: "Optional name for the timeline being departed." })),
+  backupCurrentHeadAs: Type.Optional(Type.String({ description: "Optional unique name for the timeline being departed." })),
 });
 
 const FoldAfterParams = Type.Object({
-  target: Type.String({ minLength: 1, description: 'Active-path anchor: "turn", unique active-path quote, node ID, or "root".' }),
+  target: Type.Optional(Type.String({ minLength: 1, description: 'Active-path anchor (defaults to "turn"): "turn", unique active-path quote, node ID, or "root".' })),
   summary: Type.String({ minLength: 1, description: "High-signal summary replacing raw work between target and your upcoming final reply." }),
-  backupCurrentHeadAs: Type.Optional(Type.String({ description: "Optional name for the archived full branch." })),
+  backupCurrentHeadAs: Type.Optional(Type.String({ description: "Optional unique name for the archived full branch." })),
 });
 
 const TimelineSchema = Type.Object({
@@ -32,17 +32,17 @@ const TimelineSchema = Type.Object({
   target: Type.Optional(Type.String({ minLength: 1 })),
 }, { additionalProperties: false });
 
-interface PendingFold { targetId: string; targetRaw: string; targetMode: TargetMode; summaryText: string; explicitBackup?: string | undefined; armedBatchEntryId?: string | undefined; armedToolCallId: string; }
-
+interface PendingFold { targetId: string; targetRaw: string; targetMode: TargetMode; summaryText: string; explicitBackup?: string | undefined; armedBatchEntryId: string; armedToolCallId: string; }
 type HostSM = ExtensionContext["sessionManager"] & {
+  branch?: (id: string) => void;
   branchWithSummary?: (id: string, summary: string, details?: unknown, fromHook?: boolean) => string;
   appendLabelChange?: (id: string, label: string | undefined) => string;
   appendMessage?: (message: AgentMessage) => string;
 };
+interface FoldCommitOpts { targetId: string; displayTarget: string; targetMode: TargetMode; fromOffPath: boolean; deferredFold?: boolean; resolvedTicketName?: string | undefined; originId: string; ticketAnchorId: string; summaryText: string; explicitBackup?: string | undefined; toolCallId: string; currentUserTurnOpen: boolean; }
 
 const errReply = (text: string, error: string) => ({ content: [{ type: "text" as const, text }], details: { error } });
 
-interface FoldCommitOpts { targetId: string; displayTarget: string; targetMode: TargetMode; fromOffPath: boolean; deferredFold?: boolean; resolvedTicketName?: string | undefined; originId: string; ticketAnchorId: string; summaryText: string; explicitBackup?: string | undefined; toolCallId: string; currentUserTurnOpen: boolean; }
 function commitFold(sm: HostSM, opts: FoldCommitOpts): { ok: true; summaryEntryId: string; returnTicket: string | null } | { ok: false; message: string } {
   if (typeof sm.branchWithSummary !== "function") return { ok: false, message: "SessionManager lacks branchWithSummary." };
   if (!sm.getEntry(opts.targetId)) return { ok: false, message: `Target '${opts.targetId}' not found.` };
@@ -54,20 +54,27 @@ function commitFold(sm: HostSM, opts: FoldCommitOpts): { ok: true; summaryEntryI
     ?? existingLabel
     ?? deriveReturnTicket((opts.summaryText || opts.resolvedTicketName || opts.displayTarget).slice(0, 80), (n) => labels.labelToEntryId.has(n));
 
+  const owner = labels.labelToEntryId.get(desired);
+  if (opts.explicitBackup && owner && owner !== opts.ticketAnchorId) {
+    return { ok: false, message: `backupCurrentHeadAs '${opts.explicitBackup}' is already used by another timeline (${owner}). Choose a unique name or omit it.` };
+  }
+
   let createdLabel = false;
   let returnTicket: string | null = null;
-  const owner = labels.labelToEntryId.get(desired);
   if (owner === opts.ticketAnchorId) {
     returnTicket = desired;
   } else if (!owner && typeof sm.appendLabelChange === "function") {
-    try { sm.appendLabelChange(opts.ticketAnchorId, desired); createdLabel = true; returnTicket = desired; } catch {}
+    try { sm.appendLabelChange(opts.ticketAnchorId, desired); createdLabel = true; returnTicket = desired; } catch (e) {
+      return { ok: false, message: `Failed to save return ticket: ${e instanceof Error ? e.message : String(e)}` };
+    }
   }
 
   const targetBranchIds = new Set(sm.getBranch(opts.targetId).map((e) => e.id));
   const prior = buildPreservedStack(entries, labels, targetBranchIds)
-    .filter((x) => !(opts.targetMode === "back" && x.name === opts.resolvedTicketName))
+    .filter((x) => !(opts.targetMode === "back" && (x.name === opts.resolvedTicketName || x.entryId === opts.targetId)))
     .map((x) => x.name);
-  const preservedTimelines = [...(returnTicket && !targetBranchIds.has(opts.ticketAnchorId) ? [returnTicket] : []), ...prior.filter((n) => n !== returnTicket)].slice(0, 3);
+  const selfTicket = !opts.deferredFold && returnTicket && !targetBranchIds.has(opts.ticketAnchorId) ? [returnTicket] : [];
+  const preservedTimelines = [...selfTicket, ...prior.filter((n) => n !== returnTicket)].slice(0, 3);
 
   const details: AcmTravelDetails = {
     kind: "acm_travel",
@@ -89,10 +96,16 @@ function commitFold(sm: HostSM, opts: FoldCommitOpts): { ok: true; summaryEntryI
   try {
     return { ok: true, summaryEntryId: sm.branchWithSummary(opts.targetId, persisted, details, true), returnTicket };
   } catch (err) {
-    if (createdLabel && typeof sm.appendLabelChange === "function") {
-      try { sm.appendLabelChange(opts.ticketAnchorId, existingLabel); } catch {}
+    const notes: string[] = [];
+    // Pi 1.6 switches leafId to targetId before persisting; restore originId so failed travel never strands the active branch
+    if (sm.getLeafId() !== opts.originId && typeof sm.branch === "function") {
+      try { sm.branch(opts.originId); } catch (e) { notes.push(`leaf restore failed: ${e instanceof Error ? e.message : String(e)}`); }
     }
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    if (createdLabel && typeof sm.appendLabelChange === "function") {
+      try { sm.appendLabelChange(opts.ticketAnchorId, existingLabel); } catch (e) { notes.push(`label '${desired}' rollback failed: ${e instanceof Error ? e.message : String(e)}`); }
+    }
+    const base = err instanceof Error ? err.message : String(err);
+    return { ok: false, message: notes.length ? `${base} (${notes.join("; ")})` : base };
   }
 }
 
@@ -132,17 +145,23 @@ export function createAcmExtension() {
       promptGuidelines: [...ACM_FOLD_AFTER_GUIDELINES],
       parameters: FoldAfterParams,
       async execute(toolCallId, params: Static<typeof FoldAfterParams>, _sig, _upd, ctx) {
-        const targetRaw = params.target.trim();
+        const targetRaw = (params.target?.trim() || "turn");
         const summaryText = params.summary.trim();
         const explicitBackup = params.backupCurrentHeadAs?.trim() || undefined;
-        if (!targetRaw || !summaryText) return errReply("Error: target and summary must be non-empty.", "invalid_arguments");
+        if (!summaryText) return errReply("Error: summary must be non-empty.", "invalid_arguments");
         if (explicitBackup && isReservedName(explicitBackup)) return errReply(`Error: '${explicitBackup}' is reserved.`, "reserved_backup_name");
 
         const sm = ctx.sessionManager;
         const branch = sm.getBranch();
         const entries = sm.getEntries();
         const batch = findContainingAssistantBatch(branch, toolCallId);
-        const resolved = resolveTarget({ entries, branch, tree: sm.getTree(), labelMaps: buildLabelMaps(entries), targetRaw, containingBatchIndex: batch?.entryIndex });
+        if (!batch) return errReply("Error: cannot arm acm_fold_after outside an active assistant tool batch (e.g. after a same-batch acm_travel).", "batch_not_found");
+
+        const labels = buildLabelMaps(entries);
+        if (explicitBackup && labels.labelToEntryId.has(explicitBackup)) {
+          return errReply(`Error: backupCurrentHeadAs '${explicitBackup}' is already used by another timeline. Choose a unique name or omit it.`, "backup_name_collision");
+        }
+        const resolved = resolveTarget({ entries, branch, tree: sm.getTree(), labelMaps: labels, targetRaw, containingBatchIndex: batch.entryIndex });
         if (!resolved.ok) return errReply(resolved.message, resolved.error);
         if (resolved.fromOffPath || resolved.mode === "back") {
           return errReply("Error: acm_fold_after only folds back along the active path. Use acm_travel for off-path leaps.", "off_path_not_allowed");
@@ -155,11 +174,11 @@ export function createAcmExtension() {
           targetMode: resolved.mode,
           summaryText,
           explicitBackup,
-          armedBatchEntryId: batch?.entryId,
+          armedBatchEntryId: batch.entryId,
           armedToolCallId: toolCallId,
         });
         return {
-          content: [{ type: "text" as const, text: `Armed post-reply fold to ${cleanText(display)} (${resolved.mode}). Deliver your final reply normally — commits once your reply lands (disarms if another tool turn runs).` }],
+          content: [{ type: "text" as const, text: `Armed post-reply fold to ${cleanText(display)} (${resolved.mode}). Deliver your final reply normally — commits once your reply lands (disarms if another tool turn runs or an error occurs).` }],
           details: { kind: "acm_fold_after", armed: true, targetId: resolved.targetId, targetMode: resolved.mode },
         };
       },
@@ -228,7 +247,9 @@ export function createAcmExtension() {
     pi.on("turn_end", (event, ctx) => {
       const pending = pendingFolds.get(ctx.sessionManager as object);
       if (!pending) return undefined;
-      if (event.outcome !== "completed" || (event.toolResults.length > 0 && pending.armedBatchEntryId && event.messageEntryId !== pending.armedBatchEntryId)) {
+      const anyError = event.toolResults.some((r) => r.isError);
+      const laterToolTurn = event.toolResults.length > 0 && event.messageEntryId !== pending.armedBatchEntryId;
+      if (event.outcome !== "completed" || anyError || laterToolTurn) {
         pendingFolds.delete(ctx.sessionManager as object);
       }
       return undefined;
@@ -249,8 +270,15 @@ export function createAcmExtension() {
       if (!finalEntry || finalEntry.type !== "message" || finalEntry.message.role !== "assistant") return;
       const finalMsg = finalEntry.message;
       if (finalMsg.stopReason === "aborted" || finalMsg.stopReason === "error" || getAssistantToolCallIds(finalEntry).length > 0) return;
+
       const targetIdx = branch.findIndex((e) => e.id === pending.targetId);
-      if (targetIdx < 0 || finalIndex <= targetIdx) return;
+      const armedIdx = branch.findIndex((e) => e.id === pending.armedBatchEntryId);
+      if (targetIdx < 0 || armedIdx < 0 || finalIndex <= targetIdx) return;
+      // Disarm if a new user message (steer/followUp) arrived after arming so it is never folded under a stale summary
+      for (let i = armedIdx + 1; i < finalIndex; i++) {
+        const e = branch[i]!;
+        if (e.type === "message" && e.message.role === "user") return;
+      }
 
       const applied = commitFold(sm, {
         targetId: pending.targetId,
@@ -265,7 +293,12 @@ export function createAcmExtension() {
         toolCallId: pending.armedToolCallId,
         currentUserTurnOpen: false,
       });
-      if (applied.ok && typeof sm.appendMessage === "function") sm.appendMessage(finalMsg);
+      if (applied.ok && typeof sm.appendMessage === "function") {
+        try { sm.appendMessage(finalMsg); } catch {
+          // Restore original leaf containing finalMsg if re-attachment fails
+          if (typeof sm.branch === "function") try { sm.branch(finalEntry.id); } catch {}
+        }
+      }
     });
 
     const clear = (_e: unknown, ctx: ExtensionContext) => { pendingFolds.delete(ctx.sessionManager as object); };

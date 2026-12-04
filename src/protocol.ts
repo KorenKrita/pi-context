@@ -94,7 +94,7 @@ function formatContinuation(body: string, d: Partial<AcmTravelDetails>): string 
     ? `Preserved timelines: ${d.preservedTimelines.slice(0, 3).map((t) => `'${t}'`).join(", ")} (pass "back" or a name to acm_travel to leap there).`
     : null;
   return [
-    "[ACM CONTINUATION]",
+    "\n[ACM CONTINUATION]",
     header,
     ...(location ? [location] : []),
     ...(timelines ? [timelines] : []),
@@ -103,7 +103,11 @@ function formatContinuation(body: string, d: Partial<AcmTravelDetails>): string 
   ].join("\n");
 }
 
-/** Project ACM continuations and repair toolCall/toolResult protocol before sending to providers. */
+/**
+ * Project ACM continuations and enforce strict adjacent toolCall <-> toolResult
+ * batch pairing (no orphans, duplicates, out-of-order results, or intervening
+ * user/custom messages splitting a tool batch).
+ */
 export function normalizeAcmContext(messages: readonly AgentMessage[], branch: readonly SessionEntry[]): AgentMessage[] {
   const summaries = new Map<string, Partial<AcmTravelDetails>>();
   const appliedCallIds = new Set<string>();
@@ -137,27 +141,39 @@ export function normalizeAcmContext(messages: readonly AgentMessage[], branch: r
     projected.push(msg);
   }
 
-  const validResultIds = new Set(projected.flatMap((m) => (m.role === "toolResult" && m.toolCallId ? [m.toolCallId] : [])));
   const out: AgentMessage[] = [];
   const emittedCalls = new Set<string>();
-  const emittedResults = new Set<string>();
-  for (const msg of projected) {
+  let i = 0;
+  while (i < projected.length) {
+    const msg = projected[i]!;
+    if (msg.role === "toolResult") { i++; continue; } // orphan or out-of-order result outside an assistant batch
     if (msg.role === "assistant" && Array.isArray(msg.content) && msg.content.some((p) => p?.type === "toolCall")) {
-      const kept = msg.content.filter((p) => {
+      // Collect only immediately adjacent toolResult messages following this assistant batch
+      const adjResults = new Map<string, AgentMessage>();
+      let j = i + 1;
+      while (j < projected.length && projected[j]!.role === "toolResult") {
+        const tr = projected[j]!;
+        if (tr.role === "toolResult" && tr.toolCallId && !adjResults.has(tr.toolCallId)) adjResults.set(tr.toolCallId, tr);
+        j++;
+      }
+      const matchedOrder: string[] = [];
+      const keptContent = msg.content.filter((p) => {
         if (!p || p.type !== "toolCall") return true;
         const id = (p as ToolCall).id;
-        if (!id || !validResultIds.has(id) || emittedCalls.has(id)) return false;
+        if (!id || !adjResults.has(id) || emittedCalls.has(id)) return false;
         emittedCalls.add(id);
+        matchedOrder.push(id);
         return true;
       });
-      if (kept.length > 0) out.push({ ...msg, content: kept });
+      if (keptContent.length > 0) {
+        out.push({ ...msg, content: keptContent });
+        for (const id of matchedOrder) out.push(adjResults.get(id)!);
+      }
+      i = j;
       continue;
     }
-    if (msg.role === "toolResult") {
-      if (!msg.toolCallId || !emittedCalls.has(msg.toolCallId) || emittedResults.has(msg.toolCallId)) continue;
-      emittedResults.add(msg.toolCallId);
-    }
     out.push(msg);
+    i++;
   }
   return out;
 }
