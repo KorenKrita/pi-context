@@ -114,16 +114,17 @@ test("pi-codemode + Ultimate ACM: target='turn' folds exploration with zero chec
     ],
   });
 
-  // Verify Pure-Dao guidelines flow natively into the codemode tool description with zero legacy leak, zero truncation, and zero duplicate system section
+  // Verify Dao lives cleanly in systemPrompt and crisp tool contracts (Shu) live in codemode description with zero overlap or legacy leak
   const cmToolDesc = res.activeTools.find((t) => t.name === "codemode")?.description ?? "";
-  expect(cmToolDesc).toContain("Compression is intelligence");
+  expect(res.capturedSystemPrompt).toContain("PI-CONTEXT:ACM-CORE");
+  expect(res.capturedSystemPrompt).toContain("Understanding is compression; clarity is power.");
   expect(cmToolDesc).toContain("acm_travel:");
   expect(cmToolDesc).toContain("acm_timeline:");
   expect(cmToolDesc).toContain("target: '<id>'");
   expect(cmToolDesc).toContain("never required before calling acm_travel.");
+  expect(cmToolDesc).not.toContain("Understanding is compression");
   expect(cmToolDesc).not.toContain("nodeId");
   expect(cmToolDesc).not.toContain("Use acm_checkpoint at phase boundaries");
-  expect(res.capturedSystemPrompt).not.toContain("PI-CONTEXT:ACM-CORE");
 
   const afterTravelCtx = res.seenContexts[2]!;
   const afterTravelJson = JSON.stringify(afterTravelCtx.messages);

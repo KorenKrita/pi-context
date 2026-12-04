@@ -8,6 +8,7 @@ import { ANCHOR_SEARCH_WINDOW, isReservedTargetName, optionalString, sanitizeTer
 import { deriveReturnTicketName } from "./handoff.js";
 import { prevalidateBranchWithSummary, prevalidateCheckpointLabel } from "./host-bridge.js";
 import { buildLabelMaps, type LabelMaps } from "./label-journal.js";
+import { ACM_CORE_MARKER } from "./generated-guidance.js";
 import { AcmSessionRuntime } from "./runtime.js";
 import { extractTextFromContent, findInTree, formatEntryLabel, isValidEntryId, resolveTargetId } from "./target-resolution.js";
 import { registerCheckpointTool } from "./checkpoint-tool.js";
@@ -16,15 +17,28 @@ import { analyzeToolProtocol, findContainingAssistantToolBatch, hasOpenUserTurnA
 import { executeTravelMutation } from "./travel-coordinator.js";
 
 /**
- * Pure Dao guidance attached natively to the ACM tools' promptGuidelines so it
- * flows directly into pi-codemode's tool description (and into Pi's standard
- * tool guidelines when codemode is absent) — zero duplicate system sections,
- * zero legacy ritual leak, optimized strictly for context cleanliness.
+ * Pure Dao (system prompt): first-principles philosophy of context compression.
+ * Tool mechanics ("Shu") live exclusively in the tool descriptions & guidelines
+ * below (which pi-codemode folds directly into the codemode tool declaration),
+ * keeping Dao and Shu strictly separated with zero overlap.
  */
+export const IDEAL_DAO_GUIDANCE = `${ACM_CORE_MARKER}
+## Agentic Context Management
+
+**Understanding is compression; clarity is power.**
+
+Every investigation produces two things: raw trails (logs, dead ends, verbose reads, scaffolding) and durable insight (causes, constraints, decisions, exact anchors). Raw trails are the cost of reaching insight — once insight crystallizes, keeping the trails in front of you does not preserve intelligence, it dilutes it.
+
+Your active context is the mind's workspace for the next step of thought, not an audit log of the past. The session tree already remembers everything you fold — reversibly and searchably. Because history is safe in the archive, you are free to keep the present razor-sharp.
+
+- **Fold at seams of understanding, not on a clock**: Whenever an exploration pass, dead end, heavy read, or sub-phase has yielded a cleaner truth than its raw trail, distill it via \`acm_travel\` before carrying that noise forward. When the present is already clear and brief, leave it untouched.
+- **Compress uncertainty without counterfeiting certainty**: Mid-flight ambiguity is itself a sharp cognitive object. Preserve competing hypotheses, evidence for and against, open variables, and the discriminating next check — never flatten unknown into known.
+- **Hand off to a fresh mind**: A great fold lets a fresh version of yourself continue without losing precision — carrying spoken user constraints not on disk, causal chains, exact paths/values needed next, and pointers back to archived detail.
+- **Context is not reality**: Folding reshapes conversation memory only; files, processes, and external state remain untouched.`;
+
+/** Crisp tool contracts ("Shu") folded natively into codemode's tool declaration. */
 export const IDEAL_TRAVEL_GUIDELINES: readonly string[] = [
-  "Compression is intelligence: your context window is a cognitive working set for your next step of reasoning, not a raw transcript. Raw exploration trails, noisy logs, large doc ingests, dead ends, and completed sub-phases dilute attention.",
-  "Ask continuously: \"Is this raw stretch still the cleanest representation for what I need to reason about next?\" Whenever a noisy pass, large read, dead end, or sub-phase has yielded its durable signal, fold it promptly via `await acm_travel({ target, summary, backupCurrentHeadAs? })` (direct global in codemode; terminal control that seals the cell immediately) before carrying that baggage into later turns. Avoid thrash (folding details you must reread right away) and leave already-clean short tasks unfolded.",
-  "Preserve uncertainty fidelity (compress competing hypotheses, supporting/refuting facts, open variables, and discriminators — never flatten unknown into known) and continuation fidelity (spoken user constraints not on disk, causal chains, exact paths/values/identifiers needed next, and recovery pointers). Traveling rewrites conversation context only — never files, processes, or external state; replaced history stays archived in the tree with an automatic return ticket.",
+  "Direct global in codemode (terminal control — seals the cell immediately): `await acm_travel({ target, summary, backupCurrentHeadAs? })`.",
   "Zero-lookup targets: `\"turn\"` (default — keeps the current user request verbatim and folds earlier exploration or sub-phases in this turn), a unique 15–35 char verbatim quote from any earlier active-path message, a checkpoint name, a node ID, or `\"root\"` (folds the entire session including the first user message — only use when pivoting to a brand-new phase, and carry any still-active global requirements inside `summary`).",
 ];
 
@@ -300,19 +314,29 @@ function buildSafeFallback(messages: readonly AgentMessage[]): AgentMessage[] {
 }
 
 /**
- * Ultimate Pure-Dao ACM extension (codemode-native):
- * - Pure Dao guidance & exact tool contracts live natively in tool descriptions
- *   and promptGuidelines (auto-folded into codemode's tool declaration, zero
- *   duplicate system prompt section, zero legacy 9/23 guideline leakage)
- * - Zero gauge (no tool_result suffix decoration)
- * - Free-form summary on acm_travel with zero-lookup targeting ("turn", unique
- *   active-path quote with protocol-safe snapping, checkpoint, node ID, "root")
+ * Ultimate Pure-Dao ACM extension (Dao in system prompt, Shu in codemode tools):
+ * - First-principles Pure Dao guidance in system prompt (zero tool-param clutter)
+ * - Exact zero-lookup tool contracts natively inside tool descriptions/promptGuidelines
+ *   (auto-folded into codemode's tool declaration with zero overlap or legacy leak)
+ * - Zero gauge, free-form summary, zero-lookup targeting ("turn", unique active-path
+ *   quote with protocol-safe snapping, checkpoint, node ID, "root")
  * - Full engineering safety: transactional branch mutation, auto return ticket,
  *   protocol-valid context normalization, orphan toolResult repair, and timeline search.
  */
 export function createIdealAcmExtension() {
   return function registerIdealAcmExtension(pi: ExtensionAPI): void {
     const runtime = new AcmSessionRuntime();
+
+    pi.on("before_agent_start", (event) => {
+      if (event.systemPrompt.includes(ACM_CORE_MARKER)) return undefined;
+      const forced = event.systemPromptOptions.forceSystemPrompt;
+      if (forced !== undefined) return { systemPrompt: `${forced}\n\n${IDEAL_DAO_GUIDANCE}` };
+      event.systemPromptOptions.sections = {
+        ...event.systemPromptOptions.sections,
+        acm_core: IDEAL_DAO_GUIDANCE,
+      };
+      return undefined;
+    });
 
     registerCheckpointTool(pi, runtime, {
       description: IDEAL_CHECKPOINT_DESCRIPTION,
