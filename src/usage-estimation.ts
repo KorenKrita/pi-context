@@ -1,5 +1,5 @@
-import { estimateTokens, type AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { estimateTokens, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { calculateContextUsagePressure, formatContextUsagePressure, formatTokenCount } from "./context-pressure.js";
 
 /** Fixed token overhead for a branch_summary entry in travel usage estimates. */

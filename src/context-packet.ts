@@ -6,6 +6,7 @@ import { ACM_CONTINUATION_MARKER, buildCanonicalHandoff, type HandoffInput } fro
 import { analyzeToolProtocol, type ToolProtocolDefect, type ToolProtocolRepair } from "./tool-protocol.js";
 
 export { ACM_CONTINUATION_MARKER } from "./handoff.js";
+export const ACM_IDEAL_CONTINUATION_MARKER = "<!-- PI-CONTEXT:ACM-IDEAL-CONTINUATION:v1 -->";
 
 export type AcmProtocolNormalization = {
   kind: "removed_applied_acm_travel_receipt";
@@ -74,12 +75,17 @@ function receiptIdentity(message: AgentMessage): string | undefined {
   }
 }
 
+function isIdealFreeformHandoff(summary: string): boolean {
+  if (!summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER)) return false;
+  return summary.slice(ACM_IDEAL_CONTINUATION_MARKER.length).trim().length > 0;
+}
+
 function trustedTravelSummaryDetails(entry: SessionEntry | undefined): TrustedAcmTravelSummaryDetails | undefined {
   if (
     entry?.type !== "branch_summary"
     || entry.fromHook !== true
     || typeof entry.summary !== "string"
-    || !isCanonicalAcmHandoff(entry.summary)
+    || (!isCanonicalAcmHandoff(entry.summary) && !isIdealFreeformHandoff(entry.summary))
   ) return undefined;
   const details = record(entry.details);
   const toolCallId = typeof details?.toolCallId === "string" && details.toolCallId.trim().length > 0
@@ -100,7 +106,7 @@ function trustedTravelSummaryDetails(entry: SessionEntry | undefined): TrustedAc
     : undefined;
   if (
     details?.kind !== "acm_travel"
-    || details.handoffVersion !== 1
+    || (details.handoffVersion !== 1 && details.handoffVersion !== 2)
     || typeof details.currentUserTurnOpen !== "boolean"
     || !toolCallId
     || !originId
@@ -268,12 +274,12 @@ function trustedContinuationQueues(
     if (
       entry.type !== "branch_summary"
       || typeof entry.summary !== "string"
-      || !entry.summary.startsWith(ACM_CONTINUATION_MARKER)
+      || (!entry.summary.startsWith(ACM_CONTINUATION_MARKER) && !entry.summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER))
     ) continue;
     const details = typeof entry.details === "object" && entry.details !== null
       ? entry.details as Record<string, unknown>
       : undefined;
-    if (details?.kind !== "acm_travel" || details.handoffVersion !== 1) continue;
+    if (details?.kind !== "acm_travel" || (details.handoffVersion !== 1 && details.handoffVersion !== 2)) continue;
     const key = continuationKey(entry.summary, entry.fromId, new Date(entry.timestamp).getTime());
     const queue = queues.get(key) ?? [];
     queue.push({
@@ -295,7 +301,7 @@ function trustedContinuationMetadata(
   if (
     message.role !== "branchSummary"
     || typeof message.summary !== "string"
-    || !message.summary.startsWith(ACM_CONTINUATION_MARKER)
+    || (!message.summary.startsWith(ACM_CONTINUATION_MARKER) && !message.summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER))
   ) return undefined;
   const key = continuationKey(message.summary, message.fromId, message.timestamp);
   const candidates = trusted.get(key);
@@ -310,6 +316,28 @@ function trustedContinuationMetadata(
 
 function projectContinuation(message: AgentMessage, metadata: TrustedContinuationMetadata): AgentMessage {
   if (message.role !== "branchSummary" || typeof message.summary !== "string") return message;
+  if (message.summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER)) {
+    const summaryText = message.summary.slice(ACM_IDEAL_CONTINUATION_MARKER.length).replace(/^\n/, "");
+    return {
+      role: "custom",
+      customType: "acm:continuation",
+      content: [
+        "[ACM CONTINUATION]",
+        "Travel completed. Earlier requests visible above are historical context — do not repeat them unless your handoff below continues them.",
+        ...(metadata.target ? [
+          `Folded back to '${metadata.target}'. Replaced history stays in the session tree${metadata.returnTicket ? ` (return ticket: '${metadata.returnTicket}')` : ""}.`,
+        ] : []),
+        ...(metadata.currentUserTurnOpen ? [
+          "The current user turn is still open; continue until you deliver the answer to the user.",
+        ] : []),
+        "",
+        summaryText,
+      ].join("\n"),
+      display: false,
+      details: { kind: "acm-continuation", version: 2, fromId: message.fromId },
+      timestamp: message.timestamp,
+    };
+  }
   const handoff = message.summary.slice(ACM_CONTINUATION_MARKER.length).replace(/^\n/, "");
   const goal = canonicalField(handoff, "Goal", "State");
   const next = canonicalField(handoff, "NEXT");

@@ -318,7 +318,7 @@ export function findContainingAssistantToolBatch(
     }
     const toolCallBlocks = entry.message.content.filter(isToolCallLike);
     const validCalls = toolCallBlocks.filter(isToolCallBlock);
-    if (validCalls.some((call) => call.id === toolCallId)) {
+    if (validCalls.some((call) => call.id === toolCallId || toolCallId.startsWith(`${call.id}/`))) {
       return { entryId: entry.id, entryIndex, toolCallCount: toolCallBlocks.length };
     }
   }

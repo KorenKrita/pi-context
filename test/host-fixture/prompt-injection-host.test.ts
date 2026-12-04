@@ -53,7 +53,7 @@ test("ACM CORE injects once through the exact Pi before_agent_start hook", async
       getSystemPromptOptions: () => ({ cwd: tempDir }),
     });
 
-    const first = await runner.emitBeforeAgentStart("hello", undefined, { cwd: tempDir });
+    const first = await runner.emitBeforeAgentStart({ trigger: "user", prompt: "hello" }, { cwd: tempDir });
     const section = first.systemPromptOptions.sections?.["acm_core"];
     expect(section).toBeDefined();
     expect(section).toStartWith(generated.ACM_CORE_MARKER);
@@ -62,7 +62,7 @@ test("ACM CORE injects once through the exact Pi before_agent_start hook", async
     // Structured section, not a forced whole-prompt replacement.
     expect(first.systemPromptOptions.forceSystemPrompt).toBeUndefined();
 
-    const second = await runner.emitBeforeAgentStart("again", undefined, first.systemPromptOptions);
+    const second = await runner.emitBeforeAgentStart({ trigger: "user", prompt: "again" }, first.systemPromptOptions);
     expect(second.systemPromptOptions.sections?.["acm_core"]).toBe(section!);
     expect(second.systemPromptOptions.forceSystemPrompt).toBeUndefined();
   } finally {

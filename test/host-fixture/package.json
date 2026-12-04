@@ -3,13 +3,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "verify": "bun install --frozen-lockfile && bun ./build-source.mjs && bun test --preload ./ledger-guard.ts ./version.test.ts ./prompt-injection-host.test.ts ./tree-navigation-host.test.ts ./tool-protocol.test.ts ./travel-host.test.ts ./session-resume-host.test.ts ./fold-provider-host.test.ts"
+    "verify": "bun install && bun ./build-source.mjs && bun test --preload ./ledger-guard.ts ./version.test.ts ./prompt-injection-host.test.ts ./tree-navigation-host.test.ts ./tool-protocol.test.ts ./travel-host.test.ts ./session-resume-host.test.ts ./fold-provider-host.test.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "0.87.1",
-    "@earendil-works/pi-ai": "0.87.1",
-    "@earendil-works/pi-coding-agent": "0.87.1",
-    "@earendil-works/pi-tui": "0.87.1",
+    "@earendil-works/pi-agent-core": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@earendil-works/pi-tui": "1.6.0",
+    "typebox": "^1.0.0",
     "proper-lockfile": "4.1.2"
   }
 }
