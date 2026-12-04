@@ -559,6 +559,7 @@ export interface AcmTimelinePromptOverrides {
   description?: string;
   promptSnippet?: string;
   promptGuidelines?: string[];
+  minimal?: boolean;
 }
 
 export function registerTimelineTool(pi: ExtensionAPI, runtime: AcmSessionRuntime, overrides?: AcmTimelinePromptOverrides): void {
@@ -1262,21 +1263,25 @@ export function registerTimelineTool(pi: ExtensionAPI, runtime: AcmSessionRuntim
       } else {
         activePathLine = `• Active Path:      ${branch.length} tree node(s) — the LLM context follows this path`;
       }
-      const hudParts = [
-        "[Context Dashboard]",
-        ...usageLines,
-        activePathLine,
-        ...(activeSummaryDepth > 0
-          ? [`• Handoff Layers:   ${activeSummaryDepth} on the current path — each layer is one fold's summary standing in for replaced history`]
-          : []),
-        ...(offPathHandoffs > 0
-          ? [`• Off-path Handoffs: ${offPathHandoffs} branch point(s) with archived handoffs`]
-          : []),
-        nearestCheckpoint
-          ? `• Last Save Point:  '${boundedTimelineValue(nearestCheckpoint)}' — ${msgsSinceCheckpoint} user/assistant message${msgsSinceCheckpoint === 1 ? "" : "s"} back (${stepsSinceCheckpoint} tree nodes)`
-          : `• Last Save Point:  none on this path yet (${msgsSinceCheckpoint} user/assistant message${msgsSinceCheckpoint === 1 ? "" : "s"} so far)`,
-        `• Fold Projection:  ${foldProjectionText}`,
-      ];
+      const hudParts = overrides?.minimal
+        ? [
+          `[ACM Timeline · view=${params.view} · ${branch.length} nodes on active path]`,
+        ]
+        : [
+          "[Context Dashboard]",
+          ...usageLines,
+          activePathLine,
+          ...(activeSummaryDepth > 0
+            ? [`• Handoff Layers:   ${activeSummaryDepth} on the current path — each layer is one fold's summary standing in for replaced history`]
+            : []),
+          ...(offPathHandoffs > 0
+            ? [`• Off-path Handoffs: ${offPathHandoffs} branch point(s) with archived handoffs`]
+            : []),
+          nearestCheckpoint
+            ? `• Last Save Point:  '${boundedTimelineValue(nearestCheckpoint)}' — ${msgsSinceCheckpoint} user/assistant message${msgsSinceCheckpoint === 1 ? "" : "s"} back (${stepsSinceCheckpoint} tree nodes)`
+            : `• Last Save Point:  none on this path yet (${msgsSinceCheckpoint} user/assistant message${msgsSinceCheckpoint === 1 ? "" : "s"} so far)`,
+          `• Fold Projection:  ${foldProjectionText}`,
+        ];
       if (ignoredParams.length > 0) {
         hudParts.push(`• Ignored Params:   ${ignoredParams.join("; ")}`);
       }
@@ -1301,7 +1306,11 @@ export function registerTimelineTool(pi: ExtensionAPI, runtime: AcmSessionRuntim
             : params.view === "node"
               ? GUIDANCE_CUES.timelineNode
               : GUIDANCE_CUES.timelineTree;
-      hudParts.push(`• Guidance:        ${cue}`, "---------------------------------------------------");
+      if (overrides?.minimal) {
+        hudParts.push("---------------------------------------------------");
+      } else {
+        hudParts.push(`• Guidance:        ${cue}`, "---------------------------------------------------");
+      }
 
       const hudOutput = hudParts.join("\n");
       const bodyOutput = lines.join("\n") || "(Root Path Only)";

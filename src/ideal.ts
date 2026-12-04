@@ -431,6 +431,7 @@ export function createIdealAcmExtension() {
       description: IDEAL_TIMELINE_DESCRIPTION,
       promptSnippet: "Inspect active context or search/read folded history",
       promptGuidelines: [...IDEAL_TIMELINE_GUIDELINES],
+      minimal: true,
     });
 
     // Move 37: Non-blocking post-reply fold (zero extra round-trip)
@@ -749,42 +750,53 @@ export function createIdealAcmExtension() {
       pendingFolds.delete(sessionManager as object);
 
       const branch = sessionManager.getBranch();
-      const leafEntry = branch[branch.length - 1];
-      if (!leafEntry || leafEntry.type !== "message" || leafEntry.message.role !== "assistant") return;
-      const finalMsg = leafEntry.message;
+      // Earlier extensions (e.g. token-stats, pi-autoname) may append custom/session_info
+      // metadata entries during agent_end before us; scan backward to the trailing message.
+      let finalEntry: SessionEntry | undefined;
+      let finalIndex = -1;
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const candidate = branch[i]!;
+        if (candidate.type === "message") {
+          finalEntry = candidate;
+          finalIndex = i;
+          break;
+        }
+      }
+      if (!finalEntry || finalEntry.type !== "message" || finalEntry.message.role !== "assistant") return;
+      const finalMsg = finalEntry.message;
       if (finalMsg.stopReason === "aborted" || finalMsg.stopReason === "error") return;
-      if (getAssistantToolCallIds(leafEntry).length > 0) return;
+      if (getAssistantToolCallIds(finalEntry).length > 0) return;
 
-      const branchIds = new Set(branch.map((e) => e.id));
-      if (!branchIds.has(pending.targetId) || leafEntry.id === pending.targetId) return;
+      const targetIndex = branch.findIndex((e) => e.id === pending.targetId);
+      if (targetIndex < 0 || finalIndex <= targetIndex) return;
 
       const entries = sessionManager.getEntries();
       const labelMaps = runtime.labelMapsFor(sessionManager, entries, () => buildLabelMaps(entries));
       const snapshot = createAcmPacketSnapshot(sessionManager);
-      const curPacket = snapshot.rebuild(leafEntry.id);
+      const curPacket = snapshot.rebuild(finalEntry.id);
       if (!curPacket.ok || curPacket.value.protocol.status === "invalid") return;
       const branchPre = prevalidateBranchWithSummary(sessionManager, pending.targetId);
       if (!branchPre.ok) return;
 
       let backupPlan: Parameters<typeof executeTravelMutation>[0]["backup"];
       let returnTicketName: string | null = null;
-      const existingTicket = labelMaps.entryToLabel.get(leafEntry.id);
+      const existingTicket = labelMaps.entryToLabel.get(finalEntry.id);
       const desiredTicket = pending.explicitBackup
         ?? existingTicket
         ?? deriveReturnTicketName(
           pending.summaryText.slice(0, 80),
           (name) => labelMaps.labelToEntryId.has(name) || isIdealReservedTargetName(name),
         );
-      const backupPre = prevalidateCheckpointLabel(sessionManager, leafEntry.id, desiredTicket);
+      const backupPre = prevalidateCheckpointLabel(sessionManager, finalEntry.id, desiredTicket);
       if (backupPre.ok) {
-        backupPlan = { targetId: leafEntry.id, name: desiredTicket, prevalidation: backupPre.value };
+        backupPlan = { targetId: finalEntry.id, name: desiredTicket, prevalidation: backupPre.value };
         returnTicketName = desiredTicket;
       }
 
       const targetBranchIds = new Set(sessionManager.getBranch(pending.targetId).map((e) => e.id));
       const existingPreserved = buildPreservedTimelineStack(entries, labelMaps, targetBranchIds).map((item) => item.name);
       const preservedTimelines = [
-        ...(returnTicketName && !targetBranchIds.has(leafEntry.id) ? [returnTicketName] : []),
+        ...(returnTicketName && !targetBranchIds.has(finalEntry.id) ? [returnTicketName] : []),
         ...existingPreserved.filter((n) => n !== returnTicketName),
       ].slice(0, 3);
 
@@ -799,7 +811,7 @@ export function createIdealAcmExtension() {
         preservedTimelines,
         toolCallId: pending.armedToolCallId,
         currentUserTurnOpen: false,
-        originId: leafEntry.id,
+        originId: finalEntry.id,
         target: pending.targetRaw,
         targetId: pending.targetId,
         backupCurrentHeadAs: returnTicketName,

@@ -137,7 +137,10 @@ test("pi-codemode + Ultimate ACM: target='turn' folds cleanly, drops acm_checkpo
   expect(afterTravelJson).toContain("confirmed red herring");
   expect(afterTravelJson).not.toContain("RED_HERRING_LINE\\nRED_HERRING_LINE");
   expect(afterTravelCtx.messages.every((m) => m.role !== "toolResult")).toBe(true);
-  expect(JSON.stringify(res.seenContexts[3]!.messages)).toContain("RED_HERRING_LINE");
+  const afterSearchJson = JSON.stringify(res.seenContexts[3]!.messages);
+  expect(afterSearchJson).toContain("RED_HERRING_LINE");
+  expect(afterSearchJson).not.toContain("[Context Dashboard]");
+  expect(afterSearchJson).not.toContain("Last Save Point");
   expect(JSON.stringify(res.seenContexts[1]!.messages)).not.toContain("[ctx ");
 });
 
@@ -249,9 +252,16 @@ test("Ultimate ACM without codemode: direct acm_travel freeform-v1 receipt & pur
   expect(afterBack).toContain("Arrived at a preserved timeline. Resume seamlessly from this restored context.");
 });
 
-test("pi-codemode + Ultimate ACM (Move 37): acm_fold_after folds atomically at agent_end with zero extra turn and keeps final reply", async () => {
+test("pi-codemode + Ultimate ACM (Move 37): acm_fold_after folds atomically at agent_end even when earlier extensions append metadata entries, and timeline omits legacy dashboard", async () => {
+  const metadataWriterExt: ExtensionFactory = (pi) => {
+    pi.on("agent_end", (_ev, ctx) => {
+      const sm = ctx.sessionManager as unknown as { appendCustomEntry?: (t: string, d: unknown) => void; appendSessionInfo?: (n: string) => void };
+      sm.appendCustomEntry?.("token-stats", { tokens: 123 });
+      sm.appendSessionInfo?.("Auto-named Session");
+    });
+  };
   const res = await runFauxSession({
-    extensionFactories: [createIdealAcmExtension(), makeCmExt()],
+    extensionFactories: [metadataWriterExt, createIdealAcmExtension(), makeCmExt()],
     turns: [
       "Inspect noise.txt, find the answer, and arm a zero-extra-turn post-reply fold.",
       "Follow-up: confirm what you found without rereading noise.txt.",
