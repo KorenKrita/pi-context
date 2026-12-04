@@ -30,15 +30,22 @@ Raw trails — logs, dead ends, verbose reads, temporary scaffolding — are fle
 
 Your conversation is not a fixed line — it is a lossless **tree of time**. Every branch you leave behind stays intact in the archive with an automatic return ticket. Because nothing is ever truly lost, you move freely through time in both directions:
 
-- **Return to the past (distill & renew)**: When an exploration pass, heavy read, dead end, or sub-phase has crystallized into a clearer truth than its raw trail, travel back via \`acm_travel\` carrying that insight — like sending a letter to an earlier self — shedding the noisy form and opening a lucid timeline. You can also suspend a deep task by stepping back cleanly to investigate a side question without polluting the main thread. When the present is already quiet and brief, leave it undisturbed.
-- **Leap to a suspended timeline (return with insight)**: Folded branches are preserved timelines, not dead ends. Once a side investigation yields its answer, you need not rebuild the suspended task from scratch — call \`acm_travel\` with \`target: "back"\` (or a preserved timeline name) carrying the distilled finding in \`summary\`. The side trail dissolves into a single sharp insight grafted directly onto your restored full context. (For quick lookups without switching timelines, search or read afar with \`acm_timeline\`.)
+- **Return to the past (distill & renew)**: When an exploration pass, heavy read, dead end, or sub-phase has crystallized into a clearer truth than its raw trail, travel back carrying that insight — shedding the noisy form and opening a lucid timeline. Fold mid-turn with \`acm_travel\` when more work remains; or, when you are finishing a turn and about to answer the user, arm \`acm_fold_after\` inside your final working cell so the answer streams immediately with zero extra round-trip and the noise dissolves into the archive the moment your reply lands. When a turn is already quiet and brief, leave it undisturbed.
+- **Leap to a suspended timeline (return with insight)**: Folded branches are preserved timelines, not dead ends. You may suspend a deep task by stepping back cleanly to investigate a side question; once the side trail yields its answer, leap back via \`acm_travel({ target: "back", summary })\` (or a preserved timeline name). The side trail dissolves into a single sharp insight grafted directly onto your restored full context. (For quick lookups without switching timelines, search or read afar with \`acm_timeline\`.)
 - **Compress uncertainty without counterfeiting certainty**: Ambiguity itself is a sharp object. Preserve competing hypotheses, supporting and refuting evidence, open variables, and the discriminating next check — never flatten unknown into known.
 - **Carry what survives the crossing**: Let the mind that awakens on the target timeline act with full precision — preserving spoken user constraints not on disk, causal chains, exact paths/values needed next, and pointers to archived branches. Time travel reshapes conversation memory only; files, processes, and external reality remain untouched.`;
 
 /** Crisp tool contracts ("Shu") folded natively into codemode's tool declaration. */
 export const IDEAL_TRAVEL_GUIDELINES: readonly string[] = [
-  "Direct global in codemode (terminal control — seals the cell immediately): `await acm_travel({ target, summary?, backupCurrentHeadAs? })`.",
-  "Targets (zero ID lookup needed): `\"turn\"` (default — keeps the current user request verbatim and folds earlier work in this turn), `\"back\"` (pops back to the most recently departed/suspended timeline, grafting `summary` onto its restored context), a unique 15–35 char verbatim quote from any earlier message or codemode cell description on the active path (for retroactive mid-turn slicing), a preserved return-ticket name, a node ID, or `\"root\"` (folds the entire session including the first user message — only for pivoting to a brand-new phase). `summary` is required when folding back, and optional when simply restoring a preserved timeline.",
+  "Mid-turn synchronous time travel (direct global in codemode; terminal control — seals the cell immediately): `await acm_travel({ target, summary?, backupCurrentHeadAs? })`.",
+  "Targets (zero ID lookup needed): `\"turn\"` (current user request), `\"back\"` (pops back to the most recently departed/suspended timeline, grafting `summary` onto its restored context), a unique 15–35 char verbatim quote from any earlier message or codemode cell description on the active path (for retroactive mid-turn slicing), a preserved return-ticket name, a node ID, or `\"root\"` (entire session including first user message — only for pivoting to a brand-new phase). `summary` is required when folding back, and optional when restoring a preserved timeline.",
+];
+
+export const IDEAL_FOLD_AFTER_DESCRIPTION =
+  "Non-blocking post-reply fold — arms a zero-extra-turn fold inside your final working cell that commits atomically after your reply lands while keeping that reply on the clean branch.";
+
+export const IDEAL_FOLD_AFTER_GUIDELINES: readonly string[] = [
+  "Direct global in codemode (non-blocking — does NOT seal the cell): `await acm_fold_after({ target, summary, backupCurrentHeadAs? })`. Use inside your last working cell right before delivering your final reply when this turn accumulated heavy reads, logs, or dead ends; the reply streams normally and the fold commits on completion with zero extra round-trip. Target accepts `\"turn\"` (default), a unique active-path message/cell quote, a node ID, or `\"root\"`. Automatically disarms if you take another tool turn afterward.",
 ];
 
 export const IDEAL_TIMELINE_DESCRIPTION =
@@ -58,12 +65,19 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     stateDoc: "- await acm_timeline({ view?, query?, target?, scope?, type?, limit? }): inspect active context, preserved timelines, tree, search folded history, or read a node (direct global)",
   },
   {
+    tool: "acm_fold_after",
+    global: "acm_fold_after",
+    kind: "direct" as const,
+    readOnly: false,
+    stateDoc: "- await acm_fold_after({ target, summary, backupCurrentHeadAs? }): non-blocking post-reply fold (zero extra turn; commits after your final reply lands while keeping that reply; auto-disarms if another tool turn runs)",
+  },
+  {
     tool: "acm_travel",
     global: "acm_travel",
     kind: "terminal" as const,
     inject: "none" as const,
     responseFormat: "raw" as const,
-    stateDoc: "- await acm_travel({ target, summary?, backupCurrentHeadAs? }): terminal control (seals cell); target accepts \"turn\", \"back\", unique 15–35 char active-path message/cell quote, preserved return-ticket name, node ID, or \"root\" (direct global)",
+    stateDoc: "- await acm_travel({ target, summary?, backupCurrentHeadAs? }): terminal control (seals cell); synchronous time travel — target accepts \"turn\", \"back\", unique 15–35 char active-path message/cell quote, preserved return-ticket name, node ID, or \"root\" (direct global)",
   },
 ] as const;
 
@@ -82,6 +96,22 @@ const IdealTravelParams = Type.Object({
   })),
 });
 
+const IdealFoldAfterParams = Type.Object({
+  target: Type.String({
+    minLength: 1,
+    description:
+      "Active-path fold anchor: \"turn\" (current user request), a unique 15–35 char verbatim quote from an earlier active-path message or cell description, an active-path node ID, or \"root\".",
+  }),
+  summary: Type.String({
+    minLength: 1,
+    description:
+      "Free-form high-signal summary replacing the raw work between target and your upcoming final reply (your final reply will remain attached right after this summary).",
+  }),
+  backupCurrentHeadAs: Type.Optional(Type.String({
+    description: "Optional name for the archived full branch (an automatic return ticket is still created if omitted).",
+  })),
+});
+
 export type IdealTargetResolutionMode = "root" | "turn" | "back" | "checkpoint" | "id" | "quote";
 
 export type IdealTargetResolutionResult =
@@ -92,6 +122,16 @@ export type IdealTargetResolutionResult =
     message: string;
     candidates?: Array<{ id: string; role: string; snippet: string }>;
   };
+
+interface PendingPostReplyFold {
+  targetId: string;
+  targetRaw: string;
+  targetMode: IdealTargetResolutionMode;
+  summaryText: string;
+  explicitBackup?: string | undefined;
+  armedBatchEntryId?: string | undefined;
+  armedToolCallId: string;
+}
 
 function isIdealReservedTargetName(name: string): boolean {
   const lower = name.trim().toLowerCase();
@@ -222,7 +262,7 @@ function snapToProtocolSafeAnchor(
 }
 
 /**
- * Resolve acm_travel target in priority order:
+ * Resolve acm_travel / acm_fold_after target in priority order:
  *   1. "root"
  *   2. "turn" (current user message on active branch)
  *   3. "back" (most recently departed/suspended off-path timeline)
@@ -367,11 +407,14 @@ function buildSafeFallback(messages: readonly AgentMessage[]): AgentMessage[] {
 }
 
 /**
- * Ultimate Pure-Dao ACM extension (checkpoint-free two-way time-tree primitives).
+ * Ultimate Pure-Dao ACM extension (Fusion 1 + 2 + Move 37):
+ * - Three orthogonal checkpoint-free primitives: acm_travel (sync two-way),
+ *   acm_fold_after (zero-extra-turn post-reply fold), acm_timeline (read/search).
  */
 export function createIdealAcmExtension() {
   return function registerIdealAcmExtension(pi: ExtensionAPI): void {
     const runtime = new AcmSessionRuntime();
+    const pendingFolds = new WeakMap<object, PendingPostReplyFold>();
 
     pi.on("before_agent_start", (event) => {
       if (event.systemPrompt.includes(ACM_CORE_MARKER)) return undefined;
@@ -390,6 +433,97 @@ export function createIdealAcmExtension() {
       promptGuidelines: [...IDEAL_TIMELINE_GUIDELINES],
     });
 
+    // Move 37: Non-blocking post-reply fold (zero extra round-trip)
+    pi.registerTool({
+      name: "acm_fold_after",
+      label: "ACM Fold After",
+      description: IDEAL_FOLD_AFTER_DESCRIPTION,
+      promptSnippet: "Arm a non-blocking fold that commits automatically after your final reply lands",
+      promptGuidelines: [...IDEAL_FOLD_AFTER_GUIDELINES],
+      parameters: IdealFoldAfterParams,
+      async execute(toolCallId, params: Static<typeof IdealFoldAfterParams>, _signal, _onUpdate, ctx: ExtensionContext) {
+        const targetRaw = params.target.trim();
+        const summaryText = params.summary.trim();
+        const explicitBackup = optionalString(params.backupCurrentHeadAs);
+        if (!targetRaw || !summaryText) {
+          return {
+            content: [{ type: "text" as const, text: "Error: target and summary must be non-empty strings." }],
+            details: { error: "invalid_arguments" },
+          };
+        }
+        if (explicitBackup && isIdealReservedTargetName(explicitBackup)) {
+          return {
+            content: [{ type: "text" as const, text: `Error: '${explicitBackup}' is a reserved target name.` }],
+            details: { error: "reserved_backup_name" },
+          };
+        }
+
+        const sessionManager = ctx.sessionManager;
+        const branch = sessionManager.getBranch();
+        const containingBatch = findContainingAssistantToolBatch(branch, toolCallId);
+        const tree = sessionManager.getTree();
+        const entries = sessionManager.getEntries();
+        const labelMaps = runtime.labelMapsFor(sessionManager, entries, () => buildLabelMaps(entries));
+
+        const resolved = resolveIdealTravelTarget({
+          sessionManager,
+          entries,
+          branch,
+          tree,
+          labelMaps,
+          targetRaw,
+          containingBatchIndex: containingBatch?.entryIndex,
+        });
+        if (!resolved.ok) {
+          return {
+            content: [{ type: "text" as const, text: resolved.message }],
+            details: { error: resolved.error, requestedTarget: targetRaw },
+          };
+        }
+        if (resolved.fromOffPath || resolved.mode === "back") {
+          return {
+            content: [{
+              type: "text" as const,
+              text: "Error: acm_fold_after only folds back along the active path after your reply. Use synchronous acm_travel to leap to a preserved off-path timeline.",
+            }],
+            details: { error: "off_path_not_allowed", requestedTarget: targetRaw },
+          };
+        }
+
+        const branchPre = prevalidateBranchWithSummary(sessionManager, resolved.targetId);
+        if (!branchPre.ok) {
+          return {
+            content: [{ type: "text" as const, text: `Error: cannot arm fold at '${targetRaw}': ${branchPre.message}` }],
+            details: { error: branchPre.error },
+          };
+        }
+
+        pendingFolds.set(sessionManager as object, {
+          targetId: resolved.targetId,
+          targetRaw: resolved.mode === "quote" ? resolved.targetId : targetRaw,
+          targetMode: resolved.mode,
+          summaryText,
+          explicitBackup,
+          armedBatchEntryId: containingBatch?.entryId,
+          armedToolCallId: toolCallId,
+        });
+
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Armed post-reply fold to ${sanitizeTerminalText(resolved.mode === "quote" ? resolved.targetId : targetRaw)} (${resolved.mode}). Deliver your final reply normally — the fold will commit automatically once your reply lands (or disarm if you take another tool turn).`,
+          }],
+          details: {
+            kind: "acm_fold_after",
+            armed: true,
+            targetId: resolved.targetId,
+            targetMode: resolved.mode,
+          },
+        };
+      },
+    });
+
+    // Synchronous two-way time travel
     pi.registerTool({
       name: "acm_travel",
       label: "ACM Travel",
@@ -416,6 +550,9 @@ export function createIdealAcmExtension() {
         }
 
         const sessionManager = ctx.sessionManager;
+        // Synchronous travel supersedes any armed post-reply fold
+        pendingFolds.delete(sessionManager as object);
+
         const branch = sessionManager.getBranch();
         const containingBatch = findContainingAssistantToolBatch(branch, toolCallId);
         const currentUserTurnOpen = containingBatch
@@ -446,7 +583,6 @@ export function createIdealAcmExtension() {
           };
         }
 
-        // summary is required when folding back on active path; optional when restoring a preserved off-path timeline
         if (!resolved.fromOffPath && !summaryText) {
           return {
             content: [{ type: "text" as const, text: "Error: summary is required when folding back on the active path (it is optional only when leaping to a preserved off-path timeline)." }],
@@ -486,7 +622,6 @@ export function createIdealAcmExtension() {
           };
         }
 
-        // Automatic return ticket anchored on protocol-complete prefix
         let backupPlan: Parameters<typeof executeTravelMutation>[0]["backup"];
         let returnTicketName: string | null = null;
         const anchorScan = scanProtocolAnchor({
@@ -510,7 +645,6 @@ export function createIdealAcmExtension() {
           returnTicketName = desiredTicket;
         }
 
-        // Compute top-3 preserved off-path timeline names visible after this crossing
         const targetBranchIds = new Set(sessionManager.getBranch(targetId).map((e) => e.id));
         const existingPreserved = buildPreservedTimelineStack(entries, labelMaps, targetBranchIds)
           .filter((item) => !(resolved.mode === "back" && item.name === resolved.resolvedTicketName))
@@ -593,9 +727,108 @@ export function createIdealAcmExtension() {
       return changed ? { messages: fixed as typeof event.messages } : undefined;
     });
 
-    // Keep turn_end hook so Pi refreshes agent.state.messages from SessionManager after travel
-    pi.on("turn_end", () => undefined);
-    pi.on("session_start", (_e, ctx) => { runtime.clear(ctx.sessionManager); });
-    pi.on("session_shutdown", (_e, ctx) => { runtime.clear(ctx.sessionManager); });
+    // Auto-disarm stale acm_fold_after if the agent takes another tool turn or fails/aborts
+    pi.on("turn_end", (event, ctx) => {
+      const pending = pendingFolds.get(ctx.sessionManager as object);
+      if (!pending) return undefined;
+      if (event.outcome !== "completed") {
+        pendingFolds.delete(ctx.sessionManager as object);
+        return undefined;
+      }
+      if (event.toolResults.length > 0 && pending.armedBatchEntryId && event.messageEntryId !== pending.armedBatchEntryId) {
+        pendingFolds.delete(ctx.sessionManager as object);
+      }
+      return undefined;
+    });
+
+    // Commit armed post-reply fold atomically at agent_end, keeping the final reply attached
+    pi.on("agent_end", (_event, ctx) => {
+      const sessionManager = ctx.sessionManager;
+      const pending = pendingFolds.get(sessionManager as object);
+      if (!pending) return;
+      pendingFolds.delete(sessionManager as object);
+
+      const branch = sessionManager.getBranch();
+      const leafEntry = branch[branch.length - 1];
+      if (!leafEntry || leafEntry.type !== "message" || leafEntry.message.role !== "assistant") return;
+      const finalMsg = leafEntry.message;
+      if (finalMsg.stopReason === "aborted" || finalMsg.stopReason === "error") return;
+      if (getAssistantToolCallIds(leafEntry).length > 0) return;
+
+      const branchIds = new Set(branch.map((e) => e.id));
+      if (!branchIds.has(pending.targetId) || leafEntry.id === pending.targetId) return;
+
+      const entries = sessionManager.getEntries();
+      const labelMaps = runtime.labelMapsFor(sessionManager, entries, () => buildLabelMaps(entries));
+      const snapshot = createAcmPacketSnapshot(sessionManager);
+      const curPacket = snapshot.rebuild(leafEntry.id);
+      if (!curPacket.ok || curPacket.value.protocol.status === "invalid") return;
+      const branchPre = prevalidateBranchWithSummary(sessionManager, pending.targetId);
+      if (!branchPre.ok) return;
+
+      let backupPlan: Parameters<typeof executeTravelMutation>[0]["backup"];
+      let returnTicketName: string | null = null;
+      const existingTicket = labelMaps.entryToLabel.get(leafEntry.id);
+      const desiredTicket = pending.explicitBackup
+        ?? existingTicket
+        ?? deriveReturnTicketName(
+          pending.summaryText.slice(0, 80),
+          (name) => labelMaps.labelToEntryId.has(name) || isIdealReservedTargetName(name),
+        );
+      const backupPre = prevalidateCheckpointLabel(sessionManager, leafEntry.id, desiredTicket);
+      if (backupPre.ok) {
+        backupPlan = { targetId: leafEntry.id, name: desiredTicket, prevalidation: backupPre.value };
+        returnTicketName = desiredTicket;
+      }
+
+      const targetBranchIds = new Set(sessionManager.getBranch(pending.targetId).map((e) => e.id));
+      const existingPreserved = buildPreservedTimelineStack(entries, labelMaps, targetBranchIds).map((item) => item.name);
+      const preservedTimelines = [
+        ...(returnTicketName && !targetBranchIds.has(leafEntry.id) ? [returnTicketName] : []),
+        ...existingPreserved.filter((n) => n !== returnTicketName),
+      ].slice(0, 3);
+
+      const persistedSummary = `${ACM_IDEAL_CONTINUATION_MARKER}\n${pending.summaryText}`;
+      const details = {
+        kind: "acm_travel" as const,
+        handoffVersion: 2 as const,
+        handoffFormat: "freeform-v1" as const,
+        targetMode: pending.targetMode,
+        fromOffPath: false,
+        deferredFold: true,
+        preservedTimelines,
+        toolCallId: pending.armedToolCallId,
+        currentUserTurnOpen: false,
+        originId: leafEntry.id,
+        target: pending.targetRaw,
+        targetId: pending.targetId,
+        backupCurrentHeadAs: returnTicketName,
+      };
+
+      const mutation = executeTravelMutation({
+        sessionManager,
+        targetId: pending.targetId,
+        summary: persistedSummary,
+        details,
+        ...(backupPlan ? { backup: backupPlan } : {}),
+      });
+      if (!mutation.ok) return;
+
+      // Re-attach the delivered final assistant reply right after the branch_summary
+      const appendMessage = (sessionManager as unknown as { appendMessage?: (m: AgentMessage) => string }).appendMessage;
+      if (typeof appendMessage === "function") {
+        appendMessage.call(sessionManager, finalMsg);
+      }
+    });
+
+    pi.on("agent_start", (_e, ctx) => { pendingFolds.delete(ctx.sessionManager as object); });
+    pi.on("session_start", (_e, ctx) => {
+      pendingFolds.delete(ctx.sessionManager as object);
+      runtime.clear(ctx.sessionManager);
+    });
+    pi.on("session_shutdown", (_e, ctx) => {
+      pendingFolds.delete(ctx.sessionManager as object);
+      runtime.clear(ctx.sessionManager);
+    });
   };
 }

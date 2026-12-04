@@ -249,6 +249,74 @@ test("Ultimate ACM without codemode: direct acm_travel freeform-v1 receipt & pur
   expect(afterBack).toContain("Arrived at a preserved timeline. Resume seamlessly from this restored context.");
 });
 
+test("pi-codemode + Ultimate ACM (Move 37): acm_fold_after folds atomically at agent_end with zero extra turn and keeps final reply", async () => {
+  const res = await runFauxSession({
+    extensionFactories: [createIdealAcmExtension(), makeCmExt()],
+    turns: [
+      "Inspect noise.txt, find the answer, and arm a zero-extra-turn post-reply fold.",
+      "Follow-up: confirm what you found without rereading noise.txt.",
+    ],
+    responses: [
+      // Turn 1, Cell 1 (ONLY working cell!): reads noise.txt AND arms acm_fold_after in the SAME cell!
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          description: "Inspect noise and arm post-reply fold",
+          code: `const txt = await read("noise.txt");\nawait acm_fold_after({ target: "turn", summary: "Inspected noise.txt (400 RED_HERRING_LINE rows); confirmed benign decoy." });\nreturn { len: txt.length, sample: txt.slice(0, 80) };`,
+        }),
+      ], { stopReason: "toolUse" }),
+      // Turn 1 final reply — streams directly to user with ZERO extra travel turn!
+      () => fauxAssistantMessage("All set: noise.txt only contains benign RED_HERRING_LINE noise."),
+      // Turn 2: model wakes up in a clean context with Turn 1 user msg + summary + Turn 1 final reply + Turn 2 user msg!
+      () => fauxAssistantMessage("Confirmed from clean context: noise.txt was a benign decoy."),
+    ],
+  });
+
+  // Turn 2 request (seenContexts[2]) MUST contain the folded summary + Turn 1's delivered reply,
+  // and MUST NOT contain the raw toolResult dump from Turn 1!
+  const turn2Ctx = res.seenContexts[2]!;
+  const turn2Json = JSON.stringify(turn2Ctx.messages);
+  expect(turn2Json).toContain("Inspect noise.txt, find the answer");
+  expect(turn2Json).toContain("[ACM CONTINUATION]");
+  expect(turn2Json).toContain("Folded earlier exploration from the preceding turn; the final reply delivered to the user follows below.");
+  expect(turn2Json).toContain("confirmed benign decoy");
+  expect(turn2Json).toContain("All set: noise.txt only contains benign RED_HERRING_LINE noise.");
+  expect(turn2Json).not.toContain("RED_HERRING_LINE\\nRED_HERRING_LINE");
+  expect(turn2Ctx.messages.every((m) => m.role !== "toolResult")).toBe(true);
+  // Only 2 LLM turns happened in Turn 1 (zero extra turn!)
+  expect(res.seenContexts.length).toBe(3);
+  const bs = res.entries.find((e) => e.type === "branch_summary");
+  expect((bs as { details?: { deferredFold?: boolean } })?.details?.deferredFold).toBe(true);
+});
+
+test("pi-codemode + Ultimate ACM (Move 37): acm_fold_after auto-disarms if the agent takes another tool turn afterward", async () => {
+  const res = await runFauxSession({
+    extensionFactories: [createIdealAcmExtension(), makeCmExt()],
+    turns: [
+      "Arm fold_after, then change mind and run another tool call before replying.",
+      "Check whether the extra tool result survived.",
+    ],
+    responses: [
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `await acm_fold_after({ target: "turn", summary: "Stale summary before extra work" }); return { step: 1 };`,
+        }),
+      ], { stopReason: "toolUse" }),
+      // Model decides to run another tool call -> must automatically disarm the stale fold_after!
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `return { step: 2, crucialNewFact: "SURVIVED_EXTRA_WORK_888" };`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Finished after extra work."),
+      () => fauxAssistantMessage("Extra work survived cleanly."),
+    ],
+  });
+
+  // Turn 2 (seenContexts[3]) must still have SURVIVED_EXTRA_WORK_888 and NO branch_summary created
+  expect(JSON.stringify(res.seenContexts[3]!.messages)).toContain("SURVIVED_EXTRA_WORK_888");
+  expect(res.entries.some((e) => e.type === "branch_summary")).toBe(false);
+});
+
 test("pi-codemode + Legacy Full ACM: terminal travel with 7-slot handoff remains compatible", async () => {
   const res = await runFauxSession({
     extensionFactories: [

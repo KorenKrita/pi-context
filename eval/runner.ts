@@ -71,7 +71,8 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
       if (d?.kind === "acm_travel") {
         foldCount++;
         seenFold = true;
-        const mode = typeof d.targetMode === "string" ? d.targetMode : "unknown";
+        const baseMode = typeof d.targetMode === "string" ? d.targetMode : "unknown";
+        const mode = d.deferredFold === true ? `after:${baseMode}` : baseMode;
         targetModes[mode] = (targetModes[mode] ?? 0) + 1;
       }
       continue;
