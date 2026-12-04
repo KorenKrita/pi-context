@@ -5,8 +5,6 @@ import { ACM_CONTINUATION_MARKER } from "./guidance.js";
 
 export interface AcmTravelDetails {
   kind: "acm_travel";
-  handoffVersion: 2;
-  handoffFormat: "freeform-v1";
   targetMode: string;
   fromOffPath: boolean;
   deferredFold?: boolean;
@@ -56,26 +54,6 @@ export function hasOpenUserTurn(branch: readonly SessionEntry[], upToIndex: numb
   return true;
 }
 
-/** Nearest prefix entry at or before `startIndex` with zero unclosed tool calls. */
-export function findProtocolSafeAnchor(branch: readonly SessionEntry[], startIndex = branch.length - 1): string | undefined {
-  const seen = new Set<string>();
-  const open = new Set<string>();
-  let safeId: string | undefined;
-  for (let i = 0; i <= Math.min(startIndex, branch.length - 1); i++) {
-    const entry = branch[i]!;
-    if (entry.type === "message") {
-      if (entry.message.role === "assistant") {
-        for (const id of getAssistantToolCallIds(entry)) if (!seen.has(id)) open.add(id);
-      } else if (entry.message.role === "toolResult" && entry.message.toolCallId) {
-        seen.add(entry.message.toolCallId);
-        open.delete(entry.message.toolCallId);
-      }
-    }
-    if (open.size === 0) safeId = entry.id;
-  }
-  return safeId;
-}
-
 function formatContinuation(body: string, d: Partial<AcmTravelDetails>): string {
   const header = d.deferredFold
     ? "Folded earlier exploration from the preceding turn; the final reply delivered to the user follows below."
@@ -103,11 +81,7 @@ function formatContinuation(body: string, d: Partial<AcmTravelDetails>): string 
   ].join("\n");
 }
 
-/**
- * Project ACM continuations and enforce strict adjacent toolCall <-> toolResult
- * batch pairing (no orphans, duplicates, out-of-order results, or intervening
- * user/custom messages splitting a tool batch).
- */
+/** Project ACM continuations and drop orphaned/duplicate toolCall or toolResult entries. */
 export function normalizeAcmContext(messages: readonly AgentMessage[], branch: readonly SessionEntry[]): AgentMessage[] {
   const summaries = new Map<string, Partial<AcmTravelDetails>>();
   const appliedCallIds = new Set<string>();
@@ -121,7 +95,6 @@ export function normalizeAcmContext(messages: readonly AgentMessage[], branch: r
 
   const projected: AgentMessage[] = [];
   for (const msg of messages) {
-    if ((msg.role as string) === "system") continue;
     if (msg.role === "toolResult" && msg.toolName === "acm_travel" && appliedCallIds.has(msg.toolCallId)) continue;
     if (msg.role === "branchSummary" && msg.summary.startsWith(ACM_CONTINUATION_MARKER)) {
       const details = summaries.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
@@ -132,7 +105,7 @@ export function normalizeAcmContext(messages: readonly AgentMessage[], branch: r
           customType: "acm:continuation",
           content: formatContinuation(body, details),
           display: false,
-          details: { kind: "acm-continuation", version: 2, fromId: msg.fromId },
+          details: { kind: "acm-continuation", fromId: msg.fromId },
           timestamp: msg.timestamp,
         });
         continue;
@@ -141,39 +114,27 @@ export function normalizeAcmContext(messages: readonly AgentMessage[], branch: r
     projected.push(msg);
   }
 
+  const validResultIds = new Set(projected.flatMap((m) => (m.role === "toolResult" && m.toolCallId ? [m.toolCallId] : [])));
   const out: AgentMessage[] = [];
   const emittedCalls = new Set<string>();
-  let i = 0;
-  while (i < projected.length) {
-    const msg = projected[i]!;
-    if (msg.role === "toolResult") { i++; continue; } // orphan or out-of-order result outside an assistant batch
+  const emittedResults = new Set<string>();
+  for (const msg of projected) {
     if (msg.role === "assistant" && Array.isArray(msg.content) && msg.content.some((p) => p?.type === "toolCall")) {
-      // Collect only immediately adjacent toolResult messages following this assistant batch
-      const adjResults = new Map<string, AgentMessage>();
-      let j = i + 1;
-      while (j < projected.length && projected[j]!.role === "toolResult") {
-        const tr = projected[j]!;
-        if (tr.role === "toolResult" && tr.toolCallId && !adjResults.has(tr.toolCallId)) adjResults.set(tr.toolCallId, tr);
-        j++;
-      }
-      const matchedOrder: string[] = [];
-      const keptContent = msg.content.filter((p) => {
+      const kept = msg.content.filter((p) => {
         if (!p || p.type !== "toolCall") return true;
         const id = (p as ToolCall).id;
-        if (!id || !adjResults.has(id) || emittedCalls.has(id)) return false;
+        if (!id || !validResultIds.has(id) || emittedCalls.has(id)) return false;
         emittedCalls.add(id);
-        matchedOrder.push(id);
         return true;
       });
-      if (keptContent.length > 0) {
-        out.push({ ...msg, content: keptContent });
-        for (const id of matchedOrder) out.push(adjResults.get(id)!);
-      }
-      i = j;
+      if (kept.length > 0) out.push({ ...msg, content: kept });
       continue;
     }
+    if (msg.role === "toolResult") {
+      if (!msg.toolCallId || !emittedCalls.has(msg.toolCallId) || emittedResults.has(msg.toolCallId)) continue;
+      emittedResults.add(msg.toolCallId);
+    }
     out.push(msg);
-    i++;
   }
   return out;
 }

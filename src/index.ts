@@ -2,11 +2,11 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { Type, type Static } from "typebox";
 import { ACM_CONTINUATION_MARKER, ACM_CORE_MARKER, ACM_DAO_GUIDANCE, ACM_FOLD_AFTER_DESCRIPTION, ACM_FOLD_AFTER_GUIDELINES, ACM_TIMELINE_DESCRIPTION, ACM_TIMELINE_GUIDELINES, ACM_TRAVEL_GUIDELINES } from "./guidance.js";
-import { findContainingAssistantBatch, findProtocolSafeAnchor, getAssistantToolCallIds, hasOpenUserTurn, normalizeAcmContext, type AcmTravelDetails } from "./protocol.js";
+import { findContainingAssistantBatch, getAssistantToolCallIds, hasOpenUserTurn, normalizeAcmContext, type AcmTravelDetails } from "./protocol.js";
 import { buildLabelMaps, buildPreservedStack, cleanText, deriveReturnTicket, isReservedName, renderTimelineView, resolveTarget, type TargetMode } from "./tree.js";
 
 export { ACM_CODEMODE_TOOL_ADAPTERS, ACM_CONTINUATION_MARKER, ACM_CORE_MARKER, ACM_DAO_GUIDANCE } from "./guidance.js";
-export { normalizeAcmContext, findProtocolSafeAnchor } from "./protocol.js";
+export { normalizeAcmContext } from "./protocol.js";
 export { buildLabelMaps, buildPreservedStack, resolveTarget, renderTimelineView } from "./tree.js";
 
 const TravelParams = Type.Object({
@@ -34,19 +34,15 @@ const TimelineSchema = Type.Object({
 
 interface PendingFold { targetId: string; targetRaw: string; targetMode: TargetMode; summaryText: string; explicitBackup?: string | undefined; armedBatchEntryId: string; armedToolCallId: string; }
 type HostSM = ExtensionContext["sessionManager"] & {
-  branch?: (id: string) => void;
-  branchWithSummary?: (id: string, summary: string, details?: unknown, fromHook?: boolean) => string;
-  appendLabelChange?: (id: string, label: string | undefined) => string;
-  appendMessage?: (message: AgentMessage) => string;
+  branchWithSummary: (id: string, summary: string, details?: unknown, fromHook?: boolean) => string;
+  appendLabelChange: (id: string, label: string | undefined) => string;
+  appendMessage: (message: AgentMessage) => string;
 };
 interface FoldCommitOpts { targetId: string; displayTarget: string; targetMode: TargetMode; fromOffPath: boolean; deferredFold?: boolean; resolvedTicketName?: string | undefined; originId: string; ticketAnchorId: string; summaryText: string; explicitBackup?: string | undefined; toolCallId: string; currentUserTurnOpen: boolean; }
 
 const errReply = (text: string, error: string) => ({ content: [{ type: "text" as const, text }], details: { error } });
 
 function commitFold(sm: HostSM, opts: FoldCommitOpts): { ok: true; summaryEntryId: string; returnTicket: string | null } | { ok: false; message: string } {
-  if (typeof sm.branchWithSummary !== "function") return { ok: false, message: "SessionManager lacks branchWithSummary." };
-  if (!sm.getEntry(opts.targetId)) return { ok: false, message: `Target '${opts.targetId}' not found.` };
-
   const entries = sm.getEntries();
   const labels = buildLabelMaps(entries);
   const existingLabel = labels.entryToLabel.get(opts.ticketAnchorId);
@@ -59,14 +55,12 @@ function commitFold(sm: HostSM, opts: FoldCommitOpts): { ok: true; summaryEntryI
     return { ok: false, message: `backupCurrentHeadAs '${opts.explicitBackup}' is already used by another timeline (${owner}). Choose a unique name or omit it.` };
   }
 
-  let createdLabel = false;
   let returnTicket: string | null = null;
   if (owner === opts.ticketAnchorId) {
     returnTicket = desired;
-  } else if (!owner && typeof sm.appendLabelChange === "function") {
-    try { sm.appendLabelChange(opts.ticketAnchorId, desired); createdLabel = true; returnTicket = desired; } catch (e) {
-      return { ok: false, message: `Failed to save return ticket: ${e instanceof Error ? e.message : String(e)}` };
-    }
+  } else if (!owner) {
+    sm.appendLabelChange(opts.ticketAnchorId, desired);
+    returnTicket = desired;
   }
 
   const targetBranchIds = new Set(sm.getBranch(opts.targetId).map((e) => e.id));
@@ -78,8 +72,6 @@ function commitFold(sm: HostSM, opts: FoldCommitOpts): { ok: true; summaryEntryI
 
   const details: AcmTravelDetails = {
     kind: "acm_travel",
-    handoffVersion: 2,
-    handoffFormat: "freeform-v1",
     targetMode: opts.targetMode,
     fromOffPath: opts.fromOffPath,
     ...(opts.deferredFold ? { deferredFold: true } : {}),
@@ -96,16 +88,7 @@ function commitFold(sm: HostSM, opts: FoldCommitOpts): { ok: true; summaryEntryI
   try {
     return { ok: true, summaryEntryId: sm.branchWithSummary(opts.targetId, persisted, details, true), returnTicket };
   } catch (err) {
-    const notes: string[] = [];
-    // Pi 1.6 switches leafId to targetId before persisting; restore originId so failed travel never strands the active branch
-    if (sm.getLeafId() !== opts.originId && typeof sm.branch === "function") {
-      try { sm.branch(opts.originId); } catch (e) { notes.push(`leaf restore failed: ${e instanceof Error ? e.message : String(e)}`); }
-    }
-    if (createdLabel && typeof sm.appendLabelChange === "function") {
-      try { sm.appendLabelChange(opts.ticketAnchorId, existingLabel); } catch (e) { notes.push(`label '${desired}' rollback failed: ${e instanceof Error ? e.message : String(e)}`); }
-    }
-    const base = err instanceof Error ? err.message : String(err);
-    return { ok: false, message: notes.length ? `${base} (${notes.join("; ")})` : base };
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -157,11 +140,7 @@ export function createAcmExtension() {
         const batch = findContainingAssistantBatch(branch, toolCallId);
         if (!batch) return errReply("Error: cannot arm acm_fold_after outside an active assistant tool batch (e.g. after a same-batch acm_travel).", "batch_not_found");
 
-        const labels = buildLabelMaps(entries);
-        if (explicitBackup && labels.labelToEntryId.has(explicitBackup)) {
-          return errReply(`Error: backupCurrentHeadAs '${explicitBackup}' is already used by another timeline. Choose a unique name or omit it.`, "backup_name_collision");
-        }
-        const resolved = resolveTarget({ entries, branch, tree: sm.getTree(), labelMaps: labels, targetRaw, containingBatchIndex: batch.entryIndex });
+        const resolved = resolveTarget({ entries, branch, tree: sm.getTree(), labelMaps: buildLabelMaps(entries), targetRaw, containingBatchIndex: batch.entryIndex });
         if (!resolved.ok) return errReply(resolved.message, resolved.error);
         if (resolved.fromOffPath || resolved.mode === "back") {
           return errReply("Error: acm_fold_after only folds back along the active path. Use acm_travel for off-path leaps.", "off_path_not_allowed");
@@ -191,13 +170,12 @@ export function createAcmExtension() {
       promptSnippet: "Travel back to distill context or leap to a preserved timeline with new insight",
       promptGuidelines: [...ACM_TRAVEL_GUIDELINES],
       parameters: TravelParams,
-      async execute(toolCallId, params: Static<typeof TravelParams>, signal, _upd, ctx) {
+      async execute(toolCallId, params: Static<typeof TravelParams>, _sig, _upd, ctx) {
         const targetRaw = params.target.trim();
         const summaryText = typeof params.summary === "string" ? params.summary.trim() : "";
         const explicitBackup = params.backupCurrentHeadAs?.trim() || undefined;
         if (!targetRaw) return errReply("Error: target must be non-empty.", "invalid_arguments");
         if (explicitBackup && isReservedName(explicitBackup)) return errReply(`Error: '${explicitBackup}' is reserved.`, "reserved_backup_name");
-        if (signal?.aborted) return errReply("acm_travel aborted.", "aborted");
 
         const sm = ctx.sessionManager as HostSM;
         pendingFolds.delete(sm as object);
@@ -220,7 +198,7 @@ export function createAcmExtension() {
           fromOffPath: resolved.fromOffPath,
           resolvedTicketName: resolved.resolvedTicketName,
           originId,
-          ticketAnchorId: findProtocolSafeAnchor(branch, batch ? batch.entryIndex - 1 : branch.length - 1) ?? originId,
+          ticketAnchorId: branch[batch ? batch.entryIndex - 1 : branch.length - 1]?.id ?? originId,
           summaryText,
           explicitBackup,
           toolCallId,
@@ -231,7 +209,7 @@ export function createAcmExtension() {
         const targetLabel = labels.entryToLabel.get(resolved.targetId) ?? displayTarget;
         return {
           content: [{ type: "text" as const, text: `${resolved.fromOffPath ? "Restored timeline" : "Folded to"} ${cleanText(targetLabel)} (${resolved.mode}).${applied.returnTicket ? ` Departed branch saved as '${cleanText(applied.returnTicket)}'.` : ""} Continuing from your handoff.` }],
-          details: { kind: "acm_travel", handoffFormat: "freeform-v1", targetMode: resolved.mode, fromOffPath: resolved.fromOffPath, summaryEntryId: applied.summaryEntryId, target: displayTarget, targetId: resolved.targetId, backupCurrentHeadAs: applied.returnTicket },
+          details: { kind: "acm_travel", targetMode: resolved.mode, fromOffPath: resolved.fromOffPath, summaryEntryId: applied.summaryEntryId, target: displayTarget, targetId: resolved.targetId, backupCurrentHeadAs: applied.returnTicket },
         };
       },
     });
@@ -293,12 +271,7 @@ export function createAcmExtension() {
         toolCallId: pending.armedToolCallId,
         currentUserTurnOpen: false,
       });
-      if (applied.ok && typeof sm.appendMessage === "function") {
-        try { sm.appendMessage(finalMsg); } catch {
-          // Restore original leaf containing finalMsg if re-attachment fails
-          if (typeof sm.branch === "function") try { sm.branch(finalEntry.id); } catch {}
-        }
-      }
+      if (applied.ok) sm.appendMessage(finalMsg);
     });
 
     const clear = (_e: unknown, ctx: ExtensionContext) => { pendingFolds.delete(ctx.sessionManager as object); };
@@ -308,5 +281,4 @@ export function createAcmExtension() {
   };
 }
 
-export const createIdealAcmExtension = createAcmExtension;
 export default createAcmExtension();

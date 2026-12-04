@@ -86,10 +86,10 @@ export function buildPreservedStack(entries: readonly SessionEntry[], labelMaps:
 export function deriveReturnTicket(hint: string, isTaken: (name: string) => boolean): string {
   const slug = hint.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "") || "branch";
   const base = `archive-${slug}`;
-  if (!isTaken(base) && !isReservedName(base)) return base;
+  if (!isTaken(base)) return base;
   for (let n = 2; n < 10_000; n++) {
     const candidate = `${base}-${n}`;
-    if (!isTaken(candidate) && !isReservedName(candidate)) return candidate;
+    if (!isTaken(candidate)) return candidate;
   }
   return `archive-${Date.now()}`;
 }
@@ -104,48 +104,18 @@ export function findInTree(nodes: readonly SessionTreeNode[], pred: (n: SessionT
   return undefined;
 }
 
-/** Snap an assistant entry with toolCalls forward to the last matching toolResult (skipping non-message metadata entries). */
+/** Snap a quote-matched assistant entry with toolCalls forward to its last matching toolResult. */
 function snapPastToolBatch(branch: readonly SessionEntry[], idx: number, bound: number) {
   const callIds = getAssistantToolCallIds(branch[idx]!);
   if (callIds.length === 0) return { ok: true as const, entryId: branch[idx]!.id };
   const needed = new Set(callIds);
   for (let i = idx + 1; i < bound; i++) {
     const e = branch[i]!;
-    if (e.type === "custom_message") break; // projected as a visible LLM message, splits the tool batch
-    if (e.type !== "message") continue; // skip pure metadata (custom, label, session_info)
+    if (e.type !== "message") continue;
     if (e.message.role !== "toolResult") break;
     if (needed.delete(e.message.toolCallId) && needed.size === 0) return { ok: true as const, entryId: e.id };
   }
   return { ok: false as const, message: `Matched assistant entry ${branch[idx]!.id} has unclosed tool calls; use "turn", "root", or a settled message/cell.` };
-}
-
-/** Resolve safe snap for a target entry located anywhere in the tree (active branch or off-path branch). */
-function snapResolvedNode(targetId: string, branch: readonly SessionEntry[], tree: readonly SessionTreeNode[], bound: number, fromOffPath: boolean) {
-  if (!fromOffPath) {
-    const idx = branch.findIndex((e) => e.id === targetId);
-    if (idx >= 0) return snapPastToolBatch(branch, idx, bound);
-  }
-  const node = findInTree(tree, (n) => n.entry.id === targetId);
-  if (!node || getAssistantToolCallIds(node.entry).length === 0) return { ok: true, entryId: targetId };
-  // Off-path assistant with toolCalls: search through metadata/toolResult descendants across sibling branches
-  const allCalls = getAssistantToolCallIds(node.entry);
-  const endpoints = new Set<string>();
-  const dfs = (cur: SessionTreeNode, rem: Set<string>): void => {
-    for (const child of cur.children) {
-      const e = child.entry;
-      if (e.type === "custom_message") continue;
-      if (e.type !== "message") { dfs(child, rem); continue; }
-      if (e.message.role !== "toolResult") continue;
-      if (!rem.has(e.message.toolCallId)) { dfs(child, rem); continue; }
-      const nextRem = new Set(rem);
-      nextRem.delete(e.message.toolCallId);
-      if (nextRem.size === 0) endpoints.add(e.id);
-      else dfs(child, nextRem);
-    }
-  };
-  dfs(node, new Set(allCalls));
-  if (endpoints.size === 1) return { ok: true, entryId: [...endpoints][0]! };
-  return { ok: false, message: `Target assistant entry ${targetId} has ${endpoints.size === 0 ? "unclosed" : "ambiguous"} tool call closure.` };
 }
 
 function entryText(entry: SessionEntry, forQuote = false): string {
@@ -210,19 +180,19 @@ export function resolveTarget(opts: { entries: readonly SessionEntry[]; branch: 
     }
     return { ok: false, error: "target_not_found", message: "Error: no current user message found for target 'turn'." };
   }
-  const snapResult = (id: string, mode: TargetMode, off: boolean, ticket?: string): TargetResolution => {
-    const s = snapResolvedNode(id, branch, tree, bound, off);
-    return s.ok ? { ok: true, targetId: s.entryId!, mode, fromOffPath: off, ...(ticket ? { resolvedTicketName: ticket } : {}) } : { ok: false, error: "unsafe_target_boundary", message: `Error: ${s.message}` };
-  };
   if (lower === "back") {
     const top = buildPreservedStack(entries, labelMaps, activeIds).at(-1);
     return top && findInTree(tree, (n) => n.entry.id === top.entryId)
-      ? snapResult(top.entryId, "back", true, top.name)
+      ? { ok: true, targetId: top.entryId, mode: "back", fromOffPath: true, resolvedTicketName: top.name }
       : { ok: false, error: "target_not_found", message: "Error: no preserved off-path timeline available for target 'back'." };
   }
   const labeledId = labelMaps.labelToEntryId.get(trimmed);
-  if (labeledId && findInTree(tree, (n) => n.entry.id === labeledId)) return snapResult(labeledId, "checkpoint", !activeIds.has(labeledId), trimmed);
-  if (findInTree(tree, (n) => n.entry.id === trimmed)) return snapResult(trimmed, "id", !activeIds.has(trimmed));
+  if (labeledId && findInTree(tree, (n) => n.entry.id === labeledId)) {
+    return { ok: true, targetId: labeledId, mode: "checkpoint", fromOffPath: !activeIds.has(labeledId), resolvedTicketName: trimmed };
+  }
+  if (findInTree(tree, (n) => n.entry.id === trimmed)) {
+    return { ok: true, targetId: trimmed, mode: "id", fromOffPath: !activeIds.has(trimmed) };
+  }
 
   const needle = normWs(trimmed);
   if (needle.length >= 8) {
@@ -253,17 +223,9 @@ export function renderTimelineView(branch: readonly SessionEntry[], entries: rea
   const view = params.view ?? "active";
   const limit = Math.max(1, Math.min(params.limit ?? 40, 200));
   const activeIds = new Set(branch.map((e) => e.id));
-  // Count nodes in current compaction window for cleaner display alongside pi-curate
+  // Display only the current compaction window when coexisting with pi-curate
   let winStart = 0;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const e = branch[i]!;
-    if (e.type === "compaction") {
-      const fk = (e as { firstKeptEntryId?: string }).firstKeptEntryId;
-      const fkIdx = fk ? branch.findIndex((x) => x.id === fk) : -1;
-      winStart = fkIdx >= 0 && fkIdx < i ? fkIdx : i;
-      break;
-    }
-  }
+  for (let i = branch.length - 1; i >= 0; i--) { if (branch[i]!.type === "compaction") { winStart = i; break; } }
   const windowBranch = branch.slice(winStart);
   const head = `[ACM Timeline · view=${view} · ${windowBranch.length} active nodes]\n---------------------------------------------------`;
 
