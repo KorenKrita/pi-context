@@ -111,7 +111,8 @@ function snapPastToolBatch(branch: readonly SessionEntry[], idx: number, bound: 
   const needed = new Set(callIds);
   for (let i = idx + 1; i < bound; i++) {
     const e = branch[i]!;
-    if (e.type !== "message") continue; // skip custom, label, session_info metadata between call and result
+    if (e.type === "custom_message") break; // projected as a visible LLM message, splits the tool batch
+    if (e.type !== "message") continue; // skip pure metadata (custom, label, session_info)
     if (e.message.role !== "toolResult") break;
     if (needed.delete(e.message.toolCallId) && needed.size === 0) return { ok: true as const, entryId: e.id };
   }
@@ -126,18 +127,25 @@ function snapResolvedNode(targetId: string, branch: readonly SessionEntry[], tre
   }
   const node = findInTree(tree, (n) => n.entry.id === targetId);
   if (!node || getAssistantToolCallIds(node.entry).length === 0) return { ok: true, entryId: targetId };
-  // Off-path assistant with toolCalls: follow linear toolResult descendants when unambiguous
-  const needed = new Set(getAssistantToolCallIds(node.entry));
-  let cur: SessionTreeNode = node;
-  while (needed.size > 0) {
-    const next = cur.children.find((c) => c.entry.type !== "message" || (c.entry.message.role === "toolResult" && needed.has(c.entry.message.toolCallId)));
-    if (!next) break;
-    cur = next;
-    if (cur.entry.type === "message" && cur.entry.message.role === "toolResult") needed.delete(cur.entry.message.toolCallId);
-  }
-  return needed.size === 0
-    ? { ok: true, entryId: cur.entry.id }
-    : { ok: false, message: `Target assistant entry ${targetId} has unclosed tool calls.` };
+  // Off-path assistant with toolCalls: search through metadata/toolResult descendants across sibling branches
+  const allCalls = getAssistantToolCallIds(node.entry);
+  const endpoints = new Set<string>();
+  const dfs = (cur: SessionTreeNode, rem: Set<string>): void => {
+    for (const child of cur.children) {
+      const e = child.entry;
+      if (e.type === "custom_message") continue;
+      if (e.type !== "message") { dfs(child, rem); continue; }
+      if (e.message.role !== "toolResult") continue;
+      if (!rem.has(e.message.toolCallId)) { dfs(child, rem); continue; }
+      const nextRem = new Set(rem);
+      nextRem.delete(e.message.toolCallId);
+      if (nextRem.size === 0) endpoints.add(e.id);
+      else dfs(child, nextRem);
+    }
+  };
+  dfs(node, new Set(allCalls));
+  if (endpoints.size === 1) return { ok: true, entryId: [...endpoints][0]! };
+  return { ok: false, message: `Target assistant entry ${targetId} has ${endpoints.size === 0 ? "unclosed" : "ambiguous"} tool call closure.` };
 }
 
 function entryText(entry: SessionEntry, forQuote = false): string {
@@ -170,7 +178,9 @@ function isAcmSelfEcho(entry: SessionEntry, labelMaps: LabelMaps): boolean {
   if (name.startsWith("acm_")) return true;
   if (name === "codemode") {
     const nested = (entry.message as { nestedCalls?: { calls?: Array<{ name?: string }> } }).nestedCalls?.calls;
-    if (Array.isArray(nested) && nested.length > 0 && nested.every((c) => typeof c?.name === "string" && c.name.startsWith("acm_"))) return true;
+    if (Array.isArray(nested) && nested.length > 0) {
+      return nested.every((c) => typeof c?.name === "string" && c.name.startsWith("acm_"));
+    }
     if (entryText(entry).startsWith("[ACM Timeline · view=")) return true;
   }
   return false;
@@ -245,7 +255,15 @@ export function renderTimelineView(branch: readonly SessionEntry[], entries: rea
   const activeIds = new Set(branch.map((e) => e.id));
   // Count nodes in current compaction window for cleaner display alongside pi-curate
   let winStart = 0;
-  for (let i = branch.length - 1; i >= 0; i--) { if (branch[i]!.type === "compaction") { winStart = i; break; } }
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const e = branch[i]!;
+    if (e.type === "compaction") {
+      const fk = (e as { firstKeptEntryId?: string }).firstKeptEntryId;
+      const fkIdx = fk ? branch.findIndex((x) => x.id === fk) : -1;
+      winStart = fkIdx >= 0 && fkIdx < i ? fkIdx : i;
+      break;
+    }
+  }
   const windowBranch = branch.slice(winStart);
   const head = `[ACM Timeline · view=${view} · ${windowBranch.length} active nodes]\n---------------------------------------------------`;
 

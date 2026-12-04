@@ -394,3 +394,59 @@ test("commitFold restores origin leafId & rolls back label when branchWithSummar
   // Active branch stayed on original assistant turn rather than being stranded at targetId
   expect(JSON.stringify(res.seenContexts[1]!.messages)).toContain("INJECTED_DISK_FAIL");
 });
+
+test("Round-2 regressions: mixed codemode search (B6), off-path sibling snap (B4), custom_message batch split (B2), and compaction firstKept window (INC1)", async () => {
+  // B6: mixed codemode cell [read, acm_timeline] returning timeline text + file evidence must remain searchable
+  const mixedRes = await runSession({
+    extensionFactories: [createAcmExtension(), makeCmExt()],
+    turns: ["Run mixed read+timeline cell, then search for file evidence."],
+    responses: [
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `const tl = await acm_timeline({ view: "active", limit: 3 });\nconst txt = await read("noise.txt");\nreturn String(tl) + "\\nFILE_EVIDENCE_8812: " + txt.slice(0, 20);`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", { code: `return await acm_timeline({ view: "search", query: "FILE_EVIDENCE_8812" });` }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Found mixed cell."),
+    ],
+  });
+  expect(JSON.stringify(mixedRes.seenContexts[2]!.messages)).toContain("Matches (1,");
+
+  // B2 + B4 + INC1 on SessionManager
+  const sm = SessionManager.inMemory("/tmp/r2-tree-test.jsonl");
+  const u0 = sm.appendMessage({ role: "user", content: "Kept before compaction", timestamp: 1 });
+  sm.appendCompaction("comp summary", u0, 100);
+  const asstSplit = sm.appendMessage({
+    role: "assistant",
+    content: [{ type: "toolCall", id: "split-1", name: "read", arguments: {} }],
+    api: "faux", provider: "faux", model: "m",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "toolUse", timestamp: 2,
+  });
+  sm.appendCustomMessageEntry("notice", "Split notice", true);
+  sm.appendMessage({ role: "toolResult", toolCallId: "split-1", toolName: "read", content: [{ type: "text", text: "late" }], isError: false, timestamp: 3 });
+  // B2: custom_message between call and result makes snap reject as unsafe_target_boundary
+  const splitRes = resolveTarget({ entries: sm.getEntries(), branch: sm.getBranch(), tree: sm.getTree(), labelMaps: buildLabelMaps(sm.getEntries()), targetRaw: asstSplit });
+  expect(splitRes.ok).toBe(false);
+  // INC1: active timeline includes u0 (firstKeptEntryId before compaction)
+  const activeView = renderTimelineView(sm.getBranch(), sm.getEntries(), sm.getTree(), buildLabelMaps(sm.getEntries()), sm.getLeafId(), { view: "active" });
+  expect(activeView.text).toContain("Kept before compaction");
+
+  // B4: off-path assistant with a sibling metadata branch + a closed toolResult branch snaps cleanly
+  const asstOff = sm.appendMessage({
+    role: "assistant",
+    content: [{ type: "toolCall", id: "off-1", name: "read", arguments: {} }],
+    api: "faux", provider: "faux", model: "m",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "toolUse", timestamp: 4,
+  });
+  sm.appendLabelChange(asstOff, "dead-sibling-label"); // sibling branch 1 (no toolResult)
+  sm.branch(asstOff);
+  sm.appendLabelChange(asstOff, "good-branch-label"); // sibling branch 2 (leads to toolResult)
+  const offResId = sm.appendMessage({ role: "toolResult", toolCallId: "off-1", toolName: "read", content: [{ type: "text", text: "done" }], isError: false, timestamp: 5 });
+  sm.branch(u0); // move active leaf off-path
+  const offSnap = resolveTarget({ entries: sm.getEntries(), branch: sm.getBranch(), tree: sm.getTree(), labelMaps: buildLabelMaps(sm.getEntries()), targetRaw: asstOff });
+  expect(offSnap.ok && offSnap.targetId).toBe(offResId);
+});
