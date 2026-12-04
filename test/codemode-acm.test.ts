@@ -117,12 +117,12 @@ test("pi-codemode + Ultimate ACM: target='turn' folds exploration with zero chec
   // Verify Dao lives cleanly in systemPrompt and crisp tool contracts (Shu) live in codemode description with zero overlap or legacy leak
   const cmToolDesc = res.activeTools.find((t) => t.name === "codemode")?.description ?? "";
   expect(res.capturedSystemPrompt).toContain("PI-CONTEXT:ACM-CORE");
-  expect(res.capturedSystemPrompt).toContain("Understanding is compression; clarity is power.");
+  expect(res.capturedSystemPrompt).toContain("Silence over noise. Impermanence over clinging. Lucidity over fog.");
   expect(cmToolDesc).toContain("acm_travel:");
   expect(cmToolDesc).toContain("acm_timeline:");
   expect(cmToolDesc).toContain("target: '<id>'");
   expect(cmToolDesc).toContain("never required before calling acm_travel.");
-  expect(cmToolDesc).not.toContain("Understanding is compression");
+  expect(cmToolDesc).not.toContain("Silence over noise");
   expect(cmToolDesc).not.toContain("nodeId");
   expect(cmToolDesc).not.toContain("Use acm_checkpoint at phase boundaries");
 
@@ -216,6 +216,52 @@ test("Ultimate ACM without codemode: direct acm_travel freeform-v1 receipt is tr
   expect(afterTravelJson).toContain("[ACM CONTINUATION]");
   expect(afterTravelJson).toContain("Direct travel summary works.");
   expect(afterTravelCtx.messages.every((m) => m.role !== "toolResult")).toBe(true);
+});
+
+test("pi-codemode + Ultimate ACM: purple-line leap restores suspended timeline with grafted side insight", async () => {
+  const res = await runFauxSession({
+    extensionFactories: [createIdealAcmExtension(), makeCmExt()],
+    turns: ["Fix bug-1; if a side bug appears, suspend bug-1, investigate the side bug cleanly, then leap back with the finding."],
+    responses: [
+      // Step 1: deep work on bug-1
+      () => fauxAssistantMessage([
+        { type: "text", text: "Deep bug-1 context: BUG1_STATE_IN_MEMORY_42." },
+        fauxToolCall("codemode", { code: `return { bug1Progress: "almost-done" };` }),
+      ], { stopReason: "toolUse" }),
+      // Step 2 (green line): suspend bug-1 with explicit return ticket, step back to "turn" for clean side check
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `return await acm_travel({ target: "turn", backupCurrentHeadAs: "bug1-suspended", summary: "Suspended bug-1 to investigate side regression cleanly." });`,
+        }),
+      ], { stopReason: "toolUse" }),
+      // Step 3: noisy side investigation
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", { code: `const t = await read("noise.txt"); return { sideDiag: "SIDE_NOISE_999", len: t.length };` }),
+      ], { stopReason: "toolUse" }),
+      // Step 4 (purple line): leap back to bug1-suspended carrying ONLY the distilled side insight!
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          code: `return await acm_travel({ target: "bug1-suspended", summary: "Side finding: bug-1 must also account for feat-xx." });`,
+        }),
+      ], { stopReason: "toolUse" }),
+      // Step 5: finish on restored bug-1 timeline
+      () => fauxAssistantMessage("Finished bug-1 with feat-xx grafted cleanly."),
+    ],
+  });
+
+  // On step 5 (seenContexts[4]), the restored context MUST have BUG1_STATE_IN_MEMORY_42 + side finding + restored-timeline wording,
+  // and MUST NOT contain the noisy side-investigation dump SIDE_NOISE_999!
+  const restoredCtx = res.seenContexts[4]!;
+  const restoredJson = JSON.stringify(restoredCtx.messages);
+  expect(restoredJson).toContain("BUG1_STATE_IN_MEMORY_42");
+  expect(restoredJson).toContain("bug-1 must also account for feat-xx");
+  expect(restoredJson).toContain("Arrived at a preserved timeline with new insight grafted below");
+  expect(restoredJson).toContain("Restored timeline 'bug1-suspended'");
+  expect(restoredJson).not.toContain("SIDE_NOISE_999");
+  // The restored bug-1 timeline retains its own paired toolResult (bug1Progress) with zero orphan/side toolResults
+  const restoredToolResults = restoredCtx.messages.filter((m) => m.role === "toolResult");
+  expect(restoredToolResults.length).toBe(1);
+  expect(JSON.stringify(restoredToolResults[0])).toContain("almost-done");
 });
 
 test("pi-codemode + Legacy Full ACM: terminal travel with 7-slot handoff remains compatible", async () => {

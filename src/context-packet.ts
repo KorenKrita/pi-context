@@ -251,6 +251,7 @@ interface TrustedContinuationMetadata {
   currentUserTurnOpen: boolean;
   target?: string;
   targetMode?: string;
+  fromOffPath?: boolean;
   returnTicket?: string;
 }
 
@@ -287,6 +288,7 @@ function trustedContinuationQueues(
       currentUserTurnOpen: details.currentUserTurnOpen === true,
       ...(typeof details.target === "string" && details.target.length > 0 ? { target: details.target } : {}),
       ...(typeof details.targetMode === "string" && details.targetMode.length > 0 ? { targetMode: details.targetMode } : {}),
+      ...(details.fromOffPath === true ? { fromOffPath: true } : {}),
       ...(typeof details.backupCurrentHeadAs === "string" && details.backupCurrentHeadAs.length > 0
         ? { returnTicket: details.backupCurrentHeadAs }
         : {}),
@@ -320,18 +322,23 @@ function projectContinuation(message: AgentMessage, metadata: TrustedContinuatio
   if (message.role !== "branchSummary" || typeof message.summary !== "string") return message;
   if (message.summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER)) {
     const summaryText = message.summary.slice(ACM_IDEAL_CONTINUATION_MARKER.length).replace(/^\n/, "");
-    const headerLine = metadata.targetMode === "turn"
-      ? "Folded earlier exploration in this turn back to the active user request above. Continue directly from your handoff below without repeating folded steps."
-      : "Travel completed. Earlier requests visible above are historical context — do not repeat them unless your handoff below continues them.";
+    const headerLine = metadata.fromOffPath
+      ? "Arrived at a preserved timeline with new insight grafted below. Resume seamlessly from this restored context without repeating the archived side investigation."
+      : metadata.targetMode === "turn"
+        ? "Folded earlier exploration in this turn back to the active user request above. Continue directly from your handoff below without repeating folded steps."
+        : "Travel completed. Earlier requests visible above are historical context — do not repeat them unless your handoff below continues them.";
+    const locationLine = metadata.target
+      ? metadata.fromOffPath
+        ? `Restored timeline '${metadata.target}'. The branch you traveled from stays archived in the session tree${metadata.returnTicket ? ` (return ticket: '${metadata.returnTicket}')` : ""}.`
+        : `Folded back to '${metadata.target}'. Replaced history stays in the session tree${metadata.returnTicket ? ` (return ticket: '${metadata.returnTicket}')` : ""}.`
+      : null;
     return {
       role: "custom",
       customType: "acm:continuation",
       content: [
         "[ACM CONTINUATION]",
         headerLine,
-        ...(metadata.target ? [
-          `Folded back to '${metadata.target}'. Replaced history stays in the session tree${metadata.returnTicket ? ` (return ticket: '${metadata.returnTicket}')` : ""}.`,
-        ] : []),
+        ...(locationLine ? [locationLine] : []),
         ...(metadata.currentUserTurnOpen ? [
           "The current user turn is still open; continue until you deliver the answer to the user.",
         ] : []),

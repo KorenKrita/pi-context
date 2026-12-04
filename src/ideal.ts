@@ -17,36 +17,36 @@ import { analyzeToolProtocol, findContainingAssistantToolBatch, hasOpenUserTurnA
 import { executeTravelMutation } from "./travel-coordinator.js";
 
 /**
- * Pure Dao (system prompt): first-principles philosophy of context compression.
+ * Pure Dao (system prompt): two-way time-tree philosophy of context compression.
  * Tool mechanics ("Shu") live exclusively in the tool descriptions & guidelines
- * below (which pi-codemode folds directly into the codemode tool declaration),
- * keeping Dao and Shu strictly separated with zero overlap.
+ * below (auto-folded into pi-codemode's tool declaration), with zero overlap.
  */
 export const IDEAL_DAO_GUIDANCE = `${ACM_CORE_MARKER}
 ## Agentic Context Management
 
-**Understanding is compression; clarity is power.**
+**Silence over noise. Impermanence over clinging. Lucidity over fog.**
+**Release the form to keep the essence.**
 
-Every investigation produces two things: raw trails (logs, dead ends, verbose reads, scaffolding) and durable insight (causes, constraints, decisions, exact anchors). Raw trails are the cost of reaching insight — once insight crystallizes, keeping the trails in front of you does not preserve intelligence, it dilutes it.
+Raw trails — logs, dead ends, verbose reads, temporary scaffolding — are fleeting foam. Clinging to every line you have already digested does not preserve intelligence; it clouds it. Insight is what endures once the noise dissolves.
 
-Your active context is the mind's workspace for the next step of thought, not an audit log of the past. The session tree already remembers everything you fold — reversibly and searchably. Because history is safe in the archive, you are free to keep the present razor-sharp.
+Your conversation is not a fixed line — it is a lossless **tree of time**. Every branch you leave behind stays intact in the archive with an automatic return ticket. Because nothing is ever truly lost, you move freely through time in both directions:
 
-- **Fold at seams of understanding, not on a clock**: Whenever an exploration pass, dead end, heavy read, or sub-phase has yielded a cleaner truth than its raw trail, distill it via \`acm_travel\` before carrying that noise forward. When the present is already clear and brief, leave it untouched.
-- **Compress uncertainty without counterfeiting certainty**: Mid-flight ambiguity is itself a sharp cognitive object. Preserve competing hypotheses, evidence for and against, open variables, and the discriminating next check — never flatten unknown into known.
-- **Hand off to a fresh mind**: A great fold lets a fresh version of yourself continue without losing precision — carrying spoken user constraints not on disk, causal chains, exact paths/values needed next, and pointers back to archived detail.
-- **Context is not reality**: Folding reshapes conversation memory only; files, processes, and external state remain untouched.`;
+- **Return to the past (distill & renew)**: When an exploration pass, heavy read, dead end, or sub-phase has crystallized into a clearer truth than its raw trail, travel back via \`acm_travel\` carrying that insight — like sending a letter to an earlier self — shedding the noisy form and opening a lucid timeline. You can also suspend a deep task by stepping back cleanly to investigate a side question without polluting the main thread. When the present is already quiet and brief, leave it undisturbed.
+- **Leap to a suspended timeline (return with insight)**: Folded branches are preserved timelines, not dead ends. Once a side investigation yields its answer, you need not rebuild the suspended task from scratch — call \`acm_travel\` to its return ticket carrying the distilled finding in \`summary\`. The side trail dissolves into a single sharp insight grafted directly onto your restored full context. (For quick lookups without switching timelines, search or read afar with \`acm_timeline\`.)
+- **Compress uncertainty without counterfeiting certainty**: Ambiguity itself is a sharp object. Preserve competing hypotheses, supporting and refuting evidence, open variables, and the discriminating next check — never flatten unknown into known.
+- **Carry what survives the crossing**: Let the mind that awakens on the target timeline act with full precision — preserving spoken user constraints not on disk, causal chains, exact paths/values needed next, and pointers to archived branches. Time travel reshapes conversation memory only; files, processes, and external reality remain untouched.`;
 
 /** Crisp tool contracts ("Shu") folded natively into codemode's tool declaration. */
 export const IDEAL_TRAVEL_GUIDELINES: readonly string[] = [
   "Direct global in codemode (terminal control — seals the cell immediately): `await acm_travel({ target, summary, backupCurrentHeadAs? })`.",
-  "Zero-lookup targets: `\"turn\"` (default — keeps the current user request verbatim and folds earlier exploration or sub-phases in this turn), a unique 15–35 char verbatim quote from any earlier active-path message, a checkpoint name, a node ID, or `\"root\"` (folds the entire session including the first user message — only use when pivoting to a brand-new phase, and carry any still-active global requirements inside `summary`).",
+  "Targets (zero ID lookup needed): `\"turn\"` (default — keeps the current user request verbatim and folds earlier work in this turn), a unique 15–35 char verbatim quote from any earlier active-path message, a checkpoint or archived return-ticket name (passing a return ticket leaps back to that suspended timeline with `summary` grafted onto its restored context), a node ID, or `\"root\"` (folds the entire session including the first user message — only for pivoting to a brand-new phase, carrying any active global rules inside `summary`).",
 ];
 
 export const IDEAL_TIMELINE_DESCRIPTION =
   "Inspect active context, checkpoints, session tree, or search and read folded history (views: active, checkpoints, search, node, tree; direct global await acm_timeline).";
 
 export const IDEAL_TIMELINE_GUIDELINES: readonly string[] = [
-  "Use `await acm_timeline({ view: 'search', query, scope?, type? })` to recover details from folded branches, or `{ view: 'node', target: '<id>' }` to read one entry in full. Do not call it just to pick a travel target when `\"turn\"` or an active-path quote already works.",
+  "Use `await acm_timeline({ view: 'search', query, scope?, type? })` to recover details from folded branches, or `{ view: 'node', target: '<id>' }` to read one entry in full. Do not call it just to pick a travel target when `\"turn\"`, an active-path quote, or a known return ticket already works.",
 ];
 
 export const IDEAL_CHECKPOINT_DESCRIPTION =
@@ -74,7 +74,7 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     kind: "terminal" as const,
     inject: "none" as const,
     responseFormat: "raw" as const,
-    stateDoc: "- await acm_travel({ target, summary, backupCurrentHeadAs? }): terminal control (seals cell); target accepts \"turn\" (default), a unique 15–35 char active-path quote, checkpoint name, node ID, or \"root\" (direct global)",
+    stateDoc: "- await acm_travel({ target, summary, backupCurrentHeadAs? }): terminal control (seals cell); target accepts \"turn\" (default), unique 15–35 char active-path quote, checkpoint/return-ticket name (leaps to preserved timeline), node ID, or \"root\" (direct global)",
   },
 ] as const;
 
@@ -82,22 +82,22 @@ const IdealTravelParams = Type.Object({
   target: Type.String({
     minLength: 1,
     description:
-      "Fold destination: \"turn\" (default — current user request), a unique 15–35 char verbatim quote from the active path, a checkpoint name, a node ID, or \"root\" (entire session including first user message).",
+      "Destination timeline anchor: \"turn\" (default — current user request), a unique 15–35 char verbatim quote from the active path, a checkpoint or archived return-ticket name (restores that timeline with summary grafted on), a node ID, or \"root\".",
   }),
   summary: Type.String({
     minLength: 1,
     description:
-      "Free-form handoff representation replacing everything after target. Carry settled facts, faithful uncertainty, spoken user constraints, exact values/paths/pointers needed next, and the next action.",
+      "Free-form insight carried across the crossing. When folding back, replaces everything after target; when leaping to a preserved return ticket, grafts your new finding onto the restored timeline.",
   }),
   backupCurrentHeadAs: Type.Optional(Type.String({
-    description: "Optional checkpoint name for the pre-travel head (automatic return ticket is still created if omitted).",
+    description: "Optional checkpoint name for the branch you are leaving (an automatic return ticket is still created if omitted).",
   })),
 });
 
 export type IdealTargetResolutionMode = "root" | "turn" | "checkpoint" | "id" | "quote";
 
 export type IdealTargetResolutionResult =
-  | { ok: true; targetId: string; mode: IdealTargetResolutionMode; snappedFromId?: string }
+  | { ok: true; targetId: string; mode: IdealTargetResolutionMode; fromOffPath: boolean; snappedFromId?: string }
   | {
     ok: false;
     error: "target_not_found" | "ambiguous_target" | "unsafe_target_boundary";
@@ -189,8 +189,8 @@ function snapToProtocolSafeAnchor(
  * Resolve acm_travel target in priority order:
  *   1. "root"
  *   2. "turn" (current user message on active branch)
- *   3. registered checkpoint label
- *   4. exact node ID in session tree
+ *   3. registered checkpoint or return-ticket label (supports off-path leaps)
+ *   4. exact node ID in session tree (supports off-path leaps)
  *   5. unique verbatim quote on active branch (>= 8 normalized chars)
  */
 export function resolveIdealTravelTarget(opts: {
@@ -204,6 +204,7 @@ export function resolveIdealTravelTarget(opts: {
   const { sessionManager, branch, tree, labelMaps, targetRaw, containingBatchIndex } = opts;
   const trimmed = targetRaw.trim();
   const lower = trimmed.toLowerCase();
+  const branchIds = new Set(branch.map((e) => e.id));
   const upperBound = containingBatchIndex !== undefined && containingBatchIndex >= 0
     ? containingBatchIndex
     : branch.length;
@@ -214,7 +215,7 @@ export function resolveIdealTravelTarget(opts: {
     if (!isValidEntryId(id)) {
       return { ok: false, error: "target_not_found", message: "Error: session tree has no root entry." };
     }
-    return { ok: true, targetId: id, mode: "root" };
+    return { ok: true, targetId: id, mode: "root", fromOffPath: !branchIds.has(id) };
   }
 
   // 2. "turn" — nearest user message before/at the current assistant batch
@@ -222,7 +223,7 @@ export function resolveIdealTravelTarget(opts: {
     for (let i = Math.min(upperBound, branch.length) - 1; i >= 0; i--) {
       const entry = branch[i]!;
       if (entry.type === "message" && entry.message.role === "user") {
-        return { ok: true, targetId: entry.id, mode: "turn" };
+        return { ok: true, targetId: entry.id, mode: "turn", fromOffPath: false };
       }
     }
     return {
@@ -232,17 +233,16 @@ export function resolveIdealTravelTarget(opts: {
     };
   }
 
-  // 3. Checkpoint label
+  // 3. Checkpoint or return-ticket label (may live on an archived/suspended branch)
   const labeledEntryId = labelMaps.labelToEntryId.get(trimmed);
   if (labeledEntryId && findInTree(tree, (n) => n.entry.id === labeledEntryId)) {
-    return { ok: true, targetId: labeledEntryId, mode: "checkpoint" };
+    return { ok: true, targetId: labeledEntryId, mode: "checkpoint", fromOffPath: !branchIds.has(labeledEntryId) };
   }
 
   // 4. Exact session node ID (preserving legacy resolveTargetId semantics)
-  const branchIds = new Set(branch.map((e) => e.id));
   const resolvedExact = resolveTargetId(sessionManager, tree, trimmed, branchIds, labelMaps);
   if (isValidEntryId(resolvedExact.id) && findInTree(tree, (n) => n.entry.id === resolvedExact.id)) {
-    return { ok: true, targetId: resolvedExact.id, mode: "id" };
+    return { ok: true, targetId: resolvedExact.id, mode: "id", fromOffPath: resolvedExact.fromOffPath };
   }
 
   // 5. Unique verbatim quote on active path
@@ -278,6 +278,7 @@ export function resolveIdealTravelTarget(opts: {
         ok: true,
         targetId: snapped.entryId,
         mode: "quote",
+        fromOffPath: false,
         ...(snapped.snapped ? { snappedFromId: hit.id } : {}),
       };
     }
@@ -301,7 +302,7 @@ export function resolveIdealTravelTarget(opts: {
   return {
     ok: false,
     error: "target_not_found",
-    message: `Error: target '${sanitizeTerminalText(trimmed)}' not found. Pass "turn", a unique 15–35 char verbatim quote from the active path, a checkpoint name, a node ID from acm_timeline({ view: "active" }), or "root".`,
+    message: `Error: target '${sanitizeTerminalText(trimmed)}' not found. Pass "turn", a unique 15–35 char verbatim quote from the active path, a checkpoint/return-ticket name, a node ID from acm_timeline({ view: "active" }), or "root".`,
   };
 }
 
@@ -314,14 +315,8 @@ function buildSafeFallback(messages: readonly AgentMessage[]): AgentMessage[] {
 }
 
 /**
- * Ultimate Pure-Dao ACM extension (Dao in system prompt, Shu in codemode tools):
- * - First-principles Pure Dao guidance in system prompt (zero tool-param clutter)
- * - Exact zero-lookup tool contracts natively inside tool descriptions/promptGuidelines
- *   (auto-folded into codemode's tool declaration with zero overlap or legacy leak)
- * - Zero gauge, free-form summary, zero-lookup targeting ("turn", unique active-path
- *   quote with protocol-safe snapping, checkpoint, node ID, "root")
- * - Full engineering safety: transactional branch mutation, auto return ticket,
- *   protocol-valid context normalization, orphan toolResult repair, and timeline search.
+ * Ultimate Pure-Dao ACM extension (two-way time-tree Dao in system prompt,
+ * crisp Shu in codemode tool declarations).
  */
 export function createIdealAcmExtension() {
   return function registerIdealAcmExtension(pi: ExtensionAPI): void {
@@ -354,8 +349,8 @@ export function createIdealAcmExtension() {
       name: "acm_travel",
       label: "ACM Travel",
       description:
-        "Fold conversation context back to \"turn\" (current user request), a unique 15–35 char active-path quote, a checkpoint name, a node ID, or \"root\", replacing everything after it with your free-form summary. Replaced history stays archived with an automatic return ticket. Conversation context only — never rolls back disk files or external state.",
-      promptSnippet: "Fold digested context into a high-signal handoff and continue cleanly",
+        "Travel through the session time tree to \"turn\" (current user request), a unique 15–35 char active-path quote, a checkpoint or archived return-ticket name (restores that timeline with your new summary grafted on), a node ID, or \"root\". Conversation context only — never rolls back disk files or external state.",
+      promptSnippet: "Travel back to distill context or leap to a preserved timeline with new insight",
       promptGuidelines: [...IDEAL_TRAVEL_GUIDELINES],
       parameters: IdealTravelParams,
       async execute(toolCallId, params: Static<typeof IdealTravelParams>, signal, _onUpdate, ctx: ExtensionContext) {
@@ -409,7 +404,7 @@ export function createIdealAcmExtension() {
         const originId = sessionManager.getLeafId();
         if (!originId || originId === targetId) {
           return {
-            content: [{ type: "text" as const, text: `Already at target ${targetId}; nothing to fold.` }],
+            content: [{ type: "text" as const, text: `Already at target ${targetId}; nothing to travel.` }],
             details: { error: "already_at_target", targetId },
           };
         }
@@ -467,6 +462,7 @@ export function createIdealAcmExtension() {
           handoffVersion: 2 as const,
           handoffFormat: "freeform-v1" as const,
           targetMode: resolved.mode,
+          fromOffPath: resolved.fromOffPath,
           toolCallId,
           currentUserTurnOpen,
           originId,
@@ -490,15 +486,17 @@ export function createIdealAcmExtension() {
         }
 
         const targetLabel = formatEntryLabel(labelMaps, targetId) ?? (resolved.mode === "quote" ? targetId : targetRaw);
+        const actionVerb = resolved.fromOffPath ? "Restored timeline" : "Folded to";
         return {
           content: [{
             type: "text" as const,
-            text: `Folded to ${sanitizeTerminalText(targetLabel)} (${resolved.mode}).${returnTicketName ? ` Archived branch saved as '${sanitizeTerminalText(returnTicketName)}'.` : ""} Continuing from your handoff.`,
+            text: `${actionVerb} ${sanitizeTerminalText(targetLabel)} (${resolved.mode}).${returnTicketName ? ` Departed branch saved as '${sanitizeTerminalText(returnTicketName)}'.` : ""} Continuing from your handoff.`,
           }],
           details: {
             kind: "acm_travel",
             handoffFormat: "freeform-v1",
             targetMode: resolved.mode,
+            fromOffPath: resolved.fromOffPath,
             mutationStatus: "applied",
             persistentMutationApplied: true,
             currentUserTurnOpen,
