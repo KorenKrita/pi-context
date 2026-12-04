@@ -555,7 +555,13 @@ function countOffPathSummaries(branch: SessionEntry[], entries: readonly Session
   return parentsWithOffPathSummary.size;
 }
 
-export function registerTimelineTool(pi: ExtensionAPI, runtime: AcmSessionRuntime): void {
+export interface AcmTimelinePromptOverrides {
+  description?: string;
+  promptSnippet?: string;
+  promptGuidelines?: string[];
+}
+
+export function registerTimelineTool(pi: ExtensionAPI, runtime: AcmSessionRuntime, overrides?: AcmTimelinePromptOverrides): void {
   const limitSchema = Type.Optional(Type.Integer({
     minimum: 1,
     description: "Requested maximum entries; output budgets may return fewer. Default 50.",
@@ -587,9 +593,9 @@ export function registerTimelineTool(pi: ExtensionAPI, runtime: AcmSessionRuntim
   pi.registerTool({
     name: "acm_timeline",
     label: "ACM Timeline",
-    description: TOOL_DESCRIPTIONS.timeline,
-    promptSnippet: PROMPT_SNIPPETS.timeline,
-    promptGuidelines: PROMPT_GUIDELINES.timeline.split("\n"),
+    description: overrides?.description ?? TOOL_DESCRIPTIONS.timeline,
+    promptSnippet: overrides?.promptSnippet ?? PROMPT_SNIPPETS.timeline,
+    promptGuidelines: overrides?.promptGuidelines ?? PROMPT_GUIDELINES.timeline.split("\n"),
     parameters: schema,
     renderShell: "self",
     renderCall(rawArgs, theme, context) {

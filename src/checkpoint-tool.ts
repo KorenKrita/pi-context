@@ -48,7 +48,13 @@ interface AutomaticCheckpointAnchor {
   searchExhausted?: boolean;
 }
 
-export function registerCheckpointTool(pi: ExtensionAPI, runtime: AcmSessionRuntime): void {
+export interface AcmToolPromptOverrides {
+  description?: string;
+  promptSnippet?: string;
+  promptGuidelines?: string[];
+}
+
+export function registerCheckpointTool(pi: ExtensionAPI, runtime: AcmSessionRuntime, overrides?: AcmToolPromptOverrides): void {
   const schema = Type.Object({
     name: Type.String({
       minLength: 1,
@@ -64,9 +70,9 @@ export function registerCheckpointTool(pi: ExtensionAPI, runtime: AcmSessionRunt
   pi.registerTool({
     name: "acm_checkpoint",
     label: "ACM Checkpoint",
-    description: TOOL_DESCRIPTIONS.checkpoint,
-    promptSnippet: PROMPT_SNIPPETS.checkpoint,
-    promptGuidelines: PROMPT_GUIDELINES.checkpoint.split("\n"),
+    description: overrides?.description ?? TOOL_DESCRIPTIONS.checkpoint,
+    promptSnippet: overrides?.promptSnippet ?? PROMPT_SNIPPETS.checkpoint,
+    promptGuidelines: overrides?.promptGuidelines ?? PROMPT_GUIDELINES.checkpoint.split("\n"),
     parameters: schema,
     renderShell: "self",
     renderCall(rawArgs, theme, context) {

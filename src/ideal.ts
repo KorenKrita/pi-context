@@ -8,7 +8,6 @@ import { ANCHOR_SEARCH_WINDOW, isReservedTargetName, optionalString, sanitizeTer
 import { deriveReturnTicketName } from "./handoff.js";
 import { prevalidateBranchWithSummary, prevalidateCheckpointLabel } from "./host-bridge.js";
 import { buildLabelMaps, type LabelMaps } from "./label-journal.js";
-import { ACM_CORE_MARKER } from "./generated-guidance.js";
 import { AcmSessionRuntime } from "./runtime.js";
 import { extractTextFromContent, findInTree, formatEntryLabel, isValidEntryId, resolveTargetId } from "./target-resolution.js";
 import { registerCheckpointTool } from "./checkpoint-tool.js";
@@ -17,33 +16,27 @@ import { analyzeToolProtocol, findContainingAssistantToolBatch, hasOpenUserTurnA
 import { executeTravelMutation } from "./travel-coordinator.js";
 
 /**
- * Pure Dao guidance distilled from docs/acm-compression-design.md (PR #15) and
- * Fable's Dao/Shu/Du principle, optimized strictly for context cleanliness and
- * cognitive signal-to-noise ratio (never trading cleanliness for cache hits).
+ * Pure Dao guidance attached natively to the ACM tools' promptGuidelines so it
+ * flows directly into pi-codemode's tool description (and into Pi's standard
+ * tool guidelines when codemode is absent) — zero duplicate system sections,
+ * zero legacy ritual leak, optimized strictly for context cleanliness.
  */
-export const IDEAL_DAO_GUIDANCE = `${ACM_CORE_MARKER}
-## Agentic Context Management
+export const IDEAL_TRAVEL_GUIDELINES: readonly string[] = [
+  "Compression is intelligence: your context window is a cognitive working set for your next step of reasoning, not a raw transcript. Raw exploration trails, noisy logs, large doc ingests, dead ends, and completed sub-phases dilute attention.",
+  "Ask continuously: \"Is this raw stretch still the cleanest representation for what I need to reason about next?\" Whenever a noisy pass, large read, dead end, or sub-phase has yielded its durable signal, fold it promptly via `await acm_travel({ target, summary, backupCurrentHeadAs? })` (direct global in codemode; terminal control that seals the cell immediately) before carrying that baggage into later turns. Avoid thrash (folding details you must reread right away) and leave already-clean short tasks unfolded.",
+  "Preserve uncertainty fidelity (compress competing hypotheses, supporting/refuting facts, open variables, and discriminators — never flatten unknown into known) and continuation fidelity (spoken user constraints not on disk, causal chains, exact paths/values/identifiers needed next, and recovery pointers). Traveling rewrites conversation context only — never files, processes, or external state; replaced history stays archived in the tree with an automatic return ticket.",
+  "Zero-lookup targets: `\"turn\"` (default — keeps the current user request verbatim and folds earlier exploration or sub-phases in this turn), a unique 15–35 char verbatim quote from any earlier active-path message, a checkpoint name, a node ID, or `\"root\"` (folds the entire session including the first user message — only use when pivoting to a brand-new phase, and carry any still-active global requirements inside `summary`).",
+];
 
-Compression is intelligence. Compression is continuous; folding is batched. Cadence follows durable representation gain, not action count or turn count.
+export const IDEAL_TIMELINE_DESCRIPTION =
+  "Inspect active context, checkpoints, session tree, or search and read folded history (views: active, checkpoints, search, node, tree; direct global await acm_timeline).";
 
-Your context window is a cognitive working set — the cleanest, highest-signal representation for your next step of reasoning — not a transcript of how you got here. Raw exploration trails, dead ends, noisy logs, and superseded attempts dilute attention. To judge whether a stretch should stay raw or be folded, do not ask "is the whole task finished?"; ask:
+export const IDEAL_TIMELINE_GUIDELINES: readonly string[] = [
+  "Use `await acm_timeline({ view: 'search', query, scope?, type? })` to recover details from folded branches, or `{ view: 'node', target: '<id>' }` to read one entry in full. Do not call it just to pick a travel target when `\"turn\"` or an active-path quote already works.",
+];
 
-> Is this raw stretch still the best, cleanest representation for what I need to reason about next?
-
-Principles:
-- **Clean context over raw baggage**: Whenever an exploration pass, dead end, noisy inspection, or completed sub-phase has yielded its durable signal, fold it promptly into a sharp representation so your active context stays clean. Only avoid compression thrash (folding raw details you are about to reread immediately).
-- **Uncertainty fidelity**: Uncertainty itself is a compressible cognitive object. When evidence conflicts or investigation is mid-flight, compress competing hypotheses, supporting/refuting facts, open variables, discriminating next checks, and exact recovery pointers — never flatten unknown into known.
-- **Continuation fidelity**: A handoff is ready when a fresh agent with no prior transcript can continue accurately from it — preserving user constraints (especially spoken constraints not on disk), causal chains, exact values/paths/identifiers needed next, and pointers to folded material.
-- **Default autonomy & two different pasts**: You own context management and may fold whenever your judgment warrants it (unless the user explicitly asks you not to travel). Traveling rewrites conversation context only — it never rolls back files, processes, or external state. Folded branches remain intact in the session tree with an automatic return ticket and stay searchable or restorable.
-
-Tools (call directly as top-level async globals in codemode — no \`tools.\` prefix, no probing needed):
-- \`await acm_travel({ target, summary, backupCurrentHeadAs? })\` — terminal control (seals the current codemode cell immediately). Folds active context back to \`target\` and replaces everything after it with your free-form \`summary\`. \`target\` accepts:
-  - \`"turn"\` — the current user message (keeps the user's request verbatim and folds all exploration/dead ends from this turn — fastest default, zero ID lookup)
-  - \`"root"\` — the start of the session (ideal when pivoting to a new phase)
-  - a unique 15–35 char verbatim quote from any message on the active path (content-addressed, zero ID lookup)
-  - a checkpoint name or session node ID
-- \`await acm_timeline({ view?, query?, nodeId? })\` — inspect active context, save points, session tree, or search folded history (\`{ view: "search", query }\`).
-- \`await acm_checkpoint({ name?, target? })\` — optional named landmark (you do not need to create a checkpoint beforehand to travel).`;
+export const IDEAL_CHECKPOINT_DESCRIPTION =
+  "Optional named landmark on the session tree — instant, free, conversation-only, and never required before calling acm_travel.";
 
 /** Tool adapter specs so pi-codemode exposes ACM cleanly without touching pi-codemode source. */
 export const ACM_CODEMODE_TOOL_ADAPTERS = [
@@ -52,14 +45,14 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     global: "acm_checkpoint",
     kind: "direct" as const,
     readOnly: false,
-    stateDoc: "- await acm_checkpoint({ name?, target? }): optional named landmark on the session tree (direct global, no tools. prefix)",
+    stateDoc: "- await acm_checkpoint({ name, target? }): optional named landmark on the session tree (direct global; not required before acm_travel)",
   },
   {
     tool: "acm_timeline",
     global: "acm_timeline",
     kind: "direct" as const,
     readOnly: true,
-    stateDoc: "- await acm_timeline({ view?, query?, nodeId? }): inspect active context, save points, tree, or search folded history (direct global, no tools. prefix)",
+    stateDoc: "- await acm_timeline({ view?, query?, target?, scope?, type?, limit? }): inspect active context, checkpoints, tree, search folded history, or read a node (direct global)",
   },
   {
     tool: "acm_travel",
@@ -67,7 +60,7 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     kind: "terminal" as const,
     inject: "none" as const,
     responseFormat: "raw" as const,
-    stateDoc: "- await acm_travel({ target, summary, backupCurrentHeadAs? }): terminal control (seals cell); target accepts \"turn\", \"root\", a unique 15–35 char active-path quote, checkpoint name, or node ID (direct global, no tools. prefix)",
+    stateDoc: "- await acm_travel({ target, summary, backupCurrentHeadAs? }): terminal control (seals cell); target accepts \"turn\" (default), a unique 15–35 char active-path quote, checkpoint name, node ID, or \"root\" (direct global)",
   },
 ] as const;
 
@@ -75,7 +68,7 @@ const IdealTravelParams = Type.Object({
   target: Type.String({
     minLength: 1,
     description:
-      "Fold destination: \"turn\" (current user request), \"root\" (session start), a unique 15–35 char verbatim quote from the active path, a checkpoint name, or a session node ID.",
+      "Fold destination: \"turn\" (default — current user request), a unique 15–35 char verbatim quote from the active path, a checkpoint name, a node ID, or \"root\" (entire session including first user message).",
   }),
   summary: Type.String({
     minLength: 1,
@@ -294,7 +287,7 @@ export function resolveIdealTravelTarget(opts: {
   return {
     ok: false,
     error: "target_not_found",
-    message: `Error: target '${sanitizeTerminalText(trimmed)}' not found. Pass "turn", "root", a unique 15–35 char verbatim quote from the active path, a checkpoint name, or a node ID from acm_timeline({ view: "active" }).`,
+    message: `Error: target '${sanitizeTerminalText(trimmed)}' not found. Pass "turn", a unique 15–35 char verbatim quote from the active path, a checkpoint name, a node ID from acm_timeline({ view: "active" }), or "root".`,
   };
 }
 
@@ -307,12 +300,13 @@ function buildSafeFallback(messages: readonly AgentMessage[]): AgentMessage[] {
 }
 
 /**
- * Ultimate Pure-Dao ACM extension:
- * - Pure Dao system guidance focused on context cleanliness & cognitive signal
+ * Ultimate Pure-Dao ACM extension (codemode-native):
+ * - Pure Dao guidance & exact tool contracts live natively in tool descriptions
+ *   and promptGuidelines (auto-folded into codemode's tool declaration, zero
+ *   duplicate system prompt section, zero legacy 9/23 guideline leakage)
  * - Zero gauge (no tool_result suffix decoration)
- * - Free-form summary on acm_travel with zero-lookup targeting ("turn", "root",
- *   unique active-path quote, checkpoint name, or node ID)
- * - Direct codemode global contract (eliminating typeof probe turns)
+ * - Free-form summary on acm_travel with zero-lookup targeting ("turn", unique
+ *   active-path quote with protocol-safe snapping, checkpoint, node ID, "root")
  * - Full engineering safety: transactional branch mutation, auto return ticket,
  *   protocol-valid context normalization, orphan toolResult repair, and timeline search.
  */
@@ -320,25 +314,25 @@ export function createIdealAcmExtension() {
   return function registerIdealAcmExtension(pi: ExtensionAPI): void {
     const runtime = new AcmSessionRuntime();
 
-    pi.on("before_agent_start", (event) => {
-      if (event.systemPrompt.includes(ACM_CORE_MARKER)) return undefined;
-      const forced = event.systemPromptOptions.forceSystemPrompt;
-      if (forced !== undefined) return { systemPrompt: `${forced}\n\n${IDEAL_DAO_GUIDANCE}` };
-      event.systemPromptOptions.sections = {
-        ...event.systemPromptOptions.sections,
-        acm_core: IDEAL_DAO_GUIDANCE,
-      };
-      return undefined;
+    registerCheckpointTool(pi, runtime, {
+      description: IDEAL_CHECKPOINT_DESCRIPTION,
+      promptSnippet: "Optional named landmark on the session tree (not needed before acm_travel)",
+      promptGuidelines: [],
     });
 
-    registerCheckpointTool(pi, runtime);
-    registerTimelineTool(pi, runtime);
+    registerTimelineTool(pi, runtime, {
+      description: IDEAL_TIMELINE_DESCRIPTION,
+      promptSnippet: "Inspect active context or search/read folded history",
+      promptGuidelines: [...IDEAL_TIMELINE_GUIDELINES],
+    });
 
     pi.registerTool({
       name: "acm_travel",
       label: "ACM Travel",
       description:
-        "Fold conversation context back to \"turn\" (current user message), \"root\", a unique 15–35 char verbatim quote from the active path, a checkpoint name, or a node ID, replacing everything after it with your free-form summary. Replaced history stays archived in the session tree with an automatic return ticket. Rewrites conversation context only — never disk files or external state.",
+        "Fold conversation context back to \"turn\" (current user request), a unique 15–35 char active-path quote, a checkpoint name, a node ID, or \"root\", replacing everything after it with your free-form summary. Replaced history stays archived with an automatic return ticket. Conversation context only — never rolls back disk files or external state.",
+      promptSnippet: "Fold digested context into a high-signal handoff and continue cleanly",
+      promptGuidelines: [...IDEAL_TRAVEL_GUIDELINES],
       parameters: IdealTravelParams,
       async execute(toolCallId, params: Static<typeof IdealTravelParams>, signal, _onUpdate, ctx: ExtensionContext) {
         const targetRaw = params.target.trim();

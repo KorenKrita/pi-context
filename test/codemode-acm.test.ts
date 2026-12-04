@@ -29,6 +29,10 @@ async function runFauxSession(opts: {
   const agentDir = join(cwd, "agent");
   writeFileSync(join(cwd, "noise.txt"), "RED_HERRING_LINE\n".repeat(400), "utf8");
   const seenContexts: TranscriptContext[] = [];
+  let capturedSystemPrompt = "";
+  const spyExt: ExtensionFactory = (pi) => {
+    pi.on("before_agent_start", (ev) => { capturedSystemPrompt = ev.systemPrompt; });
+  };
   const faux = fauxProvider({ provider: "faux", models: [{ id: "m", contextWindow: 200_000 }] });
   faux.setResponses(
     opts.responses.map((fn) => (ctx: TranscriptContext) => {
@@ -46,7 +50,7 @@ async function runFauxSession(opts: {
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
-    extensionFactories: opts.extensionFactories,
+    extensionFactories: [...opts.extensionFactories, spyExt],
   });
   await resourceLoader.reload();
 
@@ -68,7 +72,8 @@ async function runFauxSession(opts: {
       await session.prompt(turn);
       await session.waitForIdle();
     }
-    return { seenContexts, branch: session.sessionManager.getBranch(), entries: session.sessionManager.getEntries() };
+    const activeTools = session.agent.state.tools.map((t) => ({ name: t.name, description: t.description }));
+    return { seenContexts, activeTools, capturedSystemPrompt, branch: session.sessionManager.getBranch(), entries: session.sessionManager.getEntries() };
   } finally {
     session.dispose();
     (faux as { unregister?: () => void }).unregister?.();
@@ -109,10 +114,23 @@ test("pi-codemode + Ultimate ACM: target='turn' folds exploration with zero chec
     ],
   });
 
+  // Verify Pure-Dao guidelines flow natively into the codemode tool description with zero legacy leak, zero truncation, and zero duplicate system section
+  const cmToolDesc = res.activeTools.find((t) => t.name === "codemode")?.description ?? "";
+  expect(cmToolDesc).toContain("Compression is intelligence");
+  expect(cmToolDesc).toContain("acm_travel:");
+  expect(cmToolDesc).toContain("acm_timeline:");
+  expect(cmToolDesc).toContain("target: '<id>'");
+  expect(cmToolDesc).toContain("never required before calling acm_travel.");
+  expect(cmToolDesc).not.toContain("nodeId");
+  expect(cmToolDesc).not.toContain("Use acm_checkpoint at phase boundaries");
+  expect(res.capturedSystemPrompt).not.toContain("PI-CONTEXT:ACM-CORE");
+
   const afterTravelCtx = res.seenContexts[2]!;
   const afterTravelJson = JSON.stringify(afterTravelCtx.messages);
   expect(afterTravelJson).toContain("Scan noise.txt, fold this turn cleanly");
   expect(afterTravelJson).toContain("[ACM CONTINUATION]");
+  expect(afterTravelJson).toContain("active user request above");
+  expect(afterTravelJson).not.toContain("Earlier requests visible above are historical context");
   expect(afterTravelJson).toContain("confirmed red herring");
   expect(afterTravelJson).not.toContain("RED_HERRING_LINE\\nRED_HERRING_LINE");
   expect(afterTravelCtx.messages.every((m) => m.role !== "toolResult")).toBe(true);

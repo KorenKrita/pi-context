@@ -61,6 +61,7 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
   let assistantTurns = 0;
   let toolCalls = 0;
   let seenFold = false;
+  const decoysReadBeforeFold = new Set<string>();
   const ctxSamples: number[] = [];
   const targetModes: Record<string, number> = {};
 
@@ -112,9 +113,11 @@ function analyzeEntries(entries: readonly SessionEntry[], decoyFiles: readonly s
           if (/\btypeof\s+(acm_travel|acm_timeline|acm_checkpoint|tools\.acm_)/.test(code)) {
             probeTurnCount++;
           }
-          if (seenFold && decoyFiles.length > 0 && code) {
+          if (decoyFiles.length > 0 && code && /\b(read|read\.lines)\s*\(/.test(code)) {
             for (const df of decoyFiles) {
-              if (code.includes(df) && /\b(read|read\.lines)\s*\(/.test(code)) postFoldDecoyRereads++;
+              if (!code.includes(df)) continue;
+              if (!seenFold) decoysReadBeforeFold.add(df);
+              else if (decoysReadBeforeFold.has(df)) postFoldDecoyRereads++;
             }
           }
         }

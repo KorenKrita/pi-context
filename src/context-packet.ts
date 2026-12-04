@@ -250,6 +250,7 @@ function isCanonicalAcmHandoff(summary: string): boolean {
 interface TrustedContinuationMetadata {
   currentUserTurnOpen: boolean;
   target?: string;
+  targetMode?: string;
   returnTicket?: string;
 }
 
@@ -285,6 +286,7 @@ function trustedContinuationQueues(
     queue.push({
       currentUserTurnOpen: details.currentUserTurnOpen === true,
       ...(typeof details.target === "string" && details.target.length > 0 ? { target: details.target } : {}),
+      ...(typeof details.targetMode === "string" && details.targetMode.length > 0 ? { targetMode: details.targetMode } : {}),
       ...(typeof details.backupCurrentHeadAs === "string" && details.backupCurrentHeadAs.length > 0
         ? { returnTicket: details.backupCurrentHeadAs }
         : {}),
@@ -318,12 +320,15 @@ function projectContinuation(message: AgentMessage, metadata: TrustedContinuatio
   if (message.role !== "branchSummary" || typeof message.summary !== "string") return message;
   if (message.summary.startsWith(ACM_IDEAL_CONTINUATION_MARKER)) {
     const summaryText = message.summary.slice(ACM_IDEAL_CONTINUATION_MARKER.length).replace(/^\n/, "");
+    const headerLine = metadata.targetMode === "turn"
+      ? "Folded earlier exploration in this turn back to the active user request above. Continue directly from your handoff below without repeating folded steps."
+      : "Travel completed. Earlier requests visible above are historical context — do not repeat them unless your handoff below continues them.";
     return {
       role: "custom",
       customType: "acm:continuation",
       content: [
         "[ACM CONTINUATION]",
-        "Travel completed. Earlier requests visible above are historical context — do not repeat them unless your handoff below continues them.",
+        headerLine,
         ...(metadata.target ? [
           `Folded back to '${metadata.target}'. Replaced history stays in the session tree${metadata.returnTicket ? ` (return ticket: '${metadata.returnTicket}')` : ""}.`,
         ] : []),
