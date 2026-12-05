@@ -384,7 +384,26 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
         }
       }
       if (!hasToolWork) return;
-      const autoSummary = "Auto-folded heavy completed turn (original tool trail archived — use await session.search(q, { scope: \"archive\" }) or acm_timeline to inspect; verified effects, active pages, and final reply retained).";
+      const cellDescs = new Map<string, string>();
+      const archivedIndex: string[] = [];
+      for (const e of turnSpan) {
+        if (e.type !== "message") continue;
+        const m = e.message as { role?: string; content?: unknown; toolCallId?: string; toolName?: string };
+        if (m.role === "assistant" && Array.isArray(m.content)) {
+          for (const p of m.content) {
+            if (p && typeof p === "object" && (p as { type?: string }).type === "toolCall") {
+              const tc = p as { id?: string; name?: string; arguments?: { description?: unknown } };
+              const desc = typeof tc.arguments?.description === "string" && tc.arguments.description.trim() ? tc.arguments.description.trim() : tc.name ?? "tool";
+              if (tc.id) cellDescs.set(tc.id, desc);
+            }
+          }
+        } else if (m.role === "toolResult") {
+          const label = (m.toolCallId && cellDescs.get(m.toolCallId)) || m.toolName || "tool";
+          archivedIndex.push(`${e.id} (${cleanText(label).slice(0, 60)})`);
+        }
+      }
+      const idxLine = archivedIndex.length > 0 ? `\nArchived tool results (inspect via session.get(id) or acm_timeline view=node): ${archivedIndex.slice(-8).join(", ")}` : "";
+      const autoSummary = `Auto-folded heavy completed turn (original tool trail archived — use await session.search(q, { scope: "archive" }) or acm_timeline to inspect; verified effects, active pages, and final reply retained).${idxLine}`;
       const departedEntries = branch.slice(turnUserIdx + 1, finalIndex + 1);
       const precomputedEffects = queryCodemodeBlock(pi, "pi-codemode:query-effects-sync", { entries: departedEntries, value: null });
       const precomputedPages = queryCodemodeBlock(pi, "pi-codemode:query-pages-sync", { entries: departedEntries, limit: 10, value: null });
