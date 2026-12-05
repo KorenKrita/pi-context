@@ -18,12 +18,14 @@ const TravelParams = Type.Object({
   target: Type.String({ minLength: 1, description: 'Anchor: "turn", "back", unique active-path quote, timeline name, node ID, or "root".' }),
   summary: Type.Optional(Type.String({ description: "Free-form insight carried across the crossing (required when folding back; optional when restoring a preserved timeline)." })),
   backupCurrentHeadAs: Type.Optional(Type.String({ description: "Optional unique name for the timeline being departed." })),
+  carryVars: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Optional JSON-serializable codemode variable names to carry onto the target timeline." })),
 });
 
 const FoldAfterParams = Type.Object({
   target: Type.Optional(Type.String({ minLength: 1, description: 'Active-path anchor (defaults to "turn"): "turn", unique active-path quote, node ID, or "root".' })),
   summary: Type.String({ minLength: 1, description: "High-signal summary replacing raw work between target and your upcoming final reply." }),
   backupCurrentHeadAs: Type.Optional(Type.String({ description: "Optional unique name for the archived full branch." })),
+  carryVars: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Optional JSON-serializable codemode variable names to carry past the fold." })),
 });
 
 const TimelineSchema = Type.Object({
@@ -39,7 +41,8 @@ const TimelineSchema = Type.Object({
 
 interface PendingFold {
   targetId: string; targetRaw: string; targetMode: TargetMode; summaryText: string;
-  explicitBackup?: string | undefined; armedBatchEntryId: string; armedToolCallId: string;
+  explicitBackup?: string | undefined; carryVars?: readonly string[] | undefined;
+  armedBatchEntryId: string; armedToolCallId: string;
 }
 type HostSM = ExtensionContext["sessionManager"] & {
   branchWithSummary: (id: string, summary: string, details?: unknown, fromHook?: boolean) => string;
@@ -47,13 +50,20 @@ type HostSM = ExtensionContext["sessionManager"] & {
   appendMessage: (message: AgentMessage) => string;
 };
 interface FoldCommitOpts {
+  pi: ExtensionAPI;
   targetId: string; displayTarget: string; targetMode: TargetMode; fromOffPath: boolean;
   deferredFold?: boolean; resolvedTicketName?: string | undefined; originId: string;
   ticketAnchorId: string; summaryText: string; explicitBackup?: string | undefined;
+  carryVars?: readonly string[] | undefined; departedEntries?: readonly SessionEntry[] | undefined;
   toolCallId: string; currentUserTurnOpen: boolean;
 }
 
 const errReply = (text: string, error: string) => ({ content: [{ type: "text" as const, text }], details: { error } });
+
+function queryCodemodeBlock(pi: ExtensionAPI, eventName: string, payload: Record<string, unknown>): string | null {
+  (pi.events as { emit?: (ev: string, data: unknown) => void })?.emit?.(eventName, payload);
+  return typeof payload.value === "string" && payload.value.trim() ? payload.value.trim() : null;
+}
 
 function commitFold(sm: HostSM, opts: FoldCommitOpts) {
   const entries = sm.getEntries();
@@ -80,15 +90,36 @@ function commitFold(sm: HostSM, opts: FoldCommitOpts) {
   const selfTicket = !opts.deferredFold && returnTicket && !targetBranchIds.has(opts.ticketAnchorId) ? [returnTicket] : [];
   const preservedTimelines = [...selfTicket, ...prior.filter((n) => n !== returnTicket)].slice(0, 3);
 
+  const effectsBlock = queryCodemodeBlock(opts.pi, "pi-codemode:query-effects-sync", {
+    entries: opts.departedEntries ?? [],
+    value: null,
+  });
+  const pagesBlock = queryCodemodeBlock(opts.pi, "pi-codemode:query-pages-sync", {
+    entries: opts.departedEntries ?? [],
+    limit: 10,
+    value: null,
+  });
+  const bodyParts = [effectsBlock, pagesBlock, opts.summaryText].filter((p): p is string => Boolean(p));
+  const persisted = bodyParts.length > 0 ? `${ACM_CONTINUATION_MARKER}\n${bodyParts.join("\n\n")}` : ACM_CONTINUATION_MARKER;
+
   const details: AcmTravelDetails = {
     kind: "acm_travel", targetMode: opts.targetMode, fromOffPath: opts.fromOffPath,
     ...(opts.deferredFold ? { deferredFold: true } : {}), preservedTimelines,
     toolCallId: opts.toolCallId, currentUserTurnOpen: opts.currentUserTurnOpen,
     originId: opts.originId, target: opts.displayTarget, targetId: opts.targetId, backupCurrentHeadAs: returnTicket,
   };
-  const persisted = opts.summaryText ? `${ACM_CONTINUATION_MARKER}\n${opts.summaryText}` : ACM_CONTINUATION_MARKER;
   try {
-    return { ok: true as const, summaryEntryId: sm.branchWithSummary(opts.targetId, persisted, details, true), returnTicket };
+    const summaryEntryId = sm.branchWithSummary(opts.targetId, persisted, details, true);
+    let carriedVars: string[] = [];
+    if (opts.carryVars?.length) {
+      const carryPayload: { summaryEntryId: string; names: readonly string[]; bound?: string[] } = {
+        summaryEntryId,
+        names: opts.carryVars,
+      };
+      (opts.pi.events as { emit?: (ev: string, data: unknown) => void })?.emit?.("pi-codemode:bind-carry-vars", carryPayload);
+      if (Array.isArray(carryPayload.bound)) carriedVars = carryPayload.bound;
+    }
+    return { ok: true as const, summaryEntryId, returnTicket, carriedVars };
   } catch (err) {
     return { ok: false as const, message: err instanceof Error ? err.message : String(err) };
   }
@@ -138,7 +169,8 @@ function registerFoldAfterTool(pi: ExtensionAPI, pendingFolds: WeakMap<object, P
       const display = resolved.mode === "quote" ? resolved.targetId : targetRaw;
       pendingFolds.set(sm as object, {
         targetId: resolved.targetId, targetRaw: display, targetMode: resolved.mode,
-        summaryText, explicitBackup, armedBatchEntryId: batch.entryId, armedToolCallId: toolCallId,
+        summaryText, explicitBackup, carryVars: params.carryVars,
+        armedBatchEntryId: batch.entryId, armedToolCallId: toolCallId,
       });
       return {
         content: [{ type: "text" as const, text: `Armed post-reply fold to ${cleanText(display)} (${resolved.mode}). Deliver your final reply normally — commits once your reply lands (disarms if another tool turn runs or an error occurs).` }],
@@ -175,17 +207,22 @@ function registerTravelTool(pi: ExtensionAPI, pendingFolds: WeakMap<object, Pend
       if (!originId || originId === resolved.targetId) return errReply(`Already at target ${resolved.targetId}.`, "already_at_target");
 
       const displayTarget = resolved.resolvedTicketName ?? (resolved.mode === "quote" ? resolved.targetId : targetRaw);
+      const targetIdx = branch.findIndex((e) => e.id === resolved.targetId);
+      const departedEntries = targetIdx >= 0 ? branch.slice(targetIdx + 1) : branch;
       const applied = commitFold(sm, {
+        pi,
         targetId: resolved.targetId, displayTarget, targetMode: resolved.mode, fromOffPath: resolved.fromOffPath,
         resolvedTicketName: resolved.resolvedTicketName, originId,
         ticketAnchorId: branch[batch ? batch.entryIndex - 1 : branch.length - 1]?.id ?? originId,
-        summaryText, explicitBackup, toolCallId, currentUserTurnOpen: batch ? hasOpenUserTurn(branch, batch.entryIndex) : false,
+        summaryText, explicitBackup, carryVars: params.carryVars, departedEntries,
+        toolCallId, currentUserTurnOpen: batch ? hasOpenUserTurn(branch, batch.entryIndex) : false,
       });
       if (!applied.ok) return errReply(`Error: travel failed: ${applied.message}`, "travel_failed");
       const targetLabel = labels.entryToLabel.get(resolved.targetId) ?? displayTarget;
+      const carryNote = applied.carriedVars.length > 0 ? ` Carried vars: ${applied.carriedVars.join(", ")}.` : "";
       return {
-        content: [{ type: "text" as const, text: `${resolved.fromOffPath ? "Restored timeline" : "Folded to"} ${cleanText(targetLabel)} (${resolved.mode}).${applied.returnTicket ? ` Departed branch saved as '${cleanText(applied.returnTicket)}'.` : ""} Continuing from your handoff.` }],
-        details: { kind: "acm_travel", targetMode: resolved.mode, fromOffPath: resolved.fromOffPath, summaryEntryId: applied.summaryEntryId, target: displayTarget, targetId: resolved.targetId, backupCurrentHeadAs: applied.returnTicket },
+        content: [{ type: "text" as const, text: `${resolved.fromOffPath ? "Restored timeline" : "Folded to"} ${cleanText(targetLabel)} (${resolved.mode}).${applied.returnTicket ? ` Departed branch saved as '${cleanText(applied.returnTicket)}'.` : ""}${carryNote} Continuing from your handoff.` }],
+        details: { kind: "acm_travel", targetMode: resolved.mode, fromOffPath: resolved.fromOffPath, summaryEntryId: applied.summaryEntryId, target: displayTarget, targetId: resolved.targetId, backupCurrentHeadAs: applied.returnTicket, ...(applied.carriedVars.length > 0 ? { carriedVars: applied.carriedVars } : {}) },
       };
     },
   });
@@ -215,7 +252,7 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
     if (event.outcome !== "completed" || anyError || laterToolTurn) pendingFolds.delete(ctx.sessionManager as object);
     return undefined;
   });
-  pi.on("agent_end", (_event, ctx) => {
+  pi.on("agent_end", async (_event, ctx) => {
     const sm = ctx.sessionManager as HostSM;
     const pending = pendingFolds.get(sm as object);
     if (!pending) return;
@@ -240,10 +277,18 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
       const e = branch[i]!;
       if (e.type === "message" && e.message.role === "user") return;
     }
+    if (pending.carryVars?.length) {
+      const prep: { promise?: Promise<void> } = {};
+      (pi.events as { emit?: (ev: string, data: unknown) => void })?.emit?.("pi-codemode:prepare-carry-vars", prep);
+      if (prep.promise) await prep.promise;
+    }
+    const departedEntries = branch.slice(targetIdx + 1, finalIndex + 1);
     const applied = commitFold(sm, {
+      pi,
       targetId: pending.targetId, displayTarget: pending.targetRaw, targetMode: pending.targetMode,
       fromOffPath: false, deferredFold: true, originId: finalEntry.id, ticketAnchorId: finalEntry.id,
       summaryText: pending.summaryText, explicitBackup: pending.explicitBackup,
+      carryVars: pending.carryVars, departedEntries,
       toolCallId: pending.armedToolCallId, currentUserTurnOpen: false,
     });
     if (applied.ok) sm.appendMessage(finalMsg);

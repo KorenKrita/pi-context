@@ -22,7 +22,7 @@ Your conversation is not a fixed line — it is a lossless **tree of time**. Eve
 - **Carry what survives the crossing**: Let the mind that awakens on the target timeline act with full precision — preserving spoken user constraints not on disk, causal chains, exact paths/values needed next, and pointers to archived branches. Time travel reshapes conversation memory only; files, processes, and external reality remain untouched.`;
 
 export const ACM_TRAVEL_GUIDELINES: readonly string[] = [
-  "Mid-turn synchronous time travel (direct global in codemode; terminal control — seals the cell immediately): `await acm_travel({ target, summary?, backupCurrentHeadAs? })`.",
+  "Mid-turn synchronous time travel (direct global in codemode; terminal control — seals the cell immediately): `await acm_travel({ target, summary?, backupCurrentHeadAs?, carryVars? })`.",
   "Targets (zero ID lookup needed): `\"turn\"` (current user request), `\"back\"` (pops back to the most recently departed/suspended timeline, grafting `summary` onto its restored context), a unique 15–35 char verbatim quote from any earlier message or codemode cell description on the active path (for retroactive mid-turn slicing), a preserved return-ticket name, a node ID, or `\"root\"` (entire session including first user message — only for pivoting to a brand-new phase). `summary` is required when folding back, and optional when restoring a preserved timeline.",
 ];
 
@@ -30,7 +30,7 @@ export const ACM_FOLD_AFTER_DESCRIPTION =
   "Non-blocking post-reply fold — arms a zero-extra-turn fold inside your final working cell that commits atomically after your reply lands while keeping that reply on the clean branch.";
 
 export const ACM_FOLD_AFTER_GUIDELINES: readonly string[] = [
-  "Direct global in codemode (non-blocking — does NOT seal the cell): `await acm_fold_after({ summary, target?, backupCurrentHeadAs? })`. Use inside your last working cell right before delivering your final reply when this turn accumulated heavy reads, logs, or dead ends; the reply streams normally and the fold commits on completion with zero extra round-trip. Target accepts `\"turn\"` (default), a unique active-path message/cell quote, a node ID, or `\"root\"`. Automatically disarms if you take another tool turn afterward.",
+  "Direct global in codemode (non-blocking — does NOT seal the cell): `await acm_fold_after({ summary, target?, backupCurrentHeadAs?, carryVars? })`. Use inside your last working cell right before delivering your final reply when this turn accumulated heavy reads, logs, or dead ends; the reply streams normally and the fold commits on completion with zero extra round-trip. Target accepts `\"turn\"` (default), a unique active-path message/cell quote, a node ID, or `\"root\"`. Automatically disarms if you take another tool turn afterward.",
 ];
 
 export const ACM_TIMELINE_DESCRIPTION =
@@ -53,7 +53,7 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     global: "acm_fold_after",
     kind: "direct" as const,
     readOnly: false,
-    stateDoc: "- await acm_fold_after({ summary, target?, backupCurrentHeadAs? }): non-blocking post-reply fold (zero extra turn; commits after your final reply lands while keeping that reply; auto-disarms if another tool turn runs)",
+    stateDoc: "- await acm_fold_after({ summary, target?, backupCurrentHeadAs?, carryVars? }): non-blocking post-reply fold (zero extra turn; commits after your final reply lands while keeping that reply; auto-disarms if another tool turn runs)",
   },
   {
     tool: "acm_travel",
@@ -61,6 +61,6 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     kind: "terminal" as const,
     inject: "none" as const,
     responseFormat: "raw" as const,
-    stateDoc: "- await acm_travel({ target, summary?, backupCurrentHeadAs? }): terminal control (seals cell); synchronous time travel — target accepts \"turn\", \"back\", unique 15–35 char active-path message/cell quote, preserved return-ticket name, node ID, or \"root\" (direct global)",
+    stateDoc: "- await acm_travel({ target, summary?, backupCurrentHeadAs?, carryVars? }): terminal control (seals cell); synchronous time travel — target accepts \"turn\", \"back\", unique 15–35 char active-path message/cell quote, preserved return-ticket name, node ID, or \"root\" (direct global)",
   },
 ] as const;

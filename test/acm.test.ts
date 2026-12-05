@@ -452,3 +452,50 @@ test("resolveTarget snaps completed tool batches for id/label targets while keep
   const unclosed = resolveTarget({ entries: e2, branch: sm2.getBranch(), tree: sm2.getTree(), labelMaps: buildLabelMaps(e2), targetRaw: abortedId });
   expect(unclosed.ok && unclosed.targetId).toBe(abortedId);
 });
+
+test("Phase 1 E2E: double-entry <verified_effects>, branch VM isolation, carryVars teleport, and branch-scoped store()", async () => {
+  const res = await runSession({
+    extensionFactories: [createAcmExtension(), makeCmExt()],
+    turns: ["Write a file, run a shell command, store branch KV, travel back carrying only `keptVar`, then inspect VM + store."],
+    responses: [
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          description: "Mutate file, run cmd, set vars, and travel carrying keptVar",
+          code: `await write("p1.txt", "hello phase 1\\n");
+const sh = await $("echo P1_CMD_OK").nothrow();
+await store("branchKey", "departed-only");
+const keptVar = { answer: 42, rc: sh.exitCode };
+const secretSibling = "MUST_NOT_LEAK_99";
+return await acm_travel({ target: "turn", summary: "Finished phase 1 work.", carryVars: ["keptVar"] });`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          description: "Check carried var, sibling isolation, and store isolation",
+          code: `return {
+  keptType: typeof keptVar,
+  keptVal: typeof keptVar !== "undefined" ? keptVar : null,
+  siblingType: typeof secretSibling,
+  storeVal: await load("branchKey"),
+};`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Phase 1 verified."),
+    ],
+  });
+
+  // 1. Continuation message includes <verified_effects> with exact file write + command exit=0 (once, no duplication)
+  const afterTravelCtx = JSON.stringify(res.seenContexts[1]!.messages);
+  expect(afterTravelCtx).toContain("<verified_effects>");
+  expect(afterTravelCtx).toContain("p1.txt");
+  expect(afterTravelCtx).toContain("exit=0");
+  expect(afterTravelCtx.split("p1.txt").length - 1).toBe(1);
+
+  // 2. Next cell on target branch sees carried keptVar, does NOT see uncarried secretSibling, and store() from departed branch is isolated
+  const afterCheckCtx = JSON.stringify(res.seenContexts[2]!.messages);
+  expect(afterCheckCtx).toContain("42");
+  expect(afterCheckCtx).toContain("siblingType");
+  expect(afterCheckCtx).toContain("undefined");
+  expect(afterCheckCtx).not.toContain("MUST_NOT_LEAK_99");
+  expect(afterCheckCtx).not.toContain("departed-only");
+});
