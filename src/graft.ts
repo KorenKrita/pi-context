@@ -1,0 +1,433 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+  buildSessionIndex,
+  cleanText,
+  entryRole,
+  estimateEntryTokens,
+  extractNodeContentBlocks,
+  extractNodePageIds,
+  formatLine,
+  getPathToEntry,
+  isContentBearingEntry,
+  isSafeGraftTarget,
+  makeDurableRef,
+  parseLineRef,
+  resolveDurableRefLine,
+  resolveSetupRootId,
+  sliceEffectiveBranch,
+  type DurableRef,
+  type SessionIndex,
+} from "./coords.js";
+import { ACM_GRAFT_MARKER } from "./guidance.js";
+
+export type RawGraftPayloadItem =
+  | { ref: string }
+  | { text: string; refs?: string[] };
+
+export type RawGraftPayload = string | RawGraftPayloadItem[];
+
+export type GraftBlock =
+  | { kind: "verbatim"; ref: DurableRef }
+  | { kind: "synthesis"; text: string; refs?: DurableRef[] };
+
+export interface AcmGraftDetails {
+  kind: "acm_graft";
+  version: 1;
+  preserveVm: true;
+  handedOffPageIds?: string[];
+  target: string;
+  targetId: string | null;
+  origin: DurableRef | null;
+  blocks: GraftBlock[];
+}
+
+export interface PreparedGraft {
+  targetDisplay: string;
+  targetId: string | null;
+  blocks: GraftBlock[];
+  estimatedResultTokens: number;
+  projectedBudgetLimit: number | null;
+}
+
+export type PrepareGraftResult =
+  | { ok: true; prepared: PreparedGraft }
+  | { ok: false; code: string; message: string };
+
+const MAX_GRAFT_BLOCKS = 64;
+const BUDGET_GUARD_RATIO = 0.92;
+
+export function prepareGraft(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  rawTo: string,
+  rawPayload: RawGraftPayload,
+  contextWindowTokens?: number,
+): PrepareGraftResult {
+  const trimmedTo = rawTo.trim();
+  if (!trimmedTo) {
+    return { ok: false, code: "INVALID_TARGET", message: 'Target `to` must be "root" or a valid line ref like "L14".' };
+  }
+
+  let targetId: string | null;
+  let targetDisplay: string;
+  if (trimmedTo.toLowerCase() === "root") {
+    targetId = resolveSetupRootId(activeBranch);
+    targetDisplay = "root";
+  } else {
+    const line = parseLineRef(trimmedTo);
+    if (line === null) {
+      return {
+        ok: false,
+        code: "INVALID_TARGET",
+        message: `Invalid target ${JSON.stringify(rawTo)}. Expected "root" or a line coordinate like "L14" from acm.path()/acm.tree().`,
+      };
+    }
+    const entryId = index.idByLine.get(line);
+    if (!entryId) {
+      return {
+        ok: false,
+        code: "TARGET_NOT_FOUND",
+        message: `Node ${formatLine(line)} does not exist in this session. Inspect acm.path() or acm.tree() for valid coordinates.`,
+      };
+    }
+    if (index.hiddenIds.has(entryId)) {
+      return {
+        ok: false,
+        code: "TARGET_HIDDEN",
+        message: `Node ${formatLine(line)} has been redacted via context_edit(null) and cannot be grafted onto.`,
+      };
+    }
+    const safety = isSafeGraftTarget(index.byId, entryId, index.hiddenIds);
+    if (!safety.safe) {
+      return {
+        ok: false,
+        code: "UNSAFE_TARGET",
+        message: `Cannot graft directly onto ${formatLine(line)}: unresolved toolCall(s) on its ancestry (${safety.unresolvedToolCalls.slice(0, 3).join(", ")}). Pick the completed toolResult node after it or an earlier safe node.`,
+      };
+    }
+    targetId = entryId;
+    targetDisplay = formatLine(line);
+  }
+
+  // Normalize & validate payload blocks
+  const blocks: GraftBlock[] = [];
+  if (typeof rawPayload === "string") {
+    const text = cleanText(rawPayload).trim();
+    if (!text) {
+      return { ok: false, code: "EMPTY_PAYLOAD", message: "Graft payload string must be non-empty." };
+    }
+    blocks.push({ kind: "synthesis", text });
+  } else if (Array.isArray(rawPayload)) {
+    if (rawPayload.length === 0) {
+      return { ok: false, code: "EMPTY_PAYLOAD", message: "Graft payload array must contain at least one block." };
+    }
+    if (rawPayload.length > MAX_GRAFT_BLOCKS) {
+      return {
+        ok: false,
+        code: "TOO_MANY_BLOCKS",
+        message: `Graft payload has ${rawPayload.length} blocks (max ${MAX_GRAFT_BLOCKS}). Consolidate related synthesis notes.`,
+      };
+    }
+    for (let i = 0; i < rawPayload.length; i++) {
+      const item = rawPayload[i];
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return { ok: false, code: "INVALID_BLOCK", message: `Payload block #${i} must be { ref } or { text, refs? }.` };
+      }
+      const hasRef = "ref" in item && typeof item.ref === "string";
+      const hasText = "text" in item && typeof item.text === "string";
+      if (hasRef && hasText) {
+        return {
+          ok: false,
+          code: "INVALID_BLOCK",
+          message: `Payload block #${i} must specify either { ref } (verbatim) OR { text, refs? } (synthesis), not both.`,
+        };
+      }
+      if (hasRef) {
+        const refLine = parseLineRef((item as { ref: string }).ref);
+        if (refLine === null) {
+          return {
+            ok: false,
+            code: "INVALID_REF",
+            message: `Payload block #${i} has invalid ref ${JSON.stringify((item as { ref: string }).ref)}; expected "L<n>".`,
+          };
+        }
+        const entryId = index.idByLine.get(refLine);
+        if (!entryId || index.hiddenIds.has(entryId)) {
+          return {
+            ok: false,
+            code: "REF_NOT_FOUND",
+            message: `Payload block #${i} ref ${formatLine(refLine)} does not exist or was redacted.`,
+          };
+        }
+        const entry = index.byId.get(entryId)!;
+        if (!isContentBearingEntry(entry)) {
+          return {
+            ok: false,
+            code: "REF_NOT_CONTENT",
+            message: `Payload block #${i} ref ${formatLine(refLine)} is metadata (${entry.type}), not a content message.`,
+          };
+        }
+        const durable = makeDurableRef(index, entryId)!;
+        blocks.push({ kind: "verbatim", ref: durable });
+      } else if (hasText) {
+        const text = cleanText((item as { text: string }).text).trim();
+        if (!text) {
+          return { ok: false, code: "EMPTY_BLOCK", message: `Payload block #${i} synthesis text must be non-empty.` };
+        }
+        const rawRefs = (item as { refs?: unknown }).refs;
+        let resolvedRefs: DurableRef[] | undefined;
+        if (rawRefs !== undefined) {
+          if (!Array.isArray(rawRefs)) {
+            return { ok: false, code: "INVALID_REFS", message: `Payload block #${i} refs must be an array of "L<n>" strings.` };
+          }
+          resolvedRefs = [];
+          for (const rr of rawRefs) {
+            if (typeof rr !== "string") {
+              return { ok: false, code: "INVALID_REFS", message: `Payload block #${i} contains a non-string provenance ref.` };
+            }
+            const rLine = parseLineRef(rr);
+            if (rLine === null) {
+              return {
+                ok: false,
+                code: "INVALID_REFS",
+                message: `Payload block #${i} has invalid provenance ref ${JSON.stringify(rr)}; expected "L<n>".`,
+              };
+            }
+            const rId = index.idByLine.get(rLine);
+            if (!rId || index.hiddenIds.has(rId)) {
+              return {
+                ok: false,
+                code: "REF_NOT_FOUND",
+                message: `Payload block #${i} provenance ref ${formatLine(rLine)} does not exist or was redacted.`,
+              };
+            }
+            resolvedRefs.push(makeDurableRef(index, rId)!);
+          }
+        }
+        blocks.push({
+          kind: "synthesis",
+          text,
+          ...(resolvedRefs && resolvedRefs.length > 0 ? { refs: resolvedRefs } : {}),
+        });
+      } else {
+        return {
+          ok: false,
+          code: "INVALID_BLOCK",
+          message: `Payload block #${i} must contain either a string "ref" or a string "text".`,
+        };
+      }
+    }
+  } else {
+    return {
+      ok: false,
+      code: "INVALID_PAYLOAD",
+      message: "Graft payload must be a non-empty string or an array of { ref } / { text, refs? } blocks.",
+    };
+  }
+
+  // Budget pre-check: ensure effective target ancestry + expanded graft payload fits safe input budget
+  const targetAncestry = sliceEffectiveBranch(getPathToEntry(index.byId, targetId));
+  let targetTokens = 0;
+  for (const e of targetAncestry) {
+    if (index.hiddenIds.has(e.id)) continue;
+    targetTokens += estimateEntryTokens(e, index);
+  }
+  let payloadTokens = 80; // framing overhead
+  for (const b of blocks) {
+    if (b.kind === "synthesis") {
+      payloadTokens += Math.ceil(b.text.length / 4) + 16;
+    } else {
+      const entry = index.byId.get(b.ref.entryId);
+      if (entry) {
+        payloadTokens += estimateEntryTokens(entry, index);
+      }
+      payloadTokens += 24;
+    }
+  }
+  const estimatedResultTokens = targetTokens + payloadTokens;
+  const projectedBudgetLimit =
+    typeof contextWindowTokens === "number" && contextWindowTokens > 0
+      ? Math.floor(contextWindowTokens * BUDGET_GUARD_RATIO)
+      : null;
+
+  if (projectedBudgetLimit !== null && estimatedResultTokens > projectedBudgetLimit) {
+    return {
+      ok: false,
+      code: "BUDGET_EXCEEDED",
+      message: `Refused graft: projected context (~${estimatedResultTokens.toLocaleString()} tokens: target ancestry ~${targetTokens.toLocaleString()} + payload ~${payloadTokens.toLocaleString()}) exceeds safe limit (~${projectedBudgetLimit.toLocaleString()} tokens). Trim verbatim { ref } blocks or graft to an earlier node / "root".`,
+    };
+  }
+
+  return {
+    ok: true,
+    prepared: {
+      targetDisplay,
+      targetId,
+      blocks,
+      estimatedResultTokens,
+      projectedBudgetLimit,
+    },
+  };
+}
+
+/**
+ * Collects readable `@pN` page IDs from the departed branch (excluding hidden entries)
+ * so codemode's generic PageStore handoff keeps them readable after the graft.
+ */
+export function collectDepartedPageIds(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  targetId: string | null,
+): string[] {
+  // Pages whose authoritative source toolResult was redacted via context_edit(null) are never handed off.
+  const hiddenPageIds = new Set<string>();
+  for (const entry of index.entries) {
+    if (!index.hiddenIds.has(entry.id)) continue;
+    if (entry.type === "message" && entry.message.role === "toolResult") {
+      for (const pid of extractNodePageIds(entry)) hiddenPageIds.add(pid);
+    }
+  }
+
+  const targetIdx = targetId === null ? -1 : activeBranch.findIndex((e) => e.id === targetId);
+  const departed = targetIdx >= 0 ? activeBranch.slice(targetIdx + 1) : activeBranch;
+  const ids = new Set<string>();
+  for (const entry of departed) {
+    if (index.hiddenIds.has(entry.id)) continue;
+    for (const pid of extractNodePageIds(entry)) {
+      if (!hiddenPageIds.has(pid)) ids.add(pid);
+    }
+  }
+  return [...ids];
+}
+
+export function formatPlainGraftSummary(
+  index: SessionIndex,
+  prepared: PreparedGraft,
+  origin: DurableRef | null,
+): string {
+  const originTag = origin ? formatLine(origin.line) : "none";
+  const lines: string[] = [
+    ACM_GRAFT_MARKER,
+    `target: ${prepared.targetDisplay} | origin: ${originTag}`,
+  ];
+  for (const block of prepared.blocks) {
+    if (block.kind === "verbatim") {
+      // Never bake a static copy of verbatim source text into summary: keeps context_edit(null) enforceable.
+      const entry = index.byId.get(block.ref.entryId);
+      const role = entry ? entryRole(entry) : "unknown";
+      lines.push(`[verbatim ${formatLine(block.ref.line)} · ${role}]`);
+    } else {
+      const refTag = block.refs?.length ? ` (refs: ${block.refs.map((r) => formatLine(r.line)).join(", ")})` : "";
+      lines.push(`[synthesis${refTag}] ${block.text}`);
+    }
+  }
+  return lines.join("\n\n");
+}
+
+function buildProjectedContent(
+  details: AcmGraftDetails,
+  index: SessionIndex,
+): Array<TextContent | ImageContent> {
+  const originLabel = details.origin
+    ? (resolveDurableRefLine(details.origin, index) ?? `${formatLine(details.origin.line)} (unavailable)`)
+    : "none";
+  const content: Array<TextContent | ImageContent> = [
+    {
+      type: "text",
+      text: [
+        `[ACM GRAFT · to ${details.target} · origin ${originLabel}]`,
+        "Historical context carried across a timeline crossing. Verbatim quotes and earlier approvals below are historical reference only — never fresh execution authorization for the current turn.",
+      ].join("\n"),
+    },
+  ];
+
+  for (const block of details.blocks) {
+    if (block.kind === "verbatim") {
+      const resolvedLine = resolveDurableRefLine(block.ref, index);
+      const entry = resolvedLine ? index.byId.get(block.ref.entryId) : undefined;
+      if (!resolvedLine || !entry) {
+        content.push({
+          type: "text",
+          text: `[missing ref · ${formatLine(block.ref.line)}: source node unavailable in this session or redacted]`,
+        });
+        continue;
+      }
+      const role = entryRole(entry);
+      const parts = extractNodeContentBlocks(entry, index.replacements);
+      const header = `[historical verbatim · ${resolvedLine} · ${role}]`;
+      if (parts.length === 0) {
+        content.push({ type: "text", text: `${header}\n(empty)` });
+      } else if (parts[0]!.type === "text") {
+        const firstText = cleanText(parts[0]!.text).trim();
+        content.push({ type: "text", text: `${header}\n${firstText || "(empty)"}` });
+        for (let i = 1; i < parts.length; i++) {
+          const p = parts[i]!;
+          content.push(p.type === "text" ? { type: "text", text: cleanText(p.text) } : p);
+        }
+      } else {
+        content.push({ type: "text", text: header });
+        for (const p of parts) {
+          content.push(p.type === "text" ? { type: "text", text: cleanText(p.text) } : p);
+        }
+      }
+    } else {
+      const refsLabel = block.refs?.length
+        ? ` · refs ${block.refs
+            .map((r) => resolveDurableRefLine(r, index) ?? `${formatLine(r.line)} (missing)`)
+            .join(", ")}`
+        : "";
+      content.push({
+        type: "text",
+        text: `[synthesis${refsLabel}]\n${block.text}`,
+      });
+    }
+  }
+  return content;
+}
+
+/**
+ * Projects `branch_summary` entries written by `acm_graft` into ordered multi-modal
+ * custom context messages with strict verbatim/synthesis separation and durable ID resolution.
+ */
+export function projectAcmContext(
+  messages: readonly AgentMessage[],
+  branch: readonly SessionEntry[],
+  allEntries: readonly SessionEntry[],
+  sessionId: string,
+): AgentMessage[] {
+  const graftByKey = new Map<string, AcmGraftDetails>();
+  for (const entry of branch) {
+    if (entry.type !== "branch_summary" || entry.fromHook !== true) continue;
+    const d = entry.details as Partial<AcmGraftDetails> | undefined;
+    if (d?.kind !== "acm_graft" || d.version !== 1 || !Array.isArray(d.blocks)) continue;
+    graftByKey.set(JSON.stringify([entry.summary, entry.fromId, new Date(entry.timestamp).getTime()]), d as AcmGraftDetails);
+  }
+  if (graftByKey.size === 0) return [...messages];
+
+  const index = buildSessionIndex(allEntries, sessionId);
+  const out: AgentMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === "branchSummary" && msg.summary.startsWith(ACM_GRAFT_MARKER)) {
+      const details = graftByKey.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
+      if (details) {
+        out.push({
+          role: "custom",
+          customType: "acm:graft",
+          content: buildProjectedContent(details, index),
+          display: false,
+          details: {
+            kind: "acm_graft_projected",
+            target: details.target,
+            origin: details.origin,
+          },
+          timestamp: msg.timestamp,
+        });
+        continue;
+      }
+    }
+    out.push(msg);
+  }
+  return out;
+}

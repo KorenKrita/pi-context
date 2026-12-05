@@ -1,0 +1,490 @@
+import type { ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+
+export interface DurableRef {
+  sessionId: string;
+  entryId: string;
+  line: number;
+}
+
+export interface NodeEffectSummary {
+  writes?: Array<{ path: string; op?: string }>;
+  commands?: Array<{ command?: string; cmd?: string; exitCode?: number | null; errTail?: string }>;
+}
+
+export interface SessionIndex {
+  sessionId: string;
+  entries: readonly SessionEntry[];
+  byId: Map<string, SessionEntry>;
+  lineById: Map<string, number>;
+  idByLine: Map<number, string>;
+  childrenByParent: Map<string | null, SessionEntry[]>;
+  hiddenIds: Set<string>;
+  replacements: Map<string, unknown>;
+}
+
+export function formatLine(line: number): string {
+  return `L${line}`;
+}
+
+export function parseLineRef(raw: string): number | null {
+  const m = /^L(\d+)$/i.exec(raw.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) && n >= 2 ? n : null;
+}
+
+export function cleanText(s: string): string {
+  return s.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "");
+}
+
+export function previewText(s: string, max = 180): string {
+  const flat = cleanText(s).replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+export function buildSessionIndex(entries: readonly SessionEntry[], sessionId: string): SessionIndex {
+  const byId = new Map<string, SessionEntry>();
+  const lineById = new Map<string, number>();
+  const idByLine = new Map<number, string>();
+  const childrenByParent = new Map<string | null, SessionEntry[]>();
+  const edits = new Map<string, unknown>();
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    // Line 1 of Pi's append-only .jsonl session file is the session header; entry i sits at L(i + 2).
+    const line = i + 2;
+    byId.set(entry.id, entry);
+    lineById.set(entry.id, line);
+    idByLine.set(line, entry.id);
+
+    const parentKey = entry.parentId ?? null;
+    const kids = childrenByParent.get(parentKey);
+    if (kids) kids.push(entry);
+    else childrenByParent.set(parentKey, [entry]);
+
+    const raw = entry as unknown as { type?: string; targetId?: string; replacement?: { content?: unknown } | null };
+    if (raw.type === "context_edit" && typeof raw.targetId === "string") {
+      edits.set(raw.targetId, raw.replacement === null ? null : raw.replacement?.content);
+    }
+  }
+
+  const hiddenIds = new Set<string>();
+  const replacements = new Map<string, unknown>();
+  for (const [id, rep] of edits) {
+    if (rep === null) hiddenIds.add(id);
+    else if (rep !== undefined) replacements.set(id, rep);
+  }
+
+  return { sessionId, entries, byId, lineById, idByLine, childrenByParent, hiddenIds, replacements };
+}
+
+export function getPathToEntry(byId: ReadonlyMap<string, SessionEntry>, leafId: string | null): SessionEntry[] {
+  if (!leafId) return [];
+  const path: SessionEntry[] = [];
+  const seen = new Set<string>();
+  let cur: string | null = leafId;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const entry = byId.get(cur);
+    if (!entry) break;
+    path.push(entry);
+    cur = entry.parentId ?? null;
+  }
+  path.reverse();
+  return path;
+}
+
+export function isConversationalEntry(entry: SessionEntry): boolean {
+  if (entry.type === "branch_summary" || entry.type === "compaction") return true;
+  if (entry.type === "custom_message") return true;
+  if (entry.type === "message") {
+    const role = (entry.message as { role?: string }).role;
+    return role === "user" || role === "assistant" || role === "toolResult" || role === "bashExecution";
+  }
+  return false;
+}
+
+/**
+ * Resolves the `"root"` graft anchor to the last non-conversational setup entry
+ * before the first conversational entry on the active branch (preserving system prompt,
+ * model_change, thinking_level_change, and session_info), or `null` if none exists.
+ */
+export function resolveSetupRootId(branch: readonly SessionEntry[]): string | null {
+  let lastSetupId: string | null = null;
+  for (const entry of branch) {
+    if (isConversationalEntry(entry)) break;
+    lastSetupId = entry.id;
+  }
+  return lastSetupId;
+}
+
+export function getAssistantToolCallIds(entry: SessionEntry): string[] {
+  if (entry.type !== "message" || entry.message.role !== "assistant" || !Array.isArray(entry.message.content)) {
+    return [];
+  }
+  const ids: string[] = [];
+  for (const part of entry.message.content) {
+    if (part && typeof part === "object" && (part as { type?: unknown }).type === "toolCall") {
+      const id = (part as ToolCall).id;
+      if (typeof id === "string" && id.length > 0) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+export function findContainingAssistantBatch(
+  branch: readonly SessionEntry[],
+  toolCallId: string,
+): { entryId: string; entryIndex: number } | undefined {
+  const outer = toolCallId.includes("/") ? toolCallId.slice(0, toolCallId.indexOf("/")) : toolCallId;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const ids = getAssistantToolCallIds(branch[i]!);
+    if (ids.includes(toolCallId) || ids.includes(outer)) {
+      return { entryId: branch[i]!.id, entryIndex: i };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * A graft target is safe to resume from iff every assistant `toolCall` on `root -> targetId`
+ * has a matching `toolResult` on that same path (no dangling unfinished tool batch).
+ */
+/**
+ * Slices a branch to the active post-compaction window matching Pi's buildSessionContext:
+ * if a compaction entry exists, entries strictly before firstKeptEntryId are excluded.
+ */
+export function sliceEffectiveBranch(branch: readonly SessionEntry[]): SessionEntry[] {
+  let lastCompactionIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    if (branch[i]!.type === "compaction") {
+      lastCompactionIdx = i;
+      break;
+    }
+  }
+  if (lastCompactionIdx < 0) return [...branch];
+  const comp = branch[lastCompactionIdx] as SessionEntry & { firstKeptEntryId?: string };
+  const keptIdx = comp.firstKeptEntryId
+    ? branch.findIndex((e) => e.id === comp.firstKeptEntryId)
+    : -1;
+  const out: SessionEntry[] = [comp];
+  if (keptIdx >= 0 && keptIdx < lastCompactionIdx) {
+    for (let i = keptIdx; i < lastCompactionIdx; i++) out.push(branch[i]!);
+  }
+  for (let i = lastCompactionIdx + 1; i < branch.length; i++) out.push(branch[i]!);
+  return out;
+}
+
+export function isSafeGraftTarget(
+  byId: ReadonlyMap<string, SessionEntry>,
+  targetId: string | null,
+  hiddenIds?: ReadonlySet<string>,
+): { safe: true } | { safe: false; unresolvedToolCalls: string[] } {
+  if (targetId === null) return { safe: true };
+  const path = sliceEffectiveBranch(getPathToEntry(byId, targetId));
+  const emitted = new Set<string>();
+  const resolved = new Set<string>();
+  for (const entry of path) {
+    if (hiddenIds?.has(entry.id)) continue;
+    for (const id of getAssistantToolCallIds(entry)) emitted.add(id);
+    if (entry.type === "message" && entry.message.role === "toolResult") {
+      const callId = (entry.message as { toolCallId?: unknown }).toolCallId;
+      if (typeof callId === "string" && callId.length > 0) resolved.add(callId);
+    }
+  }
+  const unresolved: string[] = [];
+  for (const id of emitted) {
+    if (!resolved.has(id)) unresolved.push(id);
+  }
+  return unresolved.length === 0 ? { safe: true } : { safe: false, unresolvedToolCalls: unresolved };
+}
+
+export function findNearestSafeEntry(
+  byId: ReadonlyMap<string, SessionEntry>,
+  leafId: string | null,
+  hiddenIds?: ReadonlySet<string>,
+): SessionEntry | null {
+  const path = getPathToEntry(byId, leafId);
+  for (let i = path.length - 1; i >= 0; i--) {
+    const entry = path[i]!;
+    if (hiddenIds?.has(entry.id)) continue;
+    if (isSafeGraftTarget(byId, entry.id, hiddenIds).safe) return entry;
+  }
+  return null;
+}
+
+export function entryRole(entry: SessionEntry): string {
+  if (entry.type === "branch_summary") return "summary";
+  if (entry.type === "compaction") return "compaction";
+  if (entry.type === "custom_message") return `custom:${entry.customType}`;
+  if (entry.type === "message") return String((entry.message as { role?: string }).role ?? "message");
+  return entry.type;
+}
+
+export function isContentBearingEntry(entry: SessionEntry): boolean {
+  if (entry.type === "branch_summary" || entry.type === "compaction" || entry.type === "custom_message") return true;
+  if (entry.type === "message") {
+    const role = (entry.message as { role?: string }).role;
+    return role === "user" || role === "assistant" || role === "toolResult" || role === "bashExecution";
+  }
+  return false;
+}
+
+function contentToText(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (!Array.isArray(raw)) return "";
+  const parts: string[] = [];
+  for (const block of raw) {
+    if (!block || typeof block !== "object") continue;
+    const b = block as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown };
+    if (b.type === "text" && typeof b.text === "string") {
+      parts.push(b.text);
+    } else if (b.type === "toolCall" && typeof b.name === "string") {
+      const desc =
+        b.arguments && typeof b.arguments === "object" && typeof (b.arguments as { description?: unknown }).description === "string"
+          ? ` (${(b.arguments as { description: string }).description.trim()})`
+          : "";
+      parts.push(`[toolCall: ${b.name}${desc}]`);
+    } else if (b.type === "image") {
+      parts.push("[image]");
+    }
+  }
+  return parts.join("\n");
+}
+
+export function extractNodeText(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): string {
+  if (replacements?.has(entry.id)) {
+    return contentToText(replacements.get(entry.id));
+  }
+  if (entry.type === "branch_summary" || entry.type === "compaction") {
+    return entry.summary ?? "";
+  }
+  if (entry.type === "custom_message") {
+    return contentToText(entry.content);
+  }
+  if (entry.type === "message") {
+    const msg = entry.message as { role?: string; content?: unknown; command?: string; output?: string };
+    if (msg.role === "bashExecution") {
+      return [msg.command ? `$ ${msg.command}` : "", msg.output ?? ""].filter(Boolean).join("\n");
+    }
+    return contentToText(msg.content);
+  }
+  return "";
+}
+
+/**
+ * Preserves the exact interleaved order of text and image blocks inside a single entry.
+ */
+export function extractNodeContentBlocks(
+  entry: SessionEntry,
+  replacements?: ReadonlyMap<string, unknown>,
+): Array<TextContent | ImageContent> {
+  const raw = replacements?.has(entry.id)
+    ? replacements.get(entry.id)
+    : entry.type === "custom_message"
+      ? entry.content
+      : entry.type === "message"
+        ? (entry.message as { role?: string; content?: unknown; command?: string; output?: string }).role === "bashExecution"
+          ? [
+              (entry.message as { command?: string }).command ? `$ ${(entry.message as { command?: string }).command}` : "",
+              (entry.message as { output?: string }).output ?? "",
+            ]
+              .filter(Boolean)
+              .join("\n")
+          : (entry.message as { content?: unknown }).content
+        : entry.type === "branch_summary" || entry.type === "compaction"
+          ? entry.summary ?? ""
+          : undefined;
+
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed ? [{ type: "text", text: raw }] : [];
+  }
+  if (!Array.isArray(raw)) return [];
+
+  const blocks: Array<TextContent | ImageContent> = [];
+  const flushText = (t: string) => {
+    const prev = blocks.at(-1);
+    if (prev && prev.type === "text") {
+      prev.text = `${prev.text}\n${t}`;
+    } else {
+      blocks.push({ type: "text", text: t });
+    }
+  };
+
+  for (const part of raw) {
+    if (!part || typeof part !== "object") continue;
+    const b = part as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown; data?: unknown; mimeType?: unknown };
+    if (b.type === "text" && typeof b.text === "string") {
+      flushText(b.text);
+    } else if (b.type === "toolCall" && typeof b.name === "string") {
+      const desc =
+        b.arguments && typeof b.arguments === "object" && typeof (b.arguments as { description?: unknown }).description === "string"
+          ? ` (${(b.arguments as { description: string }).description.trim()})`
+          : "";
+      flushText(`[toolCall: ${b.name}${desc}]`);
+    } else if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
+      blocks.push({ type: "image", data: b.data, mimeType: b.mimeType });
+    }
+  }
+  return blocks;
+}
+
+export function extractNodeImages(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): ImageContent[] {
+  const raw = replacements?.has(entry.id)
+    ? replacements.get(entry.id)
+    : entry.type === "custom_message"
+      ? entry.content
+      : entry.type === "message"
+        ? (entry.message as { content?: unknown }).content
+        : undefined;
+  if (!Array.isArray(raw)) return [];
+  const images: ImageContent[] = [];
+  for (const part of raw) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "image" &&
+      typeof (part as { data?: unknown }).data === "string" &&
+      typeof (part as { mimeType?: unknown }).mimeType === "string"
+    ) {
+      images.push({
+        type: "image",
+        data: (part as { data: string }).data,
+        mimeType: (part as { mimeType: string }).mimeType,
+      });
+    }
+  }
+  return images;
+}
+
+export function extractNodeEffects(entry: SessionEntry): NodeEffectSummary | undefined {
+  if (entry.type !== "message" || entry.message.role !== "toolResult") return undefined;
+  const details = (entry.message as { details?: { verifiedEffects?: unknown } }).details;
+  const ve = details?.verifiedEffects as
+    | {
+        writes?: Array<{ path?: string; op?: string }>;
+        commands?: Array<{ command?: string; cmd?: string; exitCode?: number | null; errTail?: string }>;
+      }
+    | undefined;
+  if (!ve || typeof ve !== "object") return undefined;
+  const writes = Array.isArray(ve.writes)
+    ? ve.writes
+        .filter((w): w is { path: string; op?: string } => typeof w?.path === "string" && w.path.length > 0)
+        .map((w) => (w.op ? { path: w.path, op: w.op } : { path: w.path }))
+    : [];
+  const commands = Array.isArray(ve.commands)
+    ? ve.commands.map((c) => ({
+        ...(typeof c.command === "string" ? { command: c.command } : {}),
+        ...(typeof c.cmd === "string" ? { cmd: c.cmd } : {}),
+        ...(c.exitCode !== undefined ? { exitCode: c.exitCode } : {}),
+        ...(typeof c.errTail === "string" && c.errTail ? { errTail: c.errTail } : {}),
+      }))
+    : [];
+  if (writes.length === 0 && commands.length === 0) return undefined;
+  return {
+    ...(writes.length > 0 ? { writes } : {}),
+    ...(commands.length > 0 ? { commands } : {}),
+  };
+}
+
+function addValidPageId(set: Set<string>, raw: unknown): void {
+  if (typeof raw === "string" && /^@?p\d+$/i.test(raw.trim())) {
+    set.add(raw.trim().replace(/^@/, "").toLowerCase());
+  }
+}
+
+/**
+ * Extracts authoritative page IDs produced or handed off by this entry
+ * (does not scrape incidental prose mentions of @pN).
+ */
+export function extractNodePageIds(entry: SessionEntry): string[] {
+  const ids = new Set<string>();
+  if (entry.type === "message" && entry.message.role === "toolResult") {
+    const d = (entry.message as { details?: { pageId?: unknown; pageIds?: unknown } }).details;
+    addValidPageId(ids, d?.pageId);
+    if (Array.isArray(d?.pageIds)) {
+      for (const raw of d.pageIds) addValidPageId(ids, raw);
+    }
+  }
+  if (entry.type === "branch_summary" || entry.type === "compaction") {
+    const handedOff = (entry.details as { handedOffPageIds?: unknown } | undefined)?.handedOffPageIds;
+    if (Array.isArray(handedOff)) {
+      for (const raw of handedOff) addValidPageId(ids, raw);
+    }
+  }
+  return [...ids];
+}
+
+function estimateToolCallArgsChars(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): number {
+  if (replacements?.has(entry.id)) return 0;
+  if (entry.type !== "message" || entry.message.role !== "assistant" || !Array.isArray(entry.message.content)) {
+    return 0;
+  }
+  let chars = 0;
+  for (const part of entry.message.content) {
+    if (part && typeof part === "object" && (part as { type?: unknown }).type === "toolCall") {
+      const args = (part as { arguments?: unknown }).arguments;
+      if (args !== undefined) {
+        try {
+          chars += JSON.stringify(args).length;
+        } catch {}
+      }
+    }
+  }
+  return chars;
+}
+
+export function estimateEntryTokens(
+  entry: SessionEntry,
+  indexOrReplacements?: SessionIndex | ReadonlyMap<string, unknown>,
+  visited?: Set<string>,
+): number {
+  const isIndex = (v: SessionIndex | ReadonlyMap<string, unknown> | undefined): v is SessionIndex =>
+    Boolean(v && "byId" in v);
+  const index = isIndex(indexOrReplacements) ? indexOrReplacements : undefined;
+  const replacements: ReadonlyMap<string, unknown> | undefined = index ? index.replacements : (indexOrReplacements as ReadonlyMap<string, unknown> | undefined);
+
+  if (index && entry.type === "branch_summary") {
+    const d = entry.details as
+      | { kind?: unknown; blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef }> }
+      | undefined;
+    if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+      const seen = visited ?? new Set<string>();
+      if (seen.has(entry.id)) return 0;
+      seen.add(entry.id);
+      let tokens = 80;
+      for (const b of d.blocks) {
+        if (b.kind === "synthesis" && typeof b.text === "string") {
+          tokens += Math.ceil(b.text.length / 4) + 16;
+        } else if (b.kind === "verbatim" && b.ref) {
+          if (b.ref.sessionId === index.sessionId && !index.hiddenIds.has(b.ref.entryId)) {
+            const src = index.byId.get(b.ref.entryId);
+            if (src) tokens += estimateEntryTokens(src, index, seen);
+          }
+          tokens += 24;
+        }
+      }
+      return tokens;
+    }
+  }
+
+  const text = extractNodeText(entry, replacements);
+  const argsChars = estimateToolCallArgsChars(entry, replacements);
+  const images = extractNodeImages(entry, replacements);
+  return Math.ceil((text.length + argsChars) / 4) + images.length * 1600;
+}
+
+export function makeDurableRef(index: SessionIndex, entryId: string): DurableRef | null {
+  const line = index.lineById.get(entryId);
+  if (line === undefined) return null;
+  return { sessionId: index.sessionId, entryId, line };
+}
+
+export function resolveDurableRefLine(ref: DurableRef | null | undefined, index: SessionIndex): string | null {
+  if (!ref || ref.sessionId !== index.sessionId) return null;
+  if (!index.byId.has(ref.entryId) || index.hiddenIds.has(ref.entryId)) return null;
+  const line = index.lineById.get(ref.entryId);
+  return line !== undefined ? formatLine(line) : null;
+}

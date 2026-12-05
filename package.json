@@ -2,7 +2,7 @@
   "name": "pi-context",
   "version": "4.0.0",
   "private": true,
-  "description": "Agentic Context Management for Pi — two-way time-tree travel, zero-extra-turn post-reply folding, and timeline search",
+  "description": "Agentic Context Management for Pi — append-only time-tree primitives (L<n> coordinates, ordered graft payloads, sparse objective telemetry)",
   "files": [
     "src",
     "README.md"
