@@ -126,7 +126,11 @@ function registerFoldAfterTool(pi: ExtensionAPI, pendingFolds: WeakMap<object, P
       const batch = findContainingAssistantBatch(branch, toolCallId);
       if (!batch) return errReply("Error: cannot arm acm_fold_after outside an active assistant tool batch (e.g. after a same-batch acm_travel).", "batch_not_found");
 
-      const resolved = resolveTarget({ entries, branch, tree: sm.getTree(), labelMaps: buildLabelMaps(entries), targetRaw, containingBatchIndex: batch.entryIndex });
+      const labels = buildLabelMaps(entries);
+      if (explicitBackup && labels.labelToEntryId.has(explicitBackup)) {
+        return errReply(`Error: backupCurrentHeadAs '${explicitBackup}' is already used by another timeline. Choose a unique name or omit it.`, "backup_name_collision");
+      }
+      const resolved = resolveTarget({ entries, branch, tree: sm.getTree(), labelMaps: labels, targetRaw, containingBatchIndex: batch.entryIndex });
       if (!resolved.ok) return errReply(resolved.message, resolved.error);
       if (resolved.fromOffPath || resolved.mode === "back") {
         return errReply("Error: acm_fold_after only folds back along the active path. Use acm_travel for off-path leaps.", "off_path_not_allowed");

@@ -181,8 +181,8 @@ test("resolveTarget snaps quote past toolCall batch with interleaved metadata an
   const byId = resolveTarget({ entries, branch, tree, labelMaps: labels, targetRaw: asstId });
   const byLabel = resolveTarget({ entries, branch, tree, labelMaps: labels, targetRaw: "step-1" });
   expect(byQuote.ok && byQuote.targetId).toBe(resId);
-  expect(byId.ok && byId.targetId).toBe(asstId);
-  expect(byLabel.ok && byLabel.targetId).toBe(asstId);
+  expect(byId.ok && byId.targetId).toBe(resId);
+  expect(byLabel.ok && byLabel.targetId).toBe(resId);
 
   // custom_message is both quote-addressable and readable in timeline view=node!
   const byCustomQuote = resolveTarget({ entries, branch, tree, labelMaps: labels, targetRaw: "Build task completed" });
@@ -373,4 +373,82 @@ test("mixed codemode cell [read, acm_timeline] remains searchable while pure acm
     ],
   });
   expect(JSON.stringify(mixedRes.seenContexts[2]!.messages)).toContain("Matches (1,");
+});
+
+test("acm_fold_after rejects colliding backupCurrentHeadAs at arm time instead of failing silently", async () => {
+  const res = await runSession({
+    extensionFactories: [createAcmExtension(), makeCmExt()],
+    turns: ["Create ticket dup-ticket.", "Try to arm fold_after with colliding dup-ticket."],
+    responses: [
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", { code: `return await acm_travel({ target: "turn", summary: "First fold.", backupCurrentHeadAs: "dup-ticket" });` }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Turn 1 done."),
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", { code: `return await acm_fold_after({ summary: "Should fail at arm.", backupCurrentHeadAs: "dup-ticket" });` }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Turn 2 done."),
+    ],
+  });
+  const armContext = JSON.stringify(res.seenContexts[3]!.messages);
+  expect(armContext).toContain("already used by another timeline");
+  expect(armContext).not.toContain("Armed post-reply fold");
+});
+
+test("renderTimelineView active window includes compaction firstKeptEntryId entries", () => {
+  const sm = SessionManager.inMemory();
+  sm.appendMessage({ role: "user", content: "OLD_BEFORE_KEEP", timestamp: 1 });
+  const keepId = sm.appendMessage({ role: "user", content: "KEPT_CONSTRAINT_77", timestamp: 2 });
+  sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "KEPT_REPLY_77" }], api: "x", provider: "x", model: "x", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 3 });
+  sm.appendCompaction("Native compact summary", keepId, 100);
+  sm.appendMessage({ role: "user", content: "AFTER_COMPACTION", timestamp: 4 });
+
+  const entries = sm.getEntries();
+  const out = renderTimelineView(sm.getBranch(), entries, sm.getTree(), buildLabelMaps(entries), sm.getLeafId(), { view: "active" }).text;
+  expect(out).toContain("KEPT_CONSTRAINT_77");
+  expect(out).toContain("KEPT_REPLY_77");
+  expect(out).toContain("AFTER_COMPACTION");
+  expect(out).not.toContain("OLD_BEFORE_KEEP");
+});
+
+test("resolveTarget snaps completed tool batches for id/label targets while keeping unclosed ones reachable", () => {
+  const sm = SessionManager.inMemory();
+  sm.appendMessage({ role: "user", content: "Run two tools", timestamp: 1 });
+  const asstId = sm.appendMessage({
+    role: "assistant",
+    content: [
+      { type: "toolCall", id: "tc1", name: "read", arguments: { path: "a" } },
+      { type: "toolCall", id: "tc2", name: "read", arguments: { path: "b" } },
+    ],
+    api: "x", provider: "x", model: "x",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "toolUse", timestamp: 2,
+  });
+  sm.appendLabelChange(asstId, "batch-step");
+  sm.appendMessage({ role: "toolResult", toolCallId: "tc1", toolName: "read", content: [{ type: "text", text: "RES1" }], isError: false, timestamp: 3 });
+  const res2Id = sm.appendMessage({ role: "toolResult", toolCallId: "tc2", toolName: "read", content: [{ type: "text", text: "RES2" }], isError: false, timestamp: 4 });
+  sm.appendMessage({ role: "user", content: "Next turn", timestamp: 5 });
+
+  const entries = sm.getEntries();
+  const branch = sm.getBranch();
+  const tree = sm.getTree();
+  const labelMaps = buildLabelMaps(entries);
+  const byId = resolveTarget({ entries, branch, tree, labelMaps, targetRaw: asstId });
+  const byLabel = resolveTarget({ entries, branch, tree, labelMaps, targetRaw: "batch-step" });
+  expect(byId.ok && byId.targetId).toBe(res2Id);
+  expect(byLabel.ok && byLabel.targetId).toBe(res2Id);
+
+  // Unclosed/aborted assistant node remains reachable by ID (no unsafe_target_boundary)
+  const sm2 = SessionManager.inMemory();
+  sm2.appendMessage({ role: "user", content: "Abort mid-tool", timestamp: 1 });
+  const abortedId = sm2.appendMessage({
+    role: "assistant",
+    content: [{ type: "toolCall", id: "tc_abort", name: "read", arguments: { path: "a" } }],
+    api: "x", provider: "x", model: "x",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "aborted", timestamp: 2,
+  });
+  const e2 = sm2.getEntries();
+  const unclosed = resolveTarget({ entries: e2, branch: sm2.getBranch(), tree: sm2.getTree(), labelMaps: buildLabelMaps(e2), targetRaw: abortedId });
+  expect(unclosed.ok && unclosed.targetId).toBe(abortedId);
 });

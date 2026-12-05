@@ -272,11 +272,43 @@ function snapPastToolBatch(branch: readonly SessionEntry[], idx: number, bound: 
   const needed = new Set(callIds);
   for (let i = idx + 1; i < bound; i++) {
     const e = branch[i]!;
+    if (e.type === "custom_message") break;
     if (e.type !== "message") continue;
     if (e.message.role !== "toolResult") break;
     if (needed.delete(e.message.toolCallId) && needed.size === 0) return { ok: true as const, entryId: e.id };
   }
   return { ok: false as const, message: `Matched assistant entry ${branch[idx]!.id} has unclosed tool calls; use "turn", "root", or a settled message/cell.` };
+}
+
+function snapIfClosed(
+  targetId: string, branch: readonly SessionEntry[], tree: readonly SessionTreeNode[], bound: number, fromOffPath: boolean,
+): string {
+  if (!fromOffPath) {
+    const idx = branch.findIndex((e) => e.id === targetId);
+    if (idx >= 0) {
+      const s = snapPastToolBatch(branch, idx, bound);
+      return s.ok ? s.entryId : targetId;
+    }
+  }
+  const node = findInTree(tree, (n) => n.entry.id === targetId);
+  const calls = node ? getAssistantToolCallIds(node.entry) : [];
+  if (!node || calls.length === 0) return targetId;
+  const endpoints = new Set<string>();
+  const walk = (cur: SessionTreeNode, rem: Set<string>): void => {
+    for (const c of cur.children) {
+      const e = c.entry;
+      if (e.type === "custom_message") continue;
+      if (e.type !== "message") { walk(c, rem); continue; }
+      if (e.message.role !== "toolResult") continue;
+      if (!rem.has(e.message.toolCallId)) { walk(c, rem); continue; }
+      const next = new Set(rem);
+      next.delete(e.message.toolCallId);
+      if (next.size === 0) endpoints.add(e.id);
+      else walk(c, next);
+    }
+  };
+  walk(node, new Set(calls));
+  return endpoints.size === 1 ? [...endpoints][0]! : targetId;
 }
 
 function resolveQuoteTarget(branch: readonly SessionEntry[], needle: string, end: number): TargetResolution | null {
@@ -338,10 +370,12 @@ export function resolveTarget(opts: {
   }
   const labeledId = labelMaps.labelToEntryId.get(trimmed);
   if (labeledId && findInTree(tree, (n) => n.entry.id === labeledId)) {
-    return { ok: true, targetId: labeledId, mode: "checkpoint", fromOffPath: !activeIds.has(labeledId), resolvedTicketName: trimmed };
+    const fromOffPath = !activeIds.has(labeledId);
+    return { ok: true, targetId: snapIfClosed(labeledId, branch, tree, bound, fromOffPath), mode: "checkpoint", fromOffPath, resolvedTicketName: trimmed };
   }
   if (findInTree(tree, (n) => n.entry.id === trimmed)) {
-    return { ok: true, targetId: trimmed, mode: "id", fromOffPath: !activeIds.has(trimmed) };
+    const fromOffPath = !activeIds.has(trimmed);
+    return { ok: true, targetId: snapIfClosed(trimmed, branch, tree, bound, fromOffPath), mode: "id", fromOffPath };
   }
   const needle = normWs(trimmed);
   if (needle.length >= 8) {
@@ -400,8 +434,11 @@ export function renderTimelineView(
   const activeIds = new Set(branch.map((e) => e.id));
   let winStart = 0;
   for (let i = branch.length - 1; i >= 0; i--) {
-    if (branch[i]!.type === "compaction") {
-      winStart = i;
+    const e = branch[i]!;
+    if (e.type === "compaction") {
+      const fk = (e as { firstKeptEntryId?: string }).firstKeptEntryId;
+      const fkIdx = fk ? branch.findIndex((x) => x.id === fk) : -1;
+      winStart = fkIdx >= 0 && fkIdx < i ? fkIdx : i;
       break;
     }
   }
