@@ -872,16 +872,17 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const defaultNodes = await h.tools.get("acm_path").execute("tp-nodes", {}, undefined, undefined, { sessionManager: sm });
     expect(Array.isArray(defaultNodes.structuredContent.items)).toBe(true);
 
-    // Guidance documents path skeleton, turns view, semantic aliases, clearVm, and forget.all()
+    // Guidance documents four-way navigation, hinge delta, turns view, semantic aliases, and clearVm
     const ev = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } };
     await h.emit("before_agent_start", ev, { sessionManager: sm });
     const g = ev.systemPromptOptions.sections.acm_core;
-    expect(g).toContain("forget.all()");
+    expect(g).toContain("Leap forward:");
+    expect(g).toContain("ancestry(to) + payload");
     expect(g).toContain('view: "turns"');
     expect(g).toContain("before_current_turn");
     expect(g).toContain("current_user");
     expect(g).toContain("clearVm: true");
-    expect(g).toContain('await acm.graft("root"');
+    expect(g).toContain("await acm.graft(to, payload");
   });
 
   test('9. Semantic aliases "before_current_turn" and "current_user" resolve safely across telemetry, unsafe toolCalls, first-turn fallback, and missing user errors', () => {
