@@ -43,12 +43,36 @@ export function previewText(s: string, max = 180): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-export function buildSessionIndex(entries: readonly SessionEntry[], sessionId: string): SessionIndex {
+export function collectBranchEdits(branch: readonly SessionEntry[]): {
+  hiddenIds: Set<string>;
+  replacements: Map<string, unknown>;
+} {
+  const edits = new Map<string, unknown>();
+  for (const entry of branch) {
+    const raw = entry as unknown as { type?: string; targetId?: string; replacement?: { content?: unknown } | null };
+    if (raw.type === "context_edit" && typeof raw.targetId === "string") {
+      edits.set(raw.targetId, raw.replacement === null ? null : raw.replacement?.content);
+    }
+  }
+  const hiddenIds = new Set<string>();
+  const replacements = new Map<string, unknown>();
+  for (const [id, rep] of edits) {
+    if (rep === null) hiddenIds.add(id);
+    else if (rep !== undefined) replacements.set(id, rep);
+  }
+  return { hiddenIds, replacements };
+}
+
+export function buildSessionIndex(
+  entries: readonly SessionEntry[],
+  sessionId: string,
+  activeBranch?: readonly SessionEntry[],
+): SessionIndex {
   const byId = new Map<string, SessionEntry>();
   const lineById = new Map<string, number>();
   const idByLine = new Map<number, string>();
   const childrenByParent = new Map<string | null, SessionEntry[]>();
-  const edits = new Map<string, unknown>();
+  const globalEdits = new Map<string, unknown>();
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
@@ -65,15 +89,28 @@ export function buildSessionIndex(entries: readonly SessionEntry[], sessionId: s
 
     const raw = entry as unknown as { type?: string; targetId?: string; replacement?: { content?: unknown } | null };
     if (raw.type === "context_edit" && typeof raw.targetId === "string") {
-      edits.set(raw.targetId, raw.replacement === null ? null : raw.replacement?.content);
+      globalEdits.set(raw.targetId, raw.replacement === null ? null : raw.replacement?.content);
     }
   }
 
   const hiddenIds = new Set<string>();
   const replacements = new Map<string, unknown>();
-  for (const [id, rep] of edits) {
-    if (rep === null) hiddenIds.add(id);
-    else if (rep !== undefined) replacements.set(id, rep);
+  if (activeBranch) {
+    const activeIds = new Set(activeBranch.map((e) => e.id));
+    // Off-branch archived entries retain session-level redactions; active-branch entries use strict branch-local edits.
+    for (const [id, rep] of globalEdits) {
+      if (activeIds.has(id)) continue;
+      if (rep === null) hiddenIds.add(id);
+      else if (rep !== undefined) replacements.set(id, rep);
+    }
+    const local = collectBranchEdits(activeBranch);
+    for (const id of local.hiddenIds) hiddenIds.add(id);
+    for (const [id, rep] of local.replacements) replacements.set(id, rep);
+  } else {
+    for (const [id, rep] of globalEdits) {
+      if (rep === null) hiddenIds.add(id);
+      else if (rep !== undefined) replacements.set(id, rep);
+    }
   }
 
   return { sessionId, entries, byId, lineById, idByLine, childrenByParent, hiddenIds, replacements };
@@ -179,14 +216,16 @@ export function sliceEffectiveBranch(branch: readonly SessionEntry[]): SessionEn
 export function isSafeGraftTarget(
   byId: ReadonlyMap<string, SessionEntry>,
   targetId: string | null,
-  hiddenIds?: ReadonlySet<string>,
+  _unusedHiddenIds?: ReadonlySet<string>,
 ): { safe: true } | { safe: false; unresolvedToolCalls: string[] } {
   if (targetId === null) return { safe: true };
-  const path = sliceEffectiveBranch(getPathToEntry(byId, targetId));
+  const rawPath = getPathToEntry(byId, targetId);
+  const localHidden = collectBranchEdits(rawPath).hiddenIds;
+  const path = sliceEffectiveBranch(rawPath);
   const emitted = new Set<string>();
   const resolved = new Set<string>();
   for (const entry of path) {
-    if (hiddenIds?.has(entry.id)) continue;
+    if (localHidden.has(entry.id)) continue;
     for (const id of getAssistantToolCallIds(entry)) emitted.add(id);
     if (entry.type === "message" && entry.message.role === "toolResult") {
       const callId = (entry.message as { toolCallId?: unknown }).toolCallId;

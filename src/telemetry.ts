@@ -1,5 +1,11 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { buildSessionIndex, estimateEntryTokens, sliceEffectiveBranch } from "./coords.js";
+import {
+  buildSessionIndex,
+  estimateEntryTokens,
+  findNearestSafeEntry,
+  formatLine,
+  sliceEffectiveBranch,
+} from "./coords.js";
 
 export const ACM_TELEMETRY_CUSTOM_TYPE = "acm:telemetry";
 
@@ -12,8 +18,8 @@ export interface TelemetryConfig {
 }
 
 export const DEFAULT_TELEMETRY_CONFIG: TelemetryConfig = {
-  maxStepTokens: 150_000,
-  stepRatio: 0.15,
+  maxStepTokens: 60_000,
+  stepRatio: 0.12,
   redlineRatio: 0.88,
 };
 
@@ -24,6 +30,7 @@ export interface TelemetryDetails {
   deltaTokens: number;
   turnsSinceBaseline: number;
   redline: boolean;
+  safeLeaf?: string;
 }
 
 export interface TelemetryPulse {
@@ -51,7 +58,7 @@ export function evaluateTelemetryPulse(
 ): TelemetryPulse | null {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) return null;
 
-  const index = buildSessionIndex(allEntries, sessionId);
+  const index = buildSessionIndex(allEntries, sessionId, branch);
   const active = sliceEffectiveBranch(branch);
 
   let baselineIndex = -1;
@@ -118,8 +125,14 @@ export function evaluateTelemetryPulse(
   const toolPct = Math.round((toolTokens / denom) * 100);
   const userPct = Math.round((userTokens / denom) * 100);
   const asstPct = Math.max(0, 100 - toolPct - userPct);
+  const leafId = branch.at(-1)?.id ?? null;
+  const safeLeafEntry = findNearestSafeEntry(index.byId, leafId, index.hiddenIds);
+  const safeLeafLine = safeLeafEntry ? index.lineById.get(safeLeafEntry.id) : undefined;
+  const safeLeaf = safeLeafLine !== undefined ? formatLine(safeLeafLine) : undefined;
+  const leafSegment = safeLeaf ? ` · leaf ${safeLeaf}` : "";
+
   const turnLabel = turnsSinceBaseline === 1 ? "1 turn" : `${turnsSinceBaseline} turns`;
-  const baseLine = `[context: ${fmtK(totalTokens)} / ${fmtK(contextWindow)} (${pct}%) · +${fmtK(deltaTokens)} in ${turnLabel} · tool ${toolPct}% / user ${userPct}% / assistant ${asstPct}%]`;
+  const baseLine = `[context: ${fmtK(totalTokens)} / ${fmtK(contextWindow)} (${pct}%) · +${fmtK(deltaTokens)} in ${turnLabel} · tool ${toolPct}% / user ${userPct}% / assistant ${asstPct}%${leafSegment}]`;
   const text = hitRedline
     ? `${baseLine} — approaching model context limit; continuing without grafting risks a provider error.`
     : baseLine;
@@ -133,6 +146,7 @@ export function evaluateTelemetryPulse(
       deltaTokens,
       turnsSinceBaseline,
       redline: hitRedline,
+      ...(safeLeaf ? { safeLeaf } : {}),
     },
   };
 }

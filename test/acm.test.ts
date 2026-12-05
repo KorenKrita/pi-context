@@ -253,12 +253,15 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const customMsg = projected[0] as any;
     expect(customMsg.role).toBe("custom");
     expect(customMsg.customType).toBe("acm:graft");
+    // Adjacent text parts (header + verbatim text) are coalesced with "\n\n" separation while preserving image boundary
+    expect(customMsg.content).toHaveLength(3);
+    expect(customMsg.content[0].text).toContain("from prior turns");
     expect(customMsg.content[0].text).toContain("never fresh execution authorization");
-    expect(customMsg.content[1].text).toContain("[historical verbatim · L3 · user]");
-    expect(customMsg.content[1].text).toContain("Original spec with screenshot");
-    expect(customMsg.content[2]).toEqual({ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" });
-    expect(customMsg.content[3].text).toContain("[synthesis · refs L4]");
-    expect(customMsg.content[3].text).toContain("implementation not yet authorized");
+    expect(customMsg.content[0].text).toContain("unfinished ask from the current turn");
+    expect(customMsg.content[0].text).toContain("\n\n[historical verbatim · L3 · user]\nOriginal spec with screenshot");
+    expect(customMsg.content[1]).toEqual({ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" });
+    expect(customMsg.content[2].text).toContain("[synthesis · refs L4]");
+    expect(customMsg.content[2].text).toContain("implementation not yet authorized");
 
     // Simulate /fork into a different sessionId where L3 does not exist -> explicit [missing ref], never wrong-line guess!
     const forkedProjected = projectAcmContext(
@@ -268,7 +271,9 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       "sess-forked-other",
     );
     const forkedCustom = forkedProjected[0] as any;
-    expect(forkedCustom.content[1].text).toContain("[missing ref · L3");
+    expect(forkedCustom.content).toHaveLength(1);
+    expect(forkedCustom.content[0].text).toContain("\n\n[missing ref · L3");
+    expect(forkedCustom.content[0].text).toContain("\n\n[synthesis · refs L4 (missing)]");
     expect(forkedCustom.content.some((c: any) => c.type === "image")).toBe(false);
 
     // Silence unused var
@@ -420,33 +425,47 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(rBad.isError).toBe(true);
   });
 
-  test("5. Sparse objective telemetry stays silent below step, emits role breakdown on growth, resets after graft, and fires single 88% redline", async () => {
+  test("5. Sparse objective telemetry uses min(60k, max(20k, 12%)) step, appends safe leaf L<n>, resets after graft, and fires single 88% redline", async () => {
     const sm = createFakeSession("sess-tel");
-    // 100k window -> step = min(150k, max(20k, 15k)) = 20k, redline = 88k
-    sm.append({ type: "message", message: { role: "user", content: "u".repeat(4000) } } as any); // 1k
-    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "a".repeat(8000) }] } } as any); // 2k
+    // 100k window -> step = min(60k, max(20k, 12k)) = 20k, redline = 88k
+    sm.append({ type: "message", message: { role: "user", content: "u".repeat(4000) } } as any); // L2 (~1k)
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "a".repeat(8000) }] } } as any); // L3 (~2k)
     expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
 
-    // Grow by 20k tool output -> triggers pulse
-    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "text", text: "t".repeat(80_000) }] } } as any); // 20k
+    // Grow by 20k tool output -> triggers pulse with safe leaf coordinate
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "text", text: "t".repeat(80_000) }] } } as any); // L4 (~20k)
     const p1 = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000);
     expect(p1).not.toBeNull();
     expect(p1!.details.redline).toBe(false);
+    expect(p1!.details.safeLeaf).toBe("L4");
     expect(p1!.text).toContain("[context: 23k / 100k (23%)");
     expect(p1!.text).toContain("tool 87%");
+    expect(p1!.text).toContain("· leaf L4]");
 
     // Persist pulse -> next evaluation without growth stays silent
     sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: p1!.text, display: false, details: p1!.details } as any);
     expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
 
     // Push past 88% redline -> emits redline once, then stays silent until graft
-    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "t".repeat(280_000) }] } } as any); // +70k -> 93k
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "t".repeat(280_000) }] } } as any); // L6 (+70k -> 93k)
     const pRed = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000);
     expect(pRed).not.toBeNull();
     expect(pRed!.details.redline).toBe(true);
-    expect(pRed!.text).toContain("approaching model context limit");
+    expect(pRed!.details.safeLeaf).toBe("L6");
+    expect(pRed!.text).toContain("· leaf L6] — approaching model context limit");
     sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: pRed!.text, display: false, details: pRed!.details } as any);
     expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
+
+    // 1M window -> step caps at 60k (silent at 50k, fires at 60k)
+    const sm1m = createFakeSession("sess-tel-1m");
+    sm1m.append({ type: "message", message: { role: "toolResult", toolCallId: "b1", toolName: "codemode", content: [{ type: "text", text: "x".repeat(200_000) }] } } as any); // ~50k
+    expect(evaluateTelemetryPulse(sm1m.getBranch(), sm1m.getEntries(), sm1m.getSessionId(), 1_000_000)).toBeNull();
+    sm1m.append({ type: "message", message: { role: "toolResult", toolCallId: "b2", toolName: "codemode", content: [{ type: "text", text: "y".repeat(44_000) }] } } as any); // +11k -> 61k
+    const p1m = evaluateTelemetryPulse(sm1m.getBranch(), sm1m.getEntries(), sm1m.getSessionId(), 1_000_000);
+    expect(p1m).not.toBeNull();
+    expect(p1m!.details.redline).toBe(false);
+    expect(p1m!.details.safeLeaf).toBe("L3");
+    expect(p1m!.text).toContain("· leaf L3]");
 
     // Verify before_agent_start injects English <acm> Dao once
     const h = createHarness();
@@ -557,7 +576,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       // Branch is now [model_change(L2), branch_summary]
       expect(sm.getBranch().map((e) => e.type)).toEqual(["model_change", "branch_summary"]);
 
-      // Turn 3: VM variable `myData` is STILL ALIVE and `@p1` is STILL READABLE across the graft!
+      // Turn 3: VM variable `myData` is STILL ALIVE and `@p1` is STILL READABLE across the default graft!
       const t3 = await runCodemodeTurn(
         "c3",
         `const paged = await page("p1", { json: true });
@@ -566,11 +585,33 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       expect(t3.isError).toBe(false);
       expect(JSON.parse(t3.content[0].text)).toEqual({ ans: 42, big: "HELLO_PAGE_42" });
 
+      // Turn 4: acm.graft("root", [{ ref: "current_user" }], { clearVm: true }) carries current user prompt verbatim and resets VM!
+      sm.append({ type: "message", message: { role: "user", content: "Fresh unrelated task TASK-99" } } as any);
+      const tClear = await runCodemodeTurn(
+        "c3b",
+        `await acm.graft("root", [{ ref: "current_user" }], { clearVm: true });`,
+      );
+      expect(tClear.isError).toBe(false);
+      expect(tClear.content[0].text).toContain("will clear VM");
+      const clearedBs = sm.getBranch().find((e) => e.type === "branch_summary") as any;
+      expect(clearedBs.details.preserveVm).toBe(false);
+      const clearedProjected = projectAcmContext(
+        [{ role: "branchSummary", summary: clearedBs.summary, fromId: clearedBs.fromId, timestamp: new Date(clearedBs.timestamp).getTime() } as any],
+        sm.getBranch(),
+        sm.getEntries(),
+        sm.getSessionId(),
+      );
+      expect((clearedProjected[0] as any).content[0].text).toContain("Fresh unrelated task TASK-99");
+
+      const tAfterClear = await runCodemodeTurn("c3c", `const freshVar = 7; return { old: typeof myData, fresh: freshVar };`);
+      expect(tAfterClear.isError).toBe(false);
+      expect(JSON.parse(tAfterClear.content[0].text)).toEqual({ old: "undefined", fresh: 7 });
+
       // Manual /tree (`session_tree`) STILL disposes VM as expected
       for (const fn of handlers.get("session_tree") ?? []) {
         await fn({}, makeCtx());
       }
-      const t4 = await runCodemodeTurn("c4", `return typeof myData;`);
+      const t4 = await runCodemodeTurn("c4", `return typeof freshVar;`);
       expect(t4.isError).toBe(false);
       expect(t4.content[0].text).toBe("undefined");
     } finally {
@@ -640,11 +681,11 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const blocks = (projected[0] as { content: Array<{ type: string; text?: string; data?: string }> }).content;
     expect(blocks.map((b) => (b.type === "image" ? `IMG:${b.data}` : b.text!.includes("CAPTION_B") ? "TXT:B" : "TXT:A"))).toEqual([
       "TXT:A",
-      "TXT:A",
       "IMG:IMG_A",
       "TXT:B",
       "IMG:IMG_B",
     ]);
+    expect(blocks[0]!.text).toContain("\n\n[historical verbatim · L2 · user]\nSECRET_CAPTION_A");
 
     // Hide source multiId on its branch via context_edit(null): summary must NOT leak SECRET_CAPTION_A via acm_search
     sm.branch(multiId);
@@ -659,5 +700,351 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     sm2.appendCompaction("short summary", keptId, 100_000);
     const afterCompPulse = evaluateTelemetryPulse(sm2.getBranch(), sm2.getEntries(), sm2.getSessionId(), 100_000);
     expect(afterCompPulse).toBeNull();
+  });
+
+  test('8. acm_path({ view: "turns" }) groups semantic user turns with ranges, tokens, tool counts, effects/pages, and preserves graft separation & guidance hints', async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-turns");
+
+    // Turn 1: user prompt -> assistant toolCall x2 -> toolResults with writes/commands/@pN -> final reply
+    sm.append({ type: "message", message: { role: "user", content: "Inspect catalog help.ts and check loadout.ts." } } as any); // L2
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Reading both files." },
+          { type: "toolCall", id: "tc-1", name: "codemode", arguments: { code: "read()" } },
+          { type: "toolCall", id: "tc-2", name: "codemode", arguments: { code: "grep()" } },
+        ],
+      },
+    } as any); // L3
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-1",
+        toolName: "codemode",
+        content: [{ type: "text", text: "file contents" }],
+        details: {
+          pageId: "p1",
+          verifiedEffects: {
+            writes: [{ path: "src/catalog/help.ts", op: "edit" }],
+            commands: [{ command: "bun run verify", exitCode: 0 }],
+          },
+        },
+      },
+    } as any); // L4
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-2",
+        toolName: "codemode",
+        content: [{ type: "text", text: "grep hits" }],
+        details: {
+          pageIds: ["p1", "p2"],
+          verifiedEffects: { writes: [{ path: "src/catalog/help.ts", op: "edit" }] },
+        },
+      },
+    } as any); // L5
+    const redacted = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-red", toolName: "read", content: [{ type: "text", text: "SECRET" }] },
+    } as any); // L6
+    sm.append({ type: "context_edit", targetId: redacted.id, replacement: null } as any); // L7
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Found 3 stacked issues in help.ts." }] },
+    } as any); // L8
+
+    // Turn 2: second user turn with graft
+    sm.append({ type: "message", message: { role: "user", content: "Now inspect pi-frame scroll anchors." } } as any); // L9
+    const aGraft = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g", name: "acm_graft", arguments: {} }] },
+    } as any); // L10
+
+    // Before graft: compact turns view shows 2 turns
+    const beforeTurns = await h.tools.get("acm_path").execute(
+      "tp-turns-1",
+      { view: "turns" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(beforeTurns.isError).toBeUndefined();
+    expect(beforeTurns.structuredContent.view).toBe("turns");
+    expect(beforeTurns.structuredContent.total).toBe(2);
+    const [t1, t2] = beforeTurns.structuredContent.turns;
+    expect(t1).toMatchObject({
+      turn: 1,
+      kind: "turn",
+      startRef: "L2",
+      endRef: "L8",
+      entries: 5,
+      toolCalls: 2,
+      preview: "Inspect catalog help.ts and check loadout.ts.",
+      replyPreview: "Found 3 stacked issues in help.ts.",
+      pages: ["@p1", "@p2"],
+    });
+    expect(t1.tokens).toBeGreaterThan(0);
+    expect(t1.effects.writes).toEqual([{ path: "src/catalog/help.ts", op: "edit" }]);
+    expect(t1.effects.commands).toEqual([{ command: "bun run verify", exitCode: 0 }]);
+    expect(t2).toMatchObject({
+      turn: 2,
+      kind: "turn",
+      startRef: "L9",
+      endRef: "L10",
+      entries: 2,
+      toolCalls: 1,
+      preview: "Now inspect pi-frame scroll anchors.",
+    });
+
+    // Pagination on turns view
+    const paged = await h.tools.get("acm_path").execute(
+      "tp-turns-page",
+      { view: "turns", offset: 1, limit: 1 },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(paged.structuredContent.turns).toHaveLength(1);
+    expect(paged.structuredContent.turns[0].turn).toBe(2);
+    expect(paged.structuredContent.truncated).toBe(false);
+
+    // Graft two consecutive synthesis blocks to root -> verify clear "\n\n" separation and post-graft summary group
+    await h.tools.get("acm_graft").execute(
+      "tc-g",
+      {
+        to: "root",
+        payload: [
+          { text: "Topic 1 settled", refs: ["L2", "L8"] },
+          { text: "Topic 2 archived", refs: ["L9"] },
+        ],
+      },
+      undefined,
+      undefined,
+      { sessionManager: sm, model: { contextWindow: 100_000 } },
+    );
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-g", toolName: "acm_graft", content: [{ type: "text", text: "ok" }] },
+    } as any); // L11
+    await h.emit(
+      "turn_end",
+      { type: "turn_end", messageEntryId: aGraft.id, toolResults: [{ isError: false }], outcome: "completed" },
+      { sessionManager: sm },
+    );
+
+    const bs = sm.getBranch().find((e) => e.type === "branch_summary")! as any;
+    const projected = projectAcmContext(
+      [{ role: "branchSummary", summary: bs.summary, fromId: bs.fromId, timestamp: new Date(bs.timestamp).getTime() } as any],
+      sm.getBranch(),
+      sm.getEntries(),
+      "sess-turns",
+    );
+    const graftText = (projected[0] as any).content[0].text as string;
+    expect((projected[0] as any).content).toHaveLength(1);
+    expect(graftText).toContain("in scope.\n\n[synthesis · refs L2, L8]\nTopic 1 settled\n\n[synthesis · refs L9]\nTopic 2 archived");
+
+    // Post-graft assistant continuation + new user turn
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Resumed after graft." }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Start topic 3." } } as any);
+
+    const afterTurns = await h.tools.get("acm_path").execute(
+      "tp-turns-after",
+      { view: "turns" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(afterTurns.structuredContent.total).toBe(2);
+    expect(afterTurns.structuredContent.turns[0].kind).toBe("summary");
+    expect(afterTurns.structuredContent.turns[0].replyPreview).toBe("Resumed after graft.");
+    expect(afterTurns.structuredContent.turns[0].graft).toMatchObject({ target: "root", blockCount: 2 });
+    expect(afterTurns.structuredContent.turns[1]).toMatchObject({ turn: 1, kind: "turn", preview: "Start topic 3." });
+
+    // Default nodes view stays unchanged
+    const defaultNodes = await h.tools.get("acm_path").execute("tp-nodes", {}, undefined, undefined, { sessionManager: sm });
+    expect(Array.isArray(defaultNodes.structuredContent.items)).toBe(true);
+
+    // Guidance documents path skeleton, turns view, semantic aliases, clearVm, and forget.all()
+    const ev = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } };
+    await h.emit("before_agent_start", ev, { sessionManager: sm });
+    const g = ev.systemPromptOptions.sections.acm_core;
+    expect(g).toContain("forget.all()");
+    expect(g).toContain('view: "turns"');
+    expect(g).toContain("before_current_turn");
+    expect(g).toContain("current_user");
+    expect(g).toContain("clearVm: true");
+    expect(g).toContain('await acm.graft("root"');
+  });
+
+  test('9. Semantic aliases "before_current_turn" and "current_user" resolve safely across telemetry, unsafe toolCalls, first-turn fallback, and missing user errors', () => {
+    // A. Multi-turn branch with telemetry pulse between turns -> lands on Turn 1's toolResult, skips telemetry
+    const sm = createFakeSession("sess-alias");
+    sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any); // L2
+    sm.append({ type: "message", message: { role: "user", content: "Turn 1 ask" } } as any); // L3
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: {} }] },
+    } as any); // L4
+    const tr1 = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", content: [{ type: "text", text: "ok" }] },
+    } as any); // L5
+    sm.append({
+      type: "custom_message",
+      customType: ACM_TELEMETRY_CUSTOM_TYPE,
+      content: "[context: 20k / 100k (20%) · leaf L5]",
+      display: false,
+      details: { kind: "acm_telemetry" },
+    } as any); // L6
+    const u2 = sm.append({ type: "message", message: { role: "user", content: "Turn 2 ask" } } as any); // L7
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g", name: "acm_graft", arguments: {} }] },
+    } as any); // L8
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId());
+    const prep = prepareGraft(
+      idx,
+      sm.getBranch(),
+      "before_current_turn",
+      [{ ref: "current_user" }, { text: "Carry current turn", refs: ["current_user"] }],
+      100_000,
+    );
+    expect(prep.ok).toBe(true);
+    if (!prep.ok) throw new Error(prep.message);
+    expect(prep.prepared.targetId).toBe(tr1.id);
+    expect(prep.prepared.targetDisplay).toBe("L5");
+    expect(prep.prepared.blocks[0]).toEqual({
+      kind: "verbatim",
+      ref: { sessionId: "sess-alias", entryId: u2.id, line: 7 },
+    });
+    expect(prep.prepared.blocks[1]).toEqual({
+      kind: "synthesis",
+      text: "Carry current turn",
+      refs: [{ sessionId: "sess-alias", entryId: u2.id, line: 7 }],
+    });
+
+    // B. Unresolved toolCall right before Turn 2 user -> skips unsafe assistant and lands on earlier safe node
+    const smUnsafe = createFakeSession("sess-unsafe-prev");
+    const uPrev = smUnsafe.append({ type: "message", message: { role: "user", content: "Earlier safe user" } } as any); // L2
+    smUnsafe.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "dangling", name: "bash", arguments: {} }] },
+    } as any); // L3 (unsafe)
+    smUnsafe.append({ type: "message", message: { role: "user", content: "New user ask" } } as any); // L4
+    const prepUnsafe = prepareGraft(
+      buildSessionIndex(smUnsafe.getEntries(), smUnsafe.getSessionId()),
+      smUnsafe.getBranch(),
+      "before_current_turn",
+      "carry",
+      100_000,
+    );
+    expect(prepUnsafe.ok).toBe(true);
+    if (!prepUnsafe.ok) throw new Error(prepUnsafe.message);
+    expect(prepUnsafe.prepared.targetId).toBe(uPrev.id);
+    expect(prepUnsafe.prepared.targetDisplay).toBe("L2");
+
+    // C. First user turn with only setup entries before it -> falls back to resolveSetupRootId ("root")
+    const smFirst = createFakeSession("sess-first");
+    const setup = smFirst.append({ type: "model_change", provider: "test", modelId: "m1" } as any); // L2
+    smFirst.append({ type: "message", message: { role: "user", content: "Only turn" } } as any); // L3
+    const prepFirst = prepareGraft(
+      buildSessionIndex(smFirst.getEntries(), smFirst.getSessionId()),
+      smFirst.getBranch(),
+      "before_current_turn",
+      [{ ref: "current_user" }],
+      100_000,
+    );
+    expect(prepFirst.ok).toBe(true);
+    if (!prepFirst.ok) throw new Error(prepFirst.message);
+    expect(prepFirst.prepared.targetId).toBe(setup.id);
+    expect(prepFirst.prepared.targetDisplay).toBe("root");
+
+    // D. No visible user message on active branch -> { ref: "current_user" } fails with REF_NOT_FOUND
+    const smNoUser = createFakeSession("sess-no-user");
+    smNoUser.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+    const hiddenUser = smNoUser.append({ type: "message", message: { role: "user", content: "Redacted" } } as any);
+    smNoUser.append({ type: "context_edit", targetId: hiddenUser.id, replacement: null } as any);
+    const prepMissing = prepareGraft(
+      buildSessionIndex(smNoUser.getEntries(), smNoUser.getSessionId()),
+      smNoUser.getBranch(),
+      "root",
+      [{ ref: "current_user" }],
+      100_000,
+    );
+    expect(prepMissing.ok).toBe(false);
+    if (prepMissing.ok) throw new Error("expected REF_NOT_FOUND");
+    expect(prepMissing.code).toBe("REF_NOT_FOUND");
+  });
+
+  test("10. Review regressions: branch-local context_edit scoping and preserved verbatim indentation after images", async () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const pi = createHarness();
+
+    const u1 = sm.appendMessage({ role: "user", content: "Original task", timestamp: 1 });
+    const u2 = sm.appendMessage({
+      role: "user",
+      content: [
+        { type: "image", data: "IMG1", mimeType: "image/png" },
+        { type: "text", text: "    return value" },
+      ],
+      timestamp: 2,
+    });
+    const branchATip = sm.appendContextEdit(u2, null);
+
+    // Sibling branch B replaces u2 with non-null text — must NOT unhide u2 on branch A
+    sm.branch(u2);
+    sm.appendContextEdit(u2, { content: "Short follow-up" });
+
+    // Return to branch A: current_user resolves to u1 (not u2) and turns view excludes u2
+    sm.branch(branchATip);
+    const indexA = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const prep = prepareGraft(indexA, sm.getBranch(), "root", [{ ref: "current_user" }]);
+    expect(prep.ok).toBe(true);
+    if (prep.ok && prep.prepared.blocks[0]!.kind === "verbatim") {
+      expect(prep.prepared.blocks[0]!.ref.entryId).toBe(u1);
+    }
+    const ctx = { sessionManager: sm };
+    const pathRes = await pi.tools.get("acm_path")!.execute("tc-p", { view: "turns" }, undefined, undefined, ctx);
+    expect((pathRes.details as { total: number }).total).toBe(1);
+
+    // Verbatim projection preserves meaningful leading indentation in text parts after images
+    const smInd = SessionManager.inMemory("/tmp");
+    const indUser = smInd.appendMessage({
+      role: "user",
+      content: [
+        { type: "image", data: "IMG1", mimeType: "image/png" },
+        { type: "text", text: "    return value" },
+      ],
+      timestamp: 10,
+    });
+    const sumDetails = {
+      kind: "acm_graft" as const,
+      version: 1 as const,
+      preserveVm: true,
+      target: "root",
+      targetId: null,
+      origin: null,
+      blocks: [{ kind: "verbatim" as const, ref: { sessionId: smInd.getSessionId(), entryId: indUser, line: 2 } }],
+    };
+    const sumId = smInd.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\n...", sumDetails as unknown as Record<string, unknown>, true);
+    const sumEntry = smInd.getEntry(sumId)!;
+    const projected = projectAcmContext(
+      [{ role: "branchSummary", summary: (sumEntry as { summary: string }).summary, fromId: (sumEntry as { fromId: string }).fromId, timestamp: new Date(sumEntry.timestamp).getTime() }],
+      smInd.getBranch(),
+      smInd.getEntries(),
+      smInd.getSessionId(),
+    );
+    const parts = (projected[0] as { content: Array<{ type: string; text?: string }> }).content;
+    const textAfterImg = parts.find((p) => p.type === "text" && p.text?.includes("return value"))?.text;
+    expect(textAfterImg).toBe("    return value");
   });
 });
