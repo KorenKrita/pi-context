@@ -384,7 +384,7 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
         }
       }
       if (!hasToolWork) return;
-      const autoSummary = "Auto-folded heavy completed turn (original tool trail preserved in archive; verified effects, active pages, and final reply retained).";
+      const autoSummary = "Auto-folded heavy completed turn (original tool trail archived — use await session.search(q, { scope: \"archive\" }) or acm_timeline to inspect; verified effects, active pages, and final reply retained).";
       const departedEntries = branch.slice(turnUserIdx + 1, finalIndex + 1);
       const precomputedEffects = queryCodemodeBlock(pi, "pi-codemode:query-effects-sync", { entries: departedEntries, value: null });
       const precomputedPages = queryCodemodeBlock(pi, "pi-codemode:query-pages-sync", { entries: departedEntries, limit: 10, value: null });
