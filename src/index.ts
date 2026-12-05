@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { Type, type Static } from "typebox";
@@ -56,6 +59,53 @@ interface FoldCommitOpts {
   ticketAnchorId: string; summaryText: string; explicitBackup?: string | undefined;
   carryVars?: readonly string[] | undefined; departedEntries?: readonly SessionEntry[] | undefined;
   toolCallId: string; currentUserTurnOpen: boolean;
+}
+
+export interface AutoBreatheConfig {
+  autoBreathe: boolean;
+  autoBreatheMinTokens: number;
+}
+
+const DEFAULT_AUTO_BREATHE: AutoBreatheConfig = {
+  autoBreathe: true,
+  autoBreatheMinTokens: 6_000,
+};
+
+function loadAutoBreatheConfig(overrides?: Partial<AutoBreatheConfig>): AutoBreatheConfig {
+  let fileCfg: Partial<AutoBreatheConfig> = {};
+  try {
+    const raw = JSON.parse(readFileSync(join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi/agent"), "settings.json"), "utf8")) as {
+      piContext?: Partial<AutoBreatheConfig>;
+    };
+    if (raw?.piContext && typeof raw.piContext === "object") fileCfg = raw.piContext;
+  } catch {}
+  return {
+    autoBreathe: overrides?.autoBreathe ?? fileCfg.autoBreathe ?? DEFAULT_AUTO_BREATHE.autoBreathe,
+    autoBreatheMinTokens: overrides?.autoBreatheMinTokens ?? fileCfg.autoBreatheMinTokens ?? DEFAULT_AUTO_BREATHE.autoBreatheMinTokens,
+  };
+}
+
+function estimateContextChars(entries: readonly SessionEntry[]): number {
+  let chars = 0;
+  for (const e of entries) {
+    if (e.type === "message") {
+      const c = (e.message as { content?: unknown }).content;
+      if (typeof c === "string") chars += c.length;
+      else if (Array.isArray(c)) {
+        for (const p of c) {
+          if (p && typeof p === "object") {
+            const b = p as { type?: string; text?: string; arguments?: unknown };
+            if (b.type === "text" && typeof b.text === "string") chars += b.text.length;
+            else if (b.type === "toolCall") chars += JSON.stringify(b.arguments ?? {}).length;
+          }
+        }
+      }
+    } else if (e.type === "custom_message") {
+      const c = (e as { content?: unknown }).content;
+      chars += typeof c === "string" ? c.length : JSON.stringify(c ?? "").length;
+    }
+  }
+  return chars;
 }
 
 const errReply = (text: string, error: string) => ({ content: [{ type: "text" as const, text }], details: { error } });
@@ -228,7 +278,20 @@ function registerTravelTool(pi: ExtensionAPI, pendingFolds: WeakMap<object, Pend
   });
 }
 
-function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, PendingFold>): void {
+function registerPinTool(pi: ExtensionAPI, pinnedTurns: WeakSet<object>): void {
+  pi.registerTool({
+    name: "acm_pin", label: "ACM Pin",
+    description: "Opt out of automatic heavy-turn folding (autoBreathe) for the current turn so raw tool outputs remain verbatim in active context.",
+    promptSnippet: "Keep the current turn's raw tool trail verbatim (opt out of autoBreathe)",
+    parameters: Type.Object({}),
+    async execute(_id, _params, _sig, _upd, ctx) {
+      pinnedTurns.add(ctx.sessionManager as object);
+      return { content: [{ type: "text" as const, text: "Pinned current turn — automatic heavy-turn folding is disabled for this turn." }], details: { pinned: true } };
+    },
+  });
+}
+
+function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, PendingFold>, pinnedTurns: WeakSet<object>, cfg: AutoBreatheConfig): void {
   pi.on("before_agent_start", (event) => {
     if (event.systemPrompt.includes(ACM_CORE_MARKER)) return undefined;
     if (event.systemPromptOptions.forceSystemPrompt !== undefined) {
@@ -255,8 +318,9 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
   pi.on("agent_end", async (_event, ctx) => {
     const sm = ctx.sessionManager as HostSM;
     const pending = pendingFolds.get(sm as object);
-    if (!pending) return;
+    const wasPinned = pinnedTurns.has(sm as object);
     pendingFolds.delete(sm as object);
+    pinnedTurns.delete(sm as object);
     const branch = sm.getBranch();
     let finalEntry: SessionEntry | undefined;
     let finalIndex = -1;
@@ -270,6 +334,49 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
     if (!finalEntry || finalEntry.type !== "message" || finalEntry.message.role !== "assistant") return;
     const finalMsg = finalEntry.message;
     if (finalMsg.stopReason === "aborted" || finalMsg.stopReason === "error" || getAssistantToolCallIds(finalEntry).length > 0) return;
+
+    if (!pending) {
+      if (!cfg.autoBreathe || wasPinned || cfg.autoBreatheMinTokens <= 0) return;
+      let turnUserIdx = -1;
+      for (let i = finalIndex - 1; i >= 0; i--) {
+        const e = branch[i]!;
+        if (e.type === "compaction" || e.type === "branch_summary") return;
+        if (e.type === "message" && e.message.role === "user") {
+          turnUserIdx = i;
+          break;
+        }
+      }
+      if (turnUserIdx < 0 || finalIndex - turnUserIdx <= 1) return;
+      const turnSpan = branch.slice(turnUserIdx + 1, finalIndex);
+      let hasToolWork = false;
+      for (const e of turnSpan) {
+        if (e.type !== "message") continue;
+        const m = e.message as { role: string; isError?: boolean; toolName?: string; nestedCalls?: { calls?: Array<{ name?: string }> } };
+        if (m.role === "user") return;
+        if (m.role === "toolResult") {
+          hasToolWork = true;
+          if (m.isError) return;
+          const tn = m.toolName ?? "";
+          if (tn === "acm_travel" || tn === "acm_fold_after" || tn === "acm_pin" || tn === "new_context") return;
+          const nested = m.nestedCalls?.calls ?? [];
+          if (nested.some((c) => c?.name === "acm_travel" || c?.name === "acm_fold_after" || c?.name === "acm_pin" || c?.name === "new_context")) return;
+        }
+      }
+      if (!hasToolWork) return;
+      const netSavedTokens = Math.ceil(estimateContextChars(turnSpan) / 4);
+      if (netSavedTokens < cfg.autoBreatheMinTokens) return;
+      const turnUser = branch[turnUserIdx]!;
+      const applied = commitFold(sm, {
+        pi,
+        targetId: turnUser.id, displayTarget: "turn", targetMode: "turn",
+        fromOffPath: false, deferredFold: true, originId: finalEntry.id, ticketAnchorId: finalEntry.id,
+        summaryText: "Auto-folded heavy completed turn (original tool trail preserved in archive; verified effects, active pages, and final reply retained).",
+        departedEntries: branch.slice(turnUserIdx + 1, finalIndex + 1),
+        toolCallId: `auto-breathe:${finalEntry.id}`, currentUserTurnOpen: false,
+      });
+      if (applied.ok) sm.appendMessage(finalMsg);
+      return;
+    }
     const targetIdx = branch.findIndex((e) => e.id === pending.targetId);
     const armedIdx = branch.findIndex((e) => e.id === pending.armedBatchEntryId);
     if (targetIdx < 0 || armedIdx < 0 || finalIndex <= targetIdx) return;
@@ -293,19 +400,22 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
     });
     if (applied.ok) sm.appendMessage(finalMsg);
   });
-  const clear = (_e: unknown, ctx: ExtensionContext) => { pendingFolds.delete(ctx.sessionManager as object); };
+  const clear = (_e: unknown, ctx: ExtensionContext) => { pendingFolds.delete(ctx.sessionManager as object); pinnedTurns.delete(ctx.sessionManager as object); };
   pi.on("agent_start", clear);
   pi.on("session_start", clear);
   pi.on("session_shutdown", clear);
 }
 
-export function createAcmExtension() {
+export function createAcmExtension(opts?: Partial<AutoBreatheConfig>) {
   return function registerAcmExtension(pi: ExtensionAPI): void {
+    const cfg = loadAutoBreatheConfig(opts);
     const pendingFolds = new WeakMap<object, PendingFold>();
+    const pinnedTurns = new WeakSet<object>();
     registerTimelineTool(pi);
     registerFoldAfterTool(pi, pendingFolds);
     registerTravelTool(pi, pendingFolds);
-    registerLifecycleHooks(pi, pendingFolds);
+    registerPinTool(pi, pinnedTurns);
+    registerLifecycleHooks(pi, pendingFolds, pinnedTurns, cfg);
   };
 }
 

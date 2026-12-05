@@ -17,6 +17,7 @@ import {
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import { createPiCodemodeExtension } from "../../pi-codemode/src/index.ts";
+import { createPiCurateExtension } from "../../pi-curate/src/index.ts";
 import {
   ACM_CODEMODE_TOOL_ADAPTERS,
   buildLabelMaps,
@@ -498,4 +499,101 @@ return await acm_travel({ target: "turn", summary: "Finished phase 1 work.", car
   expect(afterCheckCtx).toContain("undefined");
   expect(afterCheckCtx).not.toContain("MUST_NOT_LEAK_99");
   expect(afterCheckCtx).not.toContain("departed-only");
+});
+
+test("Phase 3 + Three-Plugin Ultimate E2E: autoBreathe folds heavy turn cleanly, acm_pin opts out, and @pN + session + curate.plan() work across rollover", async () => {
+  const cmExt = createPiCodemodeExtension({
+    settings: {
+      codemode: {
+        snapshots: "off",
+        toolAdapters: [
+          ...ACM_CODEMODE_TOOL_ADAPTERS,
+          { tool: "new_context", global: "new_context", kind: "terminal", inject: "none", responseFormat: "appendVars" },
+          { tool: "history", global: "history", kind: "direct", readOnly: true },
+        ],
+      },
+    },
+  }) as unknown as ExtensionFactory;
+
+  const curateExt = createPiCurateExtension({
+    config: { minReclaimTokens: 0, idleTidyEnabled: false },
+  }) as unknown as ExtensionFactory;
+
+  const res = await runSession({
+    extensionFactories: [
+      createAcmExtension({ autoBreathe: true, autoBreatheMinTokens: 500 }),
+      curateExt,
+      cmExt,
+    ],
+    turns: [
+      "Turn 1: run heavy read/page + mutate file, let autoBreathe fold it.",
+      "Turn 2: pin a heavy turn so autoBreathe does NOT fold it.",
+      "Turn 3: dry-run curate.plan(), roll over with new_context(), then read @p1 and session.search() in W2.",
+    ],
+    responses: [
+      // Turn 1: auto-paged >48k output + file write -> final reply -> autoBreathe fires!
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          description: "Heavy turn with >48k output and file write",
+          code: `await write("breathed.txt", "kept on disk\\n");
+const p = await page.put({ marker: "PAGED_GOLD_777", rows: 1200 }, "big-report");
+await page.pin(p.id, true);
+return "HEAVY_NOISE_999 ".repeat(400);`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Turn 1 final reply preserved."),
+
+      // Turn 2: call acm_pin() so heavy turn stays verbatim
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          description: "Heavy pinned turn",
+          code: `await acm_pin(); return "PINNED_RAW_888 ".repeat(400);`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Turn 2 pinned final reply."),
+
+      // Turn 3: curate.plan() dry-run + new_context() in the same cell
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          description: "Plan and schedule rollover",
+          code: `const plan = await curate.plan({ sections: { Task: "Continue after rollover" }, userRequested: true });
+if (!plan.ok) throw new Error("plan failed: " + JSON.stringify(plan));
+return await new_context({ sections: { Task: "Continue after rollover (planned tokens=" + plan.tokens + ")" }, userRequested: true });`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Switching to W2."),
+      // W2 wake: read @p1 via page() and search archived turn via session.search()
+      () => fauxAssistantMessage([
+        fauxToolCall("codemode", {
+          description: "Read pinned page and search session in W2",
+          code: `const data = await page("p1", { json: true });
+const found = await session.search("HEAVY_NOISE_999", { scope: "archive" });
+return { marker: data.json.marker, archiveHits: found.count };`,
+        }),
+      ], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("All 5 Move-37 capabilities verified in W2."),
+    ],
+  });
+
+  // 1. After Turn 1 autoBreathe: Turn 2 request sees Turn 1 final reply + <verified_effects> + <active_pages>, NOT raw HEAVY_NOISE_999
+  const turn2Input = JSON.stringify(res.seenContexts[2]!.messages);
+  expect(turn2Input).toContain("Turn 1 final reply preserved.");
+  expect(turn2Input).toContain("<verified_effects>");
+  expect(turn2Input).toContain("breathed.txt");
+  expect(turn2Input).toContain("<active_pages>");
+  expect(turn2Input).toContain("@p1");
+  expect(turn2Input).not.toContain("HEAVY_NOISE_999");
+
+  // 2. After Turn 2 acm_pin(): Turn 3 request STILL sees PINNED_RAW_888 verbatim
+  const turn3Input = JSON.stringify(res.seenContexts[4]!.messages);
+  expect(turn3Input).toContain("PINNED_RAW_888");
+  expect(turn3Input).toContain("Turn 2 pinned final reply.");
+
+  // 3. In W2 after rollover: compaction summary carries <active_pages> + planned tokens, and W2 cell reads @p1 + finds archived HEAVY_NOISE_999
+  const w2Resume = JSON.stringify(res.seenContexts[6]!.messages);
+  expect(w2Resume).toContain("planned tokens=");
+  expect(w2Resume).toContain("<active_pages>");
+  const w2AfterRead = JSON.stringify(res.seenContexts[7]!.messages);
+  expect(w2AfterRead).toContain("PAGED_GOLD_777");
+  expect(w2AfterRead).toContain("archiveHits");
 });

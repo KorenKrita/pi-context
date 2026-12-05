@@ -56,6 +56,13 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     stateDoc: "- await acm_fold_after({ summary, target?, backupCurrentHeadAs?, carryVars? }): non-blocking post-reply fold (zero extra turn; commits after your final reply lands while keeping that reply; auto-disarms if another tool turn runs)",
   },
   {
+    tool: "acm_pin",
+    global: "acm_pin",
+    kind: "direct" as const,
+    readOnly: true,
+    stateDoc: "- await acm_pin(): opt out of automatic heavy-turn folding (autoBreathe) for the current turn",
+  },
+  {
     tool: "acm_travel",
     global: "acm_travel",
     kind: "terminal" as const,
