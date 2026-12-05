@@ -88,41 +88,68 @@ const PathParams = Type.Object({
     }),
   ),
   role: Type.Optional(
-    Type.Union([
-      Type.Literal("all"),
-      Type.Literal("user"),
-      Type.Literal("assistant"),
-      Type.Literal("toolResult"),
-      Type.Literal("summary"),
-    ]),
+    Type.Union(
+      [
+        Type.Literal("all"),
+        Type.Literal("user"),
+        Type.Literal("assistant"),
+        Type.Literal("toolResult"),
+        Type.Literal("summary"),
+      ],
+      { description: 'Role filter for view="nodes" ("all", "user", "assistant", "toolResult", "summary").' },
+    ),
   ),
   offset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based item or turn offset (default 0)." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Max items or turns to return (default 100)." })),
   includeText: Type.Optional(Type.Boolean({ description: "Include full text instead of compact previews (default false)." })),
 });
 
+const DEFAULT_READ_MAX_CHARS = 16_000;
+
 const ReadParams = Type.Object({
   ref: Type.String({ minLength: 2, description: 'Node coordinate "L<n>" in this session.' }),
   offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line offset (default 1)." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Max lines to return (default 200)." })),
+  charOffset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based char offset within the line-sliced text (default 0)." })),
+  maxChars: Type.Optional(
+    Type.Integer({ minimum: 0, description: "Max chars to return (default 16000; pass 0 for unlimited)." }),
+  ),
 });
 
 const SearchParams = Type.Object({
   query: Type.String({ minLength: 1, description: "Literal substring or regex pattern to search." }),
   scope: Type.Optional(
-    Type.Union([Type.Literal("all"), Type.Literal("active"), Type.Literal("archive")]),
+    Type.Union([Type.Literal("all"), Type.Literal("active"), Type.Literal("archive")], {
+      description: 'Search scope: "all" (default), "active", or "archive".',
+    }),
   ),
-  role: Type.Optional(Type.String({ description: 'Optional role filter ("user", "assistant", "toolResult", "summary").' })),
+  role: Type.Optional(
+    Type.String({
+      description: 'Optional role filter ("all", "user", "assistant", "toolResult", "summary", "compaction", "bashExecution", or "custom:<type>").',
+    }),
+  ),
   regex: Type.Optional(Type.Boolean({ description: "Treat query as regular expression (default false)." })),
   ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default true)." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max hits to return (default 30)." })),
 });
 
 const GraftBlockSchema = Type.Union([
-  Type.Object({ ref: Type.String({ minLength: 2 }) }),
   Type.Object({
-    text: Type.String({ minLength: 1 }),
-    refs: Type.Optional(Type.Array(Type.String({ minLength: 2 }))),
+    ref: Type.String({
+      minLength: 2,
+      description: 'Verbatim source node coordinate "L<n>" or "current_user" (carries exact wording and images).',
+    }),
+  }),
+  Type.Object({
+    text: Type.String({
+      minLength: 1,
+      description: "Self-contained synthesis text summarizing decisions, scope, and open uncertainties.",
+    }),
+    refs: Type.Optional(
+      Type.Array(Type.String({ minLength: 2 }), {
+        description: 'Optional provenance coordinates ("L<n>" or "current_user") backing this synthesis.',
+      }),
+    ),
   }),
 ]);
 
@@ -131,12 +158,120 @@ const GraftParams = Type.Object({
     minLength: 1,
     description: '"root", "before_current_turn", or a safe continuable node coordinate "L<n>".',
   }),
-  payload: Type.Union([
-    Type.String({ minLength: 1 }),
-    Type.Array(GraftBlockSchema, { minItems: 1 }),
-  ]),
+  payload: Type.Union(
+    [
+      Type.String({ minLength: 1 }),
+      Type.Array(GraftBlockSchema, { minItems: 1 }),
+    ],
+    {
+      description: 'Plain summary string or ordered array of verbatim { ref } and synthesis { text, refs? } blocks.',
+    },
+  ),
   clearVm: Type.Optional(
     Type.Boolean({ description: "Drop departed codemode VM heap instead of carrying it forward (default false; keeps VM alive)." }),
+  ),
+});
+
+const TreeOutputSchema = Type.Object({
+  sessionId: Type.String(),
+  activeLeaf: Type.Union([Type.String(), Type.Null()]),
+  totalEntries: Type.Integer(),
+  branchCount: Type.Integer(),
+  branches: Type.Array(
+    Type.Object({
+      tip: Type.String(),
+      active: Type.Boolean(),
+      onActivePath: Type.Boolean(),
+      role: Type.String(),
+      lastContentRef: Type.Optional(Type.String()),
+      lastContentRole: Type.Optional(Type.String()),
+      forkFrom: Type.Union([Type.String(), Type.Null()]),
+      entries: Type.Integer(),
+      userTurns: Type.Integer(),
+      estimatedTokens: Type.Integer(),
+      lastGraftTarget: Type.Optional(Type.String()),
+      lastGraftOrigin: Type.Optional(Type.String()),
+      preview: Type.String(),
+    }),
+  ),
+});
+
+const PathOutputSchema = Type.Union([
+  Type.Object({
+    leaf: Type.Union([Type.String(), Type.Null()]),
+    total: Type.Integer(),
+    offset: Type.Integer(),
+    truncated: Type.Boolean(),
+    items: Type.Array(
+      Type.Object({
+        ref: Type.String(),
+        role: Type.String(),
+        tokens: Type.Integer(),
+        preview: Type.Optional(Type.String()),
+        text: Type.Optional(Type.String()),
+        images: Type.Optional(Type.Integer()),
+        effects: Type.Optional(Type.Any()),
+        pages: Type.Optional(Type.Array(Type.String())),
+        graft: Type.Optional(Type.Any()),
+      }),
+    ),
+  }),
+  Type.Object({
+    view: Type.Literal("turns"),
+    leaf: Type.Union([Type.String(), Type.Null()]),
+    total: Type.Integer(),
+    totalEntries: Type.Integer(),
+    totalTokens: Type.Integer(),
+    offset: Type.Integer(),
+    truncated: Type.Boolean(),
+    turns: Type.Array(
+      Type.Object({
+        turn: Type.Optional(Type.Integer()),
+        kind: Type.Union([Type.Literal("turn"), Type.Literal("summary"), Type.Literal("compaction"), Type.Literal("preamble")]),
+        startRef: Type.String(),
+        endRef: Type.String(),
+        entries: Type.Integer(),
+        tokens: Type.Integer(),
+        toolCalls: Type.Integer(),
+        preview: Type.Optional(Type.String()),
+        text: Type.Optional(Type.String()),
+        replyPreview: Type.Optional(Type.String()),
+        images: Type.Optional(Type.Integer()),
+        effects: Type.Optional(Type.Any()),
+        pages: Type.Optional(Type.Array(Type.String())),
+        graft: Type.Optional(Type.Any()),
+      }),
+    ),
+  }),
+]);
+
+const ReadOutputSchema = Type.Object({
+  ref: Type.String(),
+  role: Type.String(),
+  totalLines: Type.Integer(),
+  offset: Type.Integer(),
+  returnedLines: Type.Integer(),
+  totalChars: Type.Integer(),
+  charOffset: Type.Integer(),
+  returnedChars: Type.Integer(),
+  truncated: Type.Boolean(),
+  imageCount: Type.Integer(),
+  effects: Type.Optional(Type.Any()),
+  pages: Type.Optional(Type.Array(Type.String())),
+  text: Type.String(),
+});
+
+const SearchOutputSchema = Type.Object({
+  query: Type.String(),
+  scope: Type.String(),
+  count: Type.Integer(),
+  hits: Type.Array(
+    Type.Object({
+      ref: Type.String(),
+      role: Type.String(),
+      onActivePath: Type.Boolean(),
+      snippet: Type.String(),
+    }),
   ),
 });
 
@@ -150,21 +285,25 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
 
   const branches = tips.map((tip) => {
     const path = getPathToEntry(index.byId, tip.id);
+    const branchIndex = buildSessionIndex(index.entries, index.sessionId, path);
     const effective = sliceEffectiveBranch(path);
+    let entriesCount = 0;
     let tokens = 0;
     let turns = 0;
     let lastGraftOrigin: string | undefined;
     let lastGraftTarget: string | undefined;
     for (const e of effective) {
-      if (index.hiddenIds.has(e.id)) continue;
-      tokens += estimateEntryTokens(e, index);
+      if (branchIndex.hiddenIds.has(e.id)) continue;
+      if (!isContentBearingEntry(e)) continue;
+      if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
+      entriesCount++;
+      tokens += estimateEntryTokens(e, branchIndex);
       if (e.type === "message" && e.message.role === "user") turns++;
       if (e.type === "branch_summary") {
         const d = e.details as Partial<AcmGraftDetails> | undefined;
         if (d?.kind === "acm_graft") {
           lastGraftTarget = d.target;
-          const validOrigin = resolveDurableRefLine(d.origin, index);
-          if (validOrigin) lastGraftOrigin = validOrigin;
+          lastGraftOrigin = resolveDurableRefLine(d.origin, branchIndex) ?? undefined;
         }
       }
     }
@@ -179,19 +318,52 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
       }
     }
     const tipLine = index.lineById.get(tip.id)!;
-    const tipText = index.hiddenIds.has(tip.id) ? "[redacted]" : previewText(extractNodeText(tip, index.replacements), 100);
+    const tipIsContent =
+      !branchIndex.hiddenIds.has(tip.id) &&
+      isContentBearingEntry(tip) &&
+      !(tip.type === "custom_message" && tip.customType === ACM_TELEMETRY_CUSTOM_TYPE);
+
+    let tipPreview = "";
+    let lastContentRef: string | undefined;
+    let lastContentRole: string | undefined;
+    if (branchIndex.hiddenIds.has(tip.id)) {
+      tipPreview = "[redacted]";
+    } else if (tipIsContent) {
+      tipPreview = previewText(extractNodeText(tip, branchIndex.replacements), 100);
+    } else {
+      const labelPrefix =
+        tip.type === "label" && typeof (tip as { label?: unknown }).label === "string" && (tip as { label: string }).label.trim()
+          ? `[label: ${(tip as { label: string }).label.trim()}] `
+          : "";
+      for (let i = effective.length - 1; i >= 0; i--) {
+        const cand = effective[i]!;
+        if (branchIndex.hiddenIds.has(cand.id)) continue;
+        if (!isContentBearingEntry(cand)) continue;
+        if (cand.type === "custom_message" && cand.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
+        const candLine = index.lineById.get(cand.id);
+        if (candLine !== undefined) lastContentRef = formatLine(candLine);
+        lastContentRole = entryRole(cand);
+        tipPreview = previewText(`${labelPrefix}${extractNodeText(cand, branchIndex.replacements)}`, 100);
+        break;
+      }
+      if (!tipPreview && labelPrefix) {
+        tipPreview = labelPrefix.trim();
+      }
+    }
+
     return {
       tip: formatLine(tipLine),
       active: tip.id === activeLeafId,
       onActivePath: activeSet.has(tip.id),
       role: entryRole(tip),
+      ...(lastContentRef ? { lastContentRef, lastContentRole } : {}),
       forkFrom: forkRef,
-      entries: path.length,
+      entries: entriesCount,
       userTurns: turns,
       estimatedTokens: tokens,
       ...(lastGraftTarget ? { lastGraftTarget } : {}),
       ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
-      preview: tipText,
+      preview: tipPreview,
     };
   });
 
@@ -210,23 +382,31 @@ function buildPathPayload(
   activeBranch: readonly SessionEntry[],
   params: Static<typeof PathParams>,
 ) {
-  let targetPath: readonly SessionEntry[] = activeBranch;
+  let rawPath: readonly SessionEntry[] = activeBranch;
+  let pathIndex: SessionIndex = index;
   if (params.from) {
     const fromLine = parseLineRef(params.from);
     if (fromLine === null) {
       return { error: `Invalid from coordinate ${JSON.stringify(params.from)}; expected "L<n>".` };
     }
     const fromId = index.idByLine.get(fromLine);
-    if (!fromId) {
-      return { error: `Node ${formatLine(fromLine)} not found in this session.` };
+    if (!fromId || index.hiddenIds.has(fromId)) {
+      return { error: `Node ${formatLine(fromLine)} not found or redacted.` };
     }
-    targetPath = getPathToEntry(index.byId, fromId);
+    rawPath = getPathToEntry(index.byId, fromId);
+    pathIndex = buildSessionIndex(index.entries, index.sessionId, rawPath);
   }
 
+  const targetPath = sliceEffectiveBranch(rawPath);
+  const leafEntry = rawPath.at(-1);
   const includeText = params.includeText === true;
   if (params.view === "turns") {
-    return buildTurnsPathPayload(index, targetPath, params, includeText);
+    if (params.role && params.role !== "all") {
+      return { error: 'Parameter "role" is only supported with view="nodes" (omit role or use view="nodes").' };
+    }
+    return buildTurnsPathPayload(pathIndex, targetPath, leafEntry, params, includeText);
   }
+  index = pathIndex;
 
   const roleFilter = params.role ?? "all";
   const allItems: Array<Record<string, unknown>> = [];
@@ -292,7 +472,6 @@ function buildPathPayload(
   const offset = params.offset ?? 0;
   const limit = params.limit ?? 100;
   const items = allItems.slice(offset, offset + limit);
-  const leafEntry = targetPath.at(-1);
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
   return {
     leaf: leafLine ? formatLine(leafLine) : null,
@@ -323,6 +502,7 @@ function extractAssistantPlainText(entry: SessionEntry, replacements?: ReadonlyM
 function buildTurnsPathPayload(
   index: SessionIndex,
   targetPath: readonly SessionEntry[],
+  leafEntry: SessionEntry | undefined,
   params: Static<typeof PathParams>,
   includeText: boolean,
 ) {
@@ -468,7 +648,6 @@ function buildTurnsPathPayload(
   const offset = params.offset ?? 0;
   const limit = params.limit ?? 100;
   const turns = allTurns.slice(offset, offset + limit);
-  const leafEntry = targetPath.at(-1);
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
   return {
     view: "turns" as const,
@@ -498,8 +677,19 @@ function buildReadPayload(index: SessionIndex, params: Static<typeof ReadParams>
   const limit = params.limit ?? 200;
   const startIdx = Math.max(0, offset - 1);
   const sliced = allLines.slice(startIdx, startIdx + limit);
-  const text = sliced.join("\n");
-  const images = offset === 1 ? extractNodeImages(entry, index.replacements) : [];
+  const lineSlicedText = sliced.join("\n");
+  const lineTruncated = startIdx + sliced.length < allLines.length;
+
+  const charOffset = params.charOffset ?? 0;
+  const maxChars = params.maxChars ?? DEFAULT_READ_MAX_CHARS;
+  const totalChars = lineSlicedText.length;
+  const text =
+    maxChars > 0
+      ? lineSlicedText.slice(charOffset, charOffset + maxChars)
+      : lineSlicedText.slice(charOffset);
+  const charTruncated = charOffset + text.length < totalChars;
+
+  const images = offset === 1 && charOffset === 0 ? extractNodeImages(entry, index.replacements) : [];
   const effects = extractNodeEffects(entry);
   const pages = extractNodePageIds(entry);
 
@@ -510,7 +700,10 @@ function buildReadPayload(index: SessionIndex, params: Static<typeof ReadParams>
       totalLines: allLines.length,
       offset,
       returnedLines: sliced.length,
-      truncated: startIdx + sliced.length < allLines.length,
+      totalChars,
+      charOffset,
+      returnedChars: text.length,
+      truncated: lineTruncated || charTruncated,
       imageCount: images.length,
       ...(effects ? { effects } : {}),
       ...(pages.length > 0 ? { pages: pages.map((p) => `@${p}`) } : {}),
@@ -596,9 +789,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     pi.registerTool({
       name: "acm_tree",
       label: "ACM Tree",
-      description: "Map all branches, tips (L<n>), fork points, token estimates, and return origins in this session tree.",
+      description: "Map all branches, tips (L<n>), fork points, effective entry/turn/token estimates, and return origins in this session tree.",
       promptSnippet: "Map branches and L<n> tips in this session tree",
       parameters: TreeParams,
+      outputSchema: TreeOutputSchema,
       async execute(_id, _params, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const activeBranch = sm.getBranch();
@@ -616,9 +810,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_path",
       label: "ACM Path",
       description:
-        'Walk causal parentId ancestry (root -> active leaf or from L<n>) with L<n> refs, effects, @pN pages, and prior graft blocks. Pass { view: "turns" } for a compact per-user-turn summary.',
+        'Walk causal parentId ancestry by node (default) or compact per-turn view ({ view: "turns" }), returning L<n> refs, effects, @pN pages, and prior graft blocks.',
       promptSnippet: 'Walk causal ancestry by node or compact { view: "turns" } summary',
       parameters: PathParams,
+      outputSchema: PathOutputSchema,
       async execute(_id, params: Static<typeof PathParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const activeBranch = sm.getBranch();
@@ -642,9 +837,11 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     pi.registerTool({
       name: "acm_read",
       label: "ACM Read",
-      description: 'Read verbatim text and attached images from any node "L<n>" in this session tree.',
-      promptSnippet: 'Read verbatim text and images from node "L<n>"',
+      description:
+        'Read verbatim text and attached images from node "L<n>" with line paging (offset/limit) and char cap (maxChars default 16000, 0 = unlimited; charOffset).',
+      promptSnippet: 'Read verbatim text and images from node "L<n>" (supports offset/limit/maxChars/charOffset)',
       parameters: ReadParams,
+      outputSchema: ReadOutputSchema,
       async execute(_id, params: Static<typeof ReadParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
@@ -671,9 +868,11 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     pi.registerTool({
       name: "acm_search",
       label: "ACM Search",
-      description: "Search across active and archived branches of this session tree, returning L<n> coordinates and snippets.",
-      promptSnippet: "Search active and archived branches of this session tree",
+      description:
+        'Search active and archived session branches with optional scope, regex, role, and limit filters, returning L<n> hits with onActivePath and snippets.',
+      promptSnippet: "Search active and archived branches, returning hits with L<n> refs",
       parameters: SearchParams,
+      outputSchema: SearchOutputSchema,
       async execute(_id, params: Static<typeof SearchParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const activeBranch = sm.getBranch();
@@ -698,7 +897,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "root", "before_current_turn", or any safe "L<n>" with a string or ordered [{ ref }, { text, refs? }] payload (supports { ref: "current_user" }). Commits atomically after the current tool batch lands; keeps codemode VM alive unless clearVm: true.',
+        'Graft onto "root", "before_current_turn", or any safe "L<n>" with a summary string or ordered verbatim/synthesis blocks (supports { ref: "current_user" }). Commits atomically at turn_end if the batch succeeds; keeps codemode VM alive unless clearVm: true.',
       promptSnippet: 'Graft onto "root", "before_current_turn", or safe "L<n>" with ordered payload',
       parameters: GraftParams,
       async execute(toolCallId, params: Static<typeof GraftParams>, _sig, _upd, ctx) {
@@ -729,7 +928,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             content: [
               {
                 type: "text" as const,
-                text: `acm_graft refused (GRAFT_ALREADY_STAGED): a graft (-> ${existing.prepared.targetDisplay}) is already staged for this turn.`,
+                text: `acm_graft refused (GRAFT_ALREADY_STAGED): a graft (-> ${existing.prepared.targetDisplay}) is already staged for this turn; wait for this turn to finish before grafting again.`,
               },
             ],
             isError: true,
@@ -742,7 +941,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           content: [
             {
               type: "text" as const,
-              text: `Graft staged -> ${prep.prepared.targetDisplay} (${prep.prepared.blocks.length} block(s), ~${prep.prepared.estimatedResultTokens.toLocaleString()} tokens${clearVm ? ", will clear VM" : ""}). Will commit atomically when this tool batch finishes.`,
+              text: `Graft staged -> ${prep.prepared.targetDisplay} (${prep.prepared.blocks.length} block(s), ~${prep.prepared.estimatedResultTokens.toLocaleString()} tokens${clearVm ? ", will clear VM" : ""}). Will commit atomically at turn_end if all tool calls in this batch succeed.`,
             },
           ],
           details: {

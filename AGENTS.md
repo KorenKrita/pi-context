@@ -23,7 +23,7 @@
 |---|---|---|
 | `acm_tree` | `acm.tree()` | 列出全树分支、叶节点 `tip`、分叉点 `forkFrom`、轮数、估算 token 与最近穿越来源 `lastGraftOrigin` |
 | `acm_path` | `acm.path(opts?)` | 沿 `root -> activeLeaf`（或 `from: "L<n>"`）遍历因果路径；默认 `view: "nodes"` 逐节点展示 `effects`、`@pN` 页与历史 graft 块，`view: "turns"` 按回合紧凑聚合起止 `L<n>`、token、工具次数、效果/页与首尾预览 |
-| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点的原文与附带图片 |
+| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点的原文与附带图片（支持 `offset/limit`、`charOffset/maxChars`，默认 16000 字符，`0` 为不限） |
 | `acm_search` | `acm.search(query, opts?)` | 跨活跃与归档分支执行子串/正则搜索（默认忽略大小写），返回 `L<n>` 坐标、是否在线与片段 |
 | `acm_graft` | `await acm.graft(to, payload, { clearVm? }?)` | 终态控件（封格并在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`payload` 支持字符串或有序 `[{ ref }, { text, refs? }]`（支持 `{ ref: "current_user" }`）；默认保活 VM，传 `{ clearVm: true }` 重置 VM |
 
@@ -36,7 +36,7 @@
 
 ## 与 `pi-codemode` 的薄适配契约
 
-- `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出声明式 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "terminal"`）。
+- `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "terminal"`）。**运行时陷阱**：`pi-codemode` 实际从 `~/.soul-vessel/core/settings.base.json` 与 `~/.pi/agent/settings.json` 的 `codemode.toolAdapters` 读取配置，仅改 `src/guidance.ts` 不会自动生效，改动适配器声明或 `stateDoc` 时必须同步这两份配置。
 - `branch_summary.details` 写入 `preserveVm: !clearVm` 与 `handedOffPageIds`：`pi-codemode` 据此在分支切换时按需保活或销毁 QuickJS VM，并续接离开分支的 `@pN` 页。
 
 ## 验证与 Git

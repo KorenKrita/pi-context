@@ -296,6 +296,10 @@ export function extractNodeText(entry: SessionEntry, replacements?: ReadonlyMap<
   if (replacements?.has(entry.id)) {
     return contentToText(replacements.get(entry.id));
   }
+  if (entry.type === "label") {
+    const label = (entry as { label?: unknown }).label;
+    return typeof label === "string" && label.trim() ? `[label: ${label.trim()}]` : "";
+  }
   if (entry.type === "branch_summary" || entry.type === "compaction") {
     return entry.summary ?? "";
   }

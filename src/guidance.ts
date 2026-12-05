@@ -13,11 +13,12 @@ When an exploration settles, a topic closes, a dead end fails, or a clean side b
 
 **What to carry across a crossing:** carry what keeps the next judgment valid — the exact subject of each decision, its scope and authorization boundary, causal evidence, and open uncertainties. Compress short confirmations into self-contained conclusions with provenance (\`{ text, refs }\`) rather than quoting orphan fragments (e.g., turn a bare \`"yes"\` into \`"Approved drafting the blueprint; implementation not yet authorized"\`). Carry verbatim \`{ ref: "L<n>" }\` (or \`{ ref: "current_user" }\` for the active turn's prompt) only when exact wording, data, or an attached image cannot be paraphrased without loss.
 
-**Primitives (\`acm.*\` in codemode):**
-- \`acm.tree()\` -> \`{ activeLeaf, branches: [{ tip, active, forkFrom, userTurns, estimatedTokens, lastGraftOrigin? }] }\`
-- \`acm.path(opts?)\` -> default \`{ leaf, total, items: [{ ref, role, tokens, preview, effects?, pages?, graft? }] }\`; pass \`{ view: "turns" }\` for compact per-turn grouping \`{ leaf, total, totalTokens, turns: [{ turn?, kind, startRef, endRef, tokens, toolCalls, preview, replyPreview?, effects?, pages? }] }\`
-- \`acm.read(ref, opts?)\` / \`acm.search(query, opts?)\` inspect verbatim text and images across active and archived branches
-- \`await acm.graft(to, payload, { clearVm? }?)\` (terminal control: seals cell, commits after the current tool batch lands, records \`origin: L<n>\`) — supports \`to: "before_current_turn"\`, \`{ ref: "current_user" }\`, and \`{ clearVm: true }\`; e.g. \`await acm.graft("root", [{ text: "Settled conclusion", refs: ["L9", "L35"] }, { ref: "current_user" }], { clearVm: true })\``;
+**Primitives (\`acm.*\` in codemode; call \`describeTool("acm.<method>")\` or \`help("acm")\` for full parameter & return schemas):**
+- \`acm.tree()\` -> branches, \`tip\` (\`L<n>\`), \`forkFrom\`, \`entries\`, \`userTurns\`, \`estimatedTokens\`, \`lastGraftOrigin?\`, \`lastContentRef?\`, \`preview\`
+- \`acm.path(opts?)\` -> causal ancestry (\`items\` by default, or compact \`{ view: "turns" }\` returning \`turns: [{ turn?, kind, startRef, endRef, tokens, toolCalls, preview, replyPreview?, effects?, pages? }]\`)
+- \`acm.read(ref, opts?)\` -> verbatim \`text\` & attached images (defaults: \`offset: 1, limit: 200, charOffset: 0, maxChars: 16000\`; pass \`{ maxChars: 0, limit: 2000 }\` to pull full text into JS)
+- \`acm.search(query, opts?)\` -> \`{ query, scope, count, hits: [{ ref, role, onActivePath, snippet }] }\` (\`scope?: "all" | "active" | "archive"\`, \`regex?\`, \`role?\`, \`limit?\`)
+- \`await acm.graft(to, payload, { clearVm? }?)\` (terminal control: seals cell, commits atomically at \`turn_end\` if batch succeeds, records \`origin: L<n>\`) — e.g. \`await acm.graft("root", [{ text: "Settled conclusion", refs: ["L9", "L35"] }, { ref: "current_user" }], { clearVm: true })\``;
 
 /** Thin declarative codemode.toolAdapters configuration for exposing acm_* as `acm.*`. */
 export const ACM_CODEMODE_TOOL_ADAPTERS = [
@@ -31,6 +32,6 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     method: "graft",
     kind: "terminal",
     positionalArgs: ["to", "payload"],
-    stateDoc: '- await acm.graft(to, payload, { clearVm? }?): terminal control (seals cell); grafts onto "root", "before_current_turn", or safe "L<n>" with a string or ordered [{ ref }, { text, refs? }] payload (supports { ref: "current_user" }); pass { clearVm: true } to reset codemode VM',
+    stateDoc: '- await acm.graft(to, payload, { clearVm? }?): commits branch graft atomically at turn_end (if batch succeeds), keeping codemode VM alive unless { clearVm: true }; see help("acm.graft")',
   },
 ] as const;

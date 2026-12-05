@@ -4,6 +4,7 @@ import {
   estimateEntryTokens,
   findNearestSafeEntry,
   formatLine,
+  isContentBearingEntry,
   sliceEffectiveBranch,
 } from "./coords.js";
 
@@ -91,6 +92,7 @@ export function evaluateTelemetryPulse(
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
     if (index.hiddenIds.has(e.id)) continue;
+    if (!isContentBearingEntry(e)) continue;
     if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
 
     const tok = estimateEntryTokens(e, index);
@@ -134,7 +136,7 @@ export function evaluateTelemetryPulse(
   const turnLabel = turnsSinceBaseline === 1 ? "1 turn" : `${turnsSinceBaseline} turns`;
   const baseLine = `[context: ${fmtK(totalTokens)} / ${fmtK(contextWindow)} (${pct}%) · +${fmtK(deltaTokens)} in ${turnLabel} · tool ${toolPct}% / user ${userPct}% / assistant ${asstPct}%${leafSegment}]`;
   const text = hitRedline
-    ? `${baseLine} — approaching model context limit; continuing without grafting risks a provider error.`
+    ? `${baseLine} — approaching model context limit; call acm.graft(...) to stay within the model window.`
     : baseLine;
 
   return {

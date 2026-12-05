@@ -1047,4 +1047,146 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const textAfterImg = parts.find((p) => p.type === "text" && p.text?.includes("return value"))?.text;
     expect(textAfterImg).toBe("    return value");
   });
-});
+
+  test("11. acm_read maxChars/charOffset/unlimited, acm_tree non-content/label tip fallback & branch-local edits, and acm_path compaction slicing", async () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const pi = createHarness();
+    const ctx = { sessionManager: sm };
+
+    const hugeLine = "X".repeat(25_000);
+    const uHuge = sm.appendMessage({ role: "user", content: hugeLine, timestamp: 1 });
+    // Default maxChars (16000) caps a single huge line and flags truncated: true
+    const r1 = await pi.tools.get("acm_read")!.execute("tc-r1", { ref: "L2" }, undefined, undefined, ctx);
+    const d1 = r1.structuredContent as { totalChars: number; returnedChars: number; charOffset: number; truncated: boolean; text: string };
+    expect(d1.totalChars).toBe(25_000);
+    expect(d1.returnedChars).toBe(16_000);
+    expect(d1.charOffset).toBe(0);
+    expect(d1.truncated).toBe(true);
+    // charOffset reads remainder
+    const r2 = await pi.tools.get("acm_read")!.execute("tc-r2", { ref: "L2", charOffset: 16_000 }, undefined, undefined, ctx);
+    const d2 = r2.structuredContent as { returnedChars: number; truncated: boolean };
+    expect(d2.returnedChars).toBe(9_000);
+    expect(d2.truncated).toBe(false);
+    // maxChars: 0 reads full text
+    const rFull = await pi.tools.get("acm_read")!.execute("tc-r3", { ref: "L2", maxChars: 0 }, undefined, undefined, ctx);
+    const dFull = rFull.structuredContent as { returnedChars: number; truncated: boolean };
+    expect(dFull.returnedChars).toBe(25_000);
+    expect(dFull.truncated).toBe(false);
+
+    // Non-content tips (custom token-stats & label) get meaningful preview fallback
+    const smTree = SessionManager.inMemory("/tmp");
+    const u1 = smTree.appendMessage({ role: "user", content: "Inspect ioctl handlers", timestamp: 10 });
+    smTree.appendCustomEntry("token-stats", { total: 123 });
+    smTree.branch(u1);
+    const lblId = smTree.appendLabelChange(u1, "checkpoint-A");
+    const tRes = await pi.tools.get("acm_tree")!.execute("tc-t", {}, undefined, undefined, { sessionManager: smTree });
+    const tData = tRes.structuredContent as { branches: Array<{ role: string; preview: string; lastContentRef?: string }> };
+    const customBranch = tData.branches.find((b) => b.role === "custom")!;
+    const labelBranch = tData.branches.find((b) => b.role === "label")!;
+    expect(customBranch.preview).toContain("Inspect ioctl handlers");
+    expect(customBranch.lastContentRef).toBe("L2");
+    expect(labelBranch.preview).toContain("[label: checkpoint-A]");
+    expect(labelBranch.preview).toContain("Inspect ioctl handlers");
+
+    // acm_read on a label entry returns [label: ...] instead of empty string
+    const lblRead = await pi.tools.get("acm_read")!.execute("tc-rl", { ref: "L4" }, undefined, undefined, { sessionManager: smTree });
+    expect((lblRead.structuredContent as { text: string }).text).toBe("[label: checkpoint-A]");
+
+    // acm_path slices through compaction boundary so compacted-away entries are excluded
+    const smComp = SessionManager.inMemory("/tmp");
+    smComp.appendMessage({ role: "user", content: "OLD_COMPACTED_OUT", timestamp: 1 });
+    const keptId = smComp.appendMessage({ role: "user", content: "FRESH_KEPT", timestamp: 2 });
+    smComp.appendCompaction("Compacted summary", keptId, 100);
+    const pTurns = await pi.tools.get("acm_path")!.execute("tc-pt", { view: "turns" }, undefined, undefined, { sessionManager: smComp });
+    const pText = JSON.stringify(pTurns.structuredContent);
+    expect(pText).not.toContain("OLD_COMPACTED_OUT");
+    expect(pText).toContain("FRESH_KEPT");
+    expect(pText).toContain("Compacted summary");
+  });
+  test("12. R1 regressions: acm_tree off-branch redactions + aligned counts + stale origin reset, acm_path redacted from & compaction leaf & turns+role error, nested graft verbatim expansion", async () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const pi = createHarness();
+    const ctx = { sessionManager: sm };
+
+    const u1 = sm.appendMessage({ role: "user", content: "SECRET_ORIGIN_TEXT ".repeat(25), timestamp: 1 });
+    const a1 = sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "Reply 1" }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop",
+      timestamp: 2,
+    });
+
+    // Graft 1: root with verbatim L2 (u1) and origin L3 (a1)
+    const g1Details: AcmGraftDetails = {
+      kind: "acm_graft",
+      version: 1,
+      preserveVm: true,
+      target: "root",
+      targetId: null,
+      origin: { sessionId: sm.getSessionId(), entryId: a1, line: 3 },
+      blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: u1, line: 2 } }],
+    };
+    const g1Id = sm.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\n[verbatim L2 · user]", g1Details as unknown as Record<string, unknown>, true);
+
+    // Graft 2 referencing Graft 1 verbatim should expand underlying u1 text (not stub)
+    const g2Details: AcmGraftDetails = {
+      kind: "acm_graft",
+      version: 1,
+      preserveVm: true,
+      target: "root",
+      targetId: null,
+      origin: null,
+      blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: g1Id, line: 4 } }],
+    };
+    const g2Id = sm.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\n[verbatim L4 · summary]", g2Details as unknown as Record<string, unknown>, true);
+    const g2Entry = sm.getEntry(g2Id)!;
+    const nestedProj = projectAcmContext(
+      [{ role: "branchSummary", summary: (g2Entry as { summary: string }).summary, fromId: (g2Entry as { fromId: string }).fromId, timestamp: new Date(g2Entry.timestamp).getTime() }],
+      sm.getBranch(),
+      sm.getEntries(),
+      sm.getSessionId(),
+    );
+    expect(JSON.stringify(nestedProj)).toContain("SECRET_ORIGIN_TEXT");
+
+    // Redact u1 & a1 on departed branch, then return to g1 branch: acm_tree must match acm_path (no stale origin, no telemetry/redacted tokens)
+    sm.branch(a1);
+    sm.appendContextEdit(u1, null);
+    sm.appendContextEdit(a1, null);
+    sm.branch(g1Id);
+    sm.appendCustomMessageEntry(ACM_TELEMETRY_CUSTOM_TYPE, "[context: 1k / 100k]", false, { kind: "acm_telemetry" });
+
+    const treeRes = await pi.tools.get("acm_tree")!.execute("tc-tr", {}, undefined, undefined, ctx);
+    const pathRes = await pi.tools.get("acm_path")!.execute("tc-pt", { view: "turns" }, undefined, undefined, ctx);
+    const g1Branch = (treeRes.structuredContent as { branches: Array<{ active: boolean; entries: number; estimatedTokens: number; lastGraftOrigin?: string }> }).branches.find((b) => b.active)!;
+    const pData = pathRes.structuredContent as { totalEntries: number; totalTokens: number };
+    expect(g1Branch.lastGraftOrigin).toBeUndefined();
+    expect(g1Branch.entries).toBe(pData.totalEntries);
+    expect(g1Branch.estimatedTokens).toBe(pData.totalTokens);
+
+    // acm_path({ from }) refuses redacted node; turns + non-all role errors clearly
+    const badFrom = await pi.tools.get("acm_path")!.execute("tc-bf", { from: "L2", includeText: true }, undefined, undefined, ctx);
+    expect(badFrom.isError).toBe(true);
+    const badRole = await pi.tools.get("acm_path")!.execute("tc-br", { view: "turns", role: "user" }, undefined, undefined, ctx);
+    expect(badRole.isError).toBe(true);
+
+    // Compaction as branch tip: acm_path.leaf must report the compaction line (not the earlier kept entry)
+    const smC = SessionManager.inMemory("/tmp");
+    smC.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    const kept = smC.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+    smC.appendCompaction("summary", kept, 100);
+    const pC = await pi.tools.get("acm_path")!.execute("tc-pc", {}, undefined, undefined, { sessionManager: smC });
+    expect((pC.structuredContent as { leaf: string }).leaf).toBe("L4");
+
+    // Label entries do not inflate evaluateTelemetryPulse totalTokens beyond acm_tree/acm_path
+    const smLbl = SessionManager.inMemory("/tmp");
+    const lu = smLbl.appendMessage({ role: "user", content: "X".repeat(80_000), timestamp: 1 });
+    smLbl.appendLabelChange(lu, "checkpoint-alpha-beta-gamma-label");
+    const lblPulse = evaluateTelemetryPulse(smLbl.getBranch(), smLbl.getEntries(), smLbl.getSessionId(), 100_000);
+    const lblTree = await pi.tools.get("acm_tree")!.execute("tc-lt", {}, undefined, undefined, { sessionManager: smLbl });
+    const treeTok = (lblTree.structuredContent as { branches: Array<{ estimatedTokens: number }> }).branches[0]!.estimatedTokens;
+    expect(lblPulse?.details.totalTokens).toBe(treeTok);
+  });});
