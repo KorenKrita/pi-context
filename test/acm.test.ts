@@ -493,12 +493,14 @@ return await acm_travel({ target: "turn", summary: "Finished phase 1 work.", car
   expect(afterTravelCtx.split("p1.txt").length - 1).toBe(1);
 
   // 2. Next cell on target branch sees carried keptVar, does NOT see uncarried secretSibling, and store() from departed branch is isolated
-  const afterCheckCtx = JSON.stringify(res.seenContexts[2]!.messages);
-  expect(afterCheckCtx).toContain("42");
-  expect(afterCheckCtx).toContain("siblingType");
-  expect(afterCheckCtx).toContain("undefined");
-  expect(afterCheckCtx).not.toContain("MUST_NOT_LEAK_99");
-  expect(afterCheckCtx).not.toContain("departed-only");
+  const checkToolRes = [...res.seenContexts[2]!.messages].reverse().find((m) => m.role === "toolResult") as { content?: Array<{ text?: string }> } | undefined;
+  const checkText = (checkToolRes?.content ?? []).map((c) => c.text ?? "").join("\n");
+  const jsonStart = checkText.indexOf("{");
+  const parsedCheck = JSON.parse(checkText.slice(jsonStart)) as { keptType: string; keptVal: { answer: number; rc: number }; siblingType: string; storeVal?: unknown };
+  expect(parsedCheck.keptType).toBe("object");
+  expect(parsedCheck.keptVal).toEqual({ answer: 42, rc: 0 });
+  expect(parsedCheck.siblingType).toBe("undefined");
+  expect(parsedCheck.storeVal).toBeUndefined();
 });
 
 test("Phase 3 + Three-Plugin Ultimate E2E: autoBreathe folds heavy turn cleanly, acm_pin opts out, and @pN + session + curate.plan() work across rollover", async () => {

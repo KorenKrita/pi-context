@@ -58,6 +58,7 @@ interface FoldCommitOpts {
   deferredFold?: boolean; resolvedTicketName?: string | undefined; originId: string;
   ticketAnchorId: string; summaryText: string; explicitBackup?: string | undefined;
   carryVars?: readonly string[] | undefined; departedEntries?: readonly SessionEntry[] | undefined;
+  precomputedEffects?: string | null; precomputedPages?: string | null;
   toolCallId: string; currentUserTurnOpen: boolean;
 }
 
@@ -140,11 +141,11 @@ function commitFold(sm: HostSM, opts: FoldCommitOpts) {
   const selfTicket = !opts.deferredFold && returnTicket && !targetBranchIds.has(opts.ticketAnchorId) ? [returnTicket] : [];
   const preservedTimelines = [...selfTicket, ...prior.filter((n) => n !== returnTicket)].slice(0, 3);
 
-  const effectsBlock = queryCodemodeBlock(opts.pi, "pi-codemode:query-effects-sync", {
+  const effectsBlock = opts.precomputedEffects !== undefined ? opts.precomputedEffects : queryCodemodeBlock(opts.pi, "pi-codemode:query-effects-sync", {
     entries: opts.departedEntries ?? [],
     value: null,
   });
-  const pagesBlock = queryCodemodeBlock(opts.pi, "pi-codemode:query-pages-sync", {
+  const pagesBlock = opts.precomputedPages !== undefined ? opts.precomputedPages : queryCodemodeBlock(opts.pi, "pi-codemode:query-pages-sync", {
     entries: opts.departedEntries ?? [],
     limit: 10,
     value: null,
@@ -269,7 +270,11 @@ function registerTravelTool(pi: ExtensionAPI, pendingFolds: WeakMap<object, Pend
       });
       if (!applied.ok) return errReply(`Error: travel failed: ${applied.message}`, "travel_failed");
       const targetLabel = labels.entryToLabel.get(resolved.targetId) ?? displayTarget;
-      const carryNote = applied.carriedVars.length > 0 ? ` Carried vars: ${applied.carriedVars.join(", ")}.` : "";
+      const skippedCarry = (params.carryVars ?? []).filter((n) => !applied.carriedVars.includes(n));
+      const carryNote = [
+        applied.carriedVars.length > 0 ? ` Carried vars: ${applied.carriedVars.join(", ")}.` : "",
+        skippedCarry.length > 0 ? ` Skipped carryVars (absent/unserializable): ${skippedCarry.join(", ")}.` : "",
+      ].join("");
       return {
         content: [{ type: "text" as const, text: `${resolved.fromOffPath ? "Restored timeline" : "Folded to"} ${cleanText(targetLabel)} (${resolved.mode}).${applied.returnTicket ? ` Departed branch saved as '${cleanText(applied.returnTicket)}'.` : ""}${carryNote} Continuing from your handoff.` }],
         details: { kind: "acm_travel", targetMode: resolved.mode, fromOffPath: resolved.fromOffPath, summaryEntryId: applied.summaryEntryId, target: displayTarget, targetId: resolved.targetId, backupCurrentHeadAs: applied.returnTicket, ...(applied.carriedVars.length > 0 ? { carriedVars: applied.carriedVars } : {}) },
@@ -292,6 +297,7 @@ function registerPinTool(pi: ExtensionAPI, pinnedTurns: WeakSet<object>): void {
 }
 
 function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, PendingFold>, pinnedTurns: WeakSet<object>, cfg: AutoBreatheConfig): void {
+  const runStartLen = new WeakMap<object, number>();
   pi.on("before_agent_start", (event) => {
     if (event.systemPrompt.includes(ACM_CORE_MARKER)) return undefined;
     if (event.systemPromptOptions.forceSystemPrompt !== undefined) {
@@ -319,8 +325,10 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
     const sm = ctx.sessionManager as HostSM;
     const pending = pendingFolds.get(sm as object);
     const wasPinned = pinnedTurns.has(sm as object);
+    const startIdx = runStartLen.get(sm as object) ?? 0;
     pendingFolds.delete(sm as object);
     pinnedTurns.delete(sm as object);
+    runStartLen.delete(sm as object);
     const branch = sm.getBranch();
     let finalEntry: SessionEntry | undefined;
     let finalIndex = -1;
@@ -333,10 +341,13 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
     }
     if (!finalEntry || finalEntry.type !== "message" || finalEntry.message.role !== "assistant") return;
     const finalMsg = finalEntry.message;
-    if (finalMsg.stopReason === "aborted" || finalMsg.stopReason === "error" || getAssistantToolCallIds(finalEntry).length > 0) return;
+    if (finalMsg.stopReason === "aborted" || finalMsg.stopReason === "error" || finalMsg.stopReason === "length" || getAssistantToolCallIds(finalEntry).length > 0) return;
 
     if (!pending) {
       if (!cfg.autoBreathe || wasPinned || cfg.autoBreatheMinTokens <= 0) return;
+      // Check entire run span (from agent_start) for steering/followUp user messages or earlier errors/explicit ops
+      const runSpan = branch.slice(Math.min(startIdx, branch.length), finalIndex);
+      let userCountInRun = 0;
       let turnUserIdx = -1;
       for (let i = finalIndex - 1; i >= 0; i--) {
         const e = branch[i]!;
@@ -347,6 +358,16 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
         }
       }
       if (turnUserIdx < 0 || finalIndex - turnUserIdx <= 1) return;
+      for (const e of runSpan) {
+        if (e.type === "compaction" || e.type === "branch_summary") return;
+        if (e.type !== "message") continue;
+        const m = e.message as { role: string; isError?: boolean; toolName?: string; nestedCalls?: { calls?: Array<{ name?: string }> } };
+        if (m.role === "user") {
+          userCountInRun++;
+          if (userCountInRun > 1) return; // steering or followUp arrived mid-run
+        }
+        if (m.role === "toolResult" && m.isError) return;
+      }
       const turnSpan = branch.slice(turnUserIdx + 1, finalIndex);
       let hasToolWork = false;
       for (const e of turnSpan) {
@@ -357,21 +378,25 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
           hasToolWork = true;
           if (m.isError) return;
           const tn = m.toolName ?? "";
-          if (tn === "acm_travel" || tn === "acm_fold_after" || tn === "acm_pin" || tn === "new_context") return;
+          if (tn.startsWith("acm_") || tn === "new_context") return;
           const nested = m.nestedCalls?.calls ?? [];
-          if (nested.some((c) => c?.name === "acm_travel" || c?.name === "acm_fold_after" || c?.name === "acm_pin" || c?.name === "new_context")) return;
+          if (nested.some((c) => typeof c?.name === "string" && (c.name.startsWith("acm_") || c.name === "new_context"))) return;
         }
       }
       if (!hasToolWork) return;
-      const netSavedTokens = Math.ceil(estimateContextChars(turnSpan) / 4);
+      const autoSummary = "Auto-folded heavy completed turn (original tool trail preserved in archive; verified effects, active pages, and final reply retained).";
+      const departedEntries = branch.slice(turnUserIdx + 1, finalIndex + 1);
+      const precomputedEffects = queryCodemodeBlock(pi, "pi-codemode:query-effects-sync", { entries: departedEntries, value: null });
+      const precomputedPages = queryCodemodeBlock(pi, "pi-codemode:query-pages-sync", { entries: departedEntries, limit: 10, value: null });
+      const replacementChars = autoSummary.length + (precomputedEffects?.length ?? 0) + (precomputedPages?.length ?? 0) + 180;
+      const netSavedTokens = Math.ceil((estimateContextChars(turnSpan) - replacementChars) / 4);
       if (netSavedTokens < cfg.autoBreatheMinTokens) return;
       const turnUser = branch[turnUserIdx]!;
       const applied = commitFold(sm, {
         pi,
         targetId: turnUser.id, displayTarget: "turn", targetMode: "turn",
         fromOffPath: false, deferredFold: true, originId: finalEntry.id, ticketAnchorId: finalEntry.id,
-        summaryText: "Auto-folded heavy completed turn (original tool trail preserved in archive; verified effects, active pages, and final reply retained).",
-        departedEntries: branch.slice(turnUserIdx + 1, finalIndex + 1),
+        summaryText: autoSummary, departedEntries, precomputedEffects, precomputedPages,
         toolCallId: `auto-breathe:${finalEntry.id}`, currentUserTurnOpen: false,
       });
       if (applied.ok) sm.appendMessage(finalMsg);
@@ -400,8 +425,17 @@ function registerLifecycleHooks(pi: ExtensionAPI, pendingFolds: WeakMap<object, 
     });
     if (applied.ok) sm.appendMessage(finalMsg);
   });
-  const clear = (_e: unknown, ctx: ExtensionContext) => { pendingFolds.delete(ctx.sessionManager as object); pinnedTurns.delete(ctx.sessionManager as object); };
-  pi.on("agent_start", clear);
+  const clear = (_e: unknown, ctx: ExtensionContext) => { pendingFolds.delete(ctx.sessionManager as object); pinnedTurns.delete(ctx.sessionManager as object); runStartLen.delete(ctx.sessionManager as object); };
+  pi.on("agent_start", (_e, ctx) => {
+    pendingFolds.delete(ctx.sessionManager as object);
+    pinnedTurns.delete(ctx.sessionManager as object);
+    const b = ctx.sessionManager.getBranch();
+    // agent_start fires right after the triggering user message is appended, so include that user message in runSpan
+    let start = b.length;
+    const last = start > 0 ? b[start - 1] : undefined;
+    if (last && last.type === "message" && last.message.role === "user") start--;
+    runStartLen.set(ctx.sessionManager as object, start);
+  });
   pi.on("session_start", clear);
   pi.on("session_shutdown", clear);
 }
