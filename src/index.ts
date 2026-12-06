@@ -157,7 +157,7 @@ const GraftParams = Type.Object({
   to: Type.String({
     minLength: 1,
     description:
-      '"root" (clean slate after setup; drops prior turns and compactions), "before_current_turn", or a safe continuable node coordinate "L<n>".',
+      '"root" (setup only; drops prior turns/compactions), "before_current_turn", or safe "L<n>".',
   }),
   payload: Type.Union(
     [
@@ -165,7 +165,7 @@ const GraftParams = Type.Object({
       Type.Array(GraftBlockSchema, { minItems: 1 }),
     ],
     {
-      description: 'Plain summary string or ordered array of verbatim { ref } and synthesis { text, refs? } blocks.',
+      description: 'Summary string or ordered array of verbatim { ref } and synthesis { text, refs? } blocks.',
     },
   ),
   clearVm: Type.Optional(
