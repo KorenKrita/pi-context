@@ -156,7 +156,8 @@ const GraftBlockSchema = Type.Union([
 const GraftParams = Type.Object({
   to: Type.String({
     minLength: 1,
-    description: '"root", "before_current_turn", or a safe continuable node coordinate "L<n>".',
+    description:
+      '"root" (clean slate after setup; drops prior turns and compactions), "before_current_turn", or a safe continuable node coordinate "L<n>".',
   }),
   payload: Type.Union(
     [
