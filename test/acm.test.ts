@@ -1278,4 +1278,145 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const beforeCount = h.sentMessages.length;
     await h.emit("turn_end", { outcome: "completed", toolResults: [] }, { sessionManager: smLive, model: { contextWindow: 1_048_576 } });
     expect(h.sentMessages.length).toBe(beforeCount);
-  });});
+  });
+
+  test("14. No-op same-model model_change preserves telemetry & liveScale; graft budget applies calibration/overhead; acm_path preserves running job state/jobId", async () => {
+    const sm = createFakeSession("sess-noop-mc");
+    sm.append({ type: "model_change", provider: "local-openai", modelId: "gemini-4-neon" } as any);
+    sm.append({ type: "message", message: { role: "user", content: "start" } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "local-openai",
+        model: "gemini-4-neon",
+        content: [{ type: "text", text: "a".repeat(20_000) }],
+        usage: { input: 40_000, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 47_500 },
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "t1",
+        toolName: "codemode",
+        content: [{ type: "text", text: "b".repeat(40_000) }],
+        details: {
+          verifiedEffects: {
+            writes: [],
+            commands: [{ cmd: "long-server", state: "running", exitCode: null, jobId: "job-77" }],
+          },
+        },
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "local-openai",
+        model: "gemini-4-neon",
+        content: [{ type: "text", text: "c".repeat(20_000) }],
+        usage: { input: 62_500, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 70_000 },
+      },
+    } as any);
+    // Emit initial telemetry pulse baseline at 70k
+    sm.append({
+      type: "custom_message",
+      customType: ACM_TELEMETRY_CUSTOM_TYPE,
+      content: "[context: 70k]",
+      display: false,
+      details: { kind: "acm_telemetry", totalTokens: 70_000, totalSource: "actual", contextWindow: 1_048_576, deltaTokens: 70_000, turnsSinceBaseline: 2, redline: false },
+    } as any);
+    // Repeated no-op same-model model_change (as emitted by host wakeup) must NOT reset growth baseline or liveScale
+    sm.append({ type: "model_change", provider: "local-openai", modelId: "gemini-4-neon" } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "e".repeat(92_000) }] } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "local-openai",
+        model: "gemini-4-neon",
+        content: [{ type: "text", text: "step1" }],
+        usage: { input: 104_500, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 105_000 },
+      },
+    } as any);
+    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
+    sm.append({ type: "model_change", provider: "local-openai", modelId: "gemini-4-neon" } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t3", toolName: "codemode", content: [{ type: "text", text: "f".repeat(72_000) }] } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "local-openai",
+        model: "gemini-4-neon",
+        content: [{ type: "text", text: "step2" }],
+        usage: { input: 132_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 132_500 },
+      },
+    } as any);
+    const pulse = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
+    expect(pulse).not.toBeNull();
+    expect(pulse!.details.deltaTokens).toBe(62_500);
+    expect(pulse!.details.liveScale).toBe(1.52);
+
+    // Calibrated prepareGraft accounts for ~40k system/tools overhead + 1.5x liveScale
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const refused = prepareGraft(idx, sm.getBranch(), "root", "x".repeat(200_000), 120_000);
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.code).toBe("BUDGET_EXCEEDED");
+      expect(refused.message).toContain("system/tools");
+    }
+
+    // Genuine switch to a different model still isolates boundary
+    sm.append({ type: "model_change", provider: "local-claude", modelId: "claude-opus-5.5" } as any);
+    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
+
+    // acm_path preserves state & jobId on verifiedEffects.commands
+    const h = createHarness();
+    const pathRes = await h.tools.get("acm_path")!.execute("tc-eff", {}, undefined, undefined, { sessionManager: sm });
+    const items = (pathRes.structuredContent as { items: Array<{ effects?: { commands?: Array<{ cmd?: string; state?: string; jobId?: string }> } }> }).items;
+    const bgItem = items.find((it) => it.effects?.commands?.some((c) => c.jobId === "job-77"));
+    expect(bgItem).toBeDefined();
+    expect(bgItem!.effects!.commands![0]).toMatchObject({ cmd: "long-server", state: "running", exitCode: null, jobId: "job-77" });
+
+    // A4 regression: after grafting back to root whose setup model_change was A while live assistant runs on B,
+    // no-op model_change(B) preserves telemetry baseline/redline, whereas genuine switch back to A starts a fresh segment.
+    const smCross = createFakeSession("sess-cross-mc");
+    smCross.append({ type: "model_change", provider: "local-claude", modelId: "model-a" } as any);
+    smCross.append({ type: "branch_summary", fromId: "prev", summary: "grafted", details: { kind: "acm_graft", version: 1, preserveVm: true, target: "root", targetId: null, origin: null, blocks: [] }, fromHook: true } as any);
+    smCross.append({
+      type: "message",
+      message: { role: "assistant", provider: "local-openai", model: "model-b", content: [{ type: "text", text: "on B" }], usage: { input: 880_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_100 } },
+    } as any);
+    const bRed = evaluateTelemetryPulse(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000);
+    expect(bRed?.details.redline).toBe(true);
+    smCross.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: bRed!.text, display: false, details: bRed!.details } as any);
+    smCross.append({ type: "model_change", provider: "local-openai", modelId: "model-b" } as any);
+    smCross.append({
+      type: "message",
+      message: { role: "assistant", provider: "local-openai", model: "model-b", content: [{ type: "text", text: "still B" }], usage: { input: 880_200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_300 } },
+    } as any);
+    expect(evaluateTelemetryPulse(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000)).toBeNull();
+    smCross.append({ type: "model_change", provider: "local-claude", modelId: "model-a" } as any);
+    smCross.append({
+      type: "message",
+      message: { role: "assistant", provider: "local-claude", model: "model-a", content: [{ type: "text", text: "back to A" }], usage: { input: 880_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_100 } },
+    } as any);
+    expect(evaluateTelemetryPulse(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000)?.details.redline).toBe(true);
+
+    // A7 regression: excludeFromContext bashExecution (!!) before first usage must not reduce inferred overheadTokens in acm_graft
+    const smBash = createFakeSession("sess-excl-bash");
+    smBash.append({ type: "message", message: { role: "user", content: "check" } } as any);
+    smBash.append({ type: "message", message: { role: "bashExecution", command: "cat log", output: "L".repeat(8_000), excludeFromContext: true } } as any);
+    smBash.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "done" }], usage: { input: 3_000, cacheRead: 35_000, cacheWrite: 2_000, output: 100, totalTokens: 40_100 } },
+    } as any);
+    const bashIdx = buildSessionIndex(smBash.getEntries(), smBash.getSessionId(), smBash.getBranch());
+    const bashPrep = prepareGraft(bashIdx, smBash.getBranch(), "root", "x".repeat(400), 200_000);
+    expect(bashPrep.ok).toBe(true);
+    if (bashPrep.ok) {
+      expect(bashPrep.prepared.estimatedResultTokens).toBeGreaterThanOrEqual(40_000);
+    }
+  });
+});

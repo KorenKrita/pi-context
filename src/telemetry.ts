@@ -8,7 +8,138 @@ import {
   isContentBearingEntry,
   sliceEffectiveBranch,
   type AssistantUsageTokens,
+  type SessionIndex,
 } from "./coords.js";
+
+export interface BranchCalibration {
+  liveScale: number;
+  overheadTokens: number;
+  hasUsage: boolean;
+}
+
+function modelIdentityKey(entry: SessionEntry): string | null {
+  if (entry.type === "model_change") {
+    const raw = entry as { provider?: unknown; modelId?: unknown };
+    if (typeof raw.provider === "string" && raw.provider && typeof raw.modelId === "string" && raw.modelId) {
+      return `${raw.provider}\0${raw.modelId}`;
+    }
+    return "";
+  }
+  if (entry.type === "message" && entry.message.role === "assistant") {
+    const raw = entry.message as { provider?: unknown; model?: unknown };
+    if (typeof raw.provider === "string" && raw.provider && typeof raw.model === "string" && raw.model) {
+      return `${raw.provider}\0${raw.model}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns raw branch positions and the index of the latest true context/model boundary.
+ * No-op `model_change` entries repeating the already-active `(provider, modelId)` are ignored
+ * so host reconnects/wakeups never reset telemetry baselines or live calibration.
+ */
+function scanBranchBoundaries(branch: readonly SessionEntry[]): {
+  rawPos: Map<string, number>;
+  boundaryRawIdx: number;
+} {
+  const rawPos = new Map<string, number>();
+  let boundaryRawIdx = -1;
+  let activeModelKey: string | null = null;
+  for (let i = 0; i < branch.length; i++) {
+    const e = branch[i]!;
+    rawPos.set(e.id, i);
+    if (e.type === "compaction" || e.type === "branch_summary" || e.type === "context_edit") {
+      boundaryRawIdx = i;
+    } else if (e.type === "model_change") {
+      const key = modelIdentityKey(e);
+      if (key === "") {
+        boundaryRawIdx = i;
+        activeModelKey = null;
+      } else if (activeModelKey === null || key !== activeModelKey) {
+        activeModelKey = key;
+        boundaryRawIdx = i;
+      }
+    } else if (e.type === "message" && e.message.role === "assistant") {
+      const key = modelIdentityKey(e);
+      if (key) activeModelKey = key;
+    }
+  }
+  return { rawPos, boundaryRawIdx };
+}
+
+/**
+ * Derives live marginal token scale (`liveScale`) and static prompt/tools overhead (`overheadTokens`)
+ * from real provider-reported assistant `usage` on the active post-boundary segment.
+ */
+export function computeBranchCalibration(
+  index: SessionIndex,
+  branch: readonly SessionEntry[],
+): BranchCalibration {
+  if (branch.length === 0) return { liveScale: 1, overheadTokens: 0, hasUsage: false };
+  const active = sliceEffectiveBranch(branch);
+  const { rawPos, boundaryRawIdx } = scanBranchBoundaries(branch);
+
+  let firstSegUsageIdx = -1;
+  let firstSegUsage: AssistantUsageTokens | null = null;
+  let lastSegUsageIdx = -1;
+  let lastSegUsage: AssistantUsageTokens | null = null;
+  let lastSegUsageRawIdx = -1;
+  const items: number[] = [];
+
+  for (let i = 0; i < active.length; i++) {
+    const e = active[i]!;
+    if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
+    if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
+    if (
+      e.type === "message" &&
+      (e.message as { role?: unknown; excludeFromContext?: unknown }).role === "bashExecution" &&
+      (e.message as { excludeFromContext?: unknown }).excludeFromContext === true
+    ) {
+      continue;
+    }
+
+    const pos = rawPos.get(e.id) ?? -1;
+    const tok = estimateEntryTokens(e, index);
+    const itemIdx = items.length;
+    items.push(tok);
+
+    if (e.type === "message" && e.message.role === "assistant") {
+      const u = extractAssistantUsageTokens(e);
+      if (u && pos > boundaryRawIdx) {
+        if (firstSegUsageIdx < 0) {
+          firstSegUsageIdx = itemIdx;
+          firstSegUsage = u;
+        }
+        if (pos > lastSegUsageRawIdx) {
+          lastSegUsageIdx = itemIdx;
+          lastSegUsage = u;
+          lastSegUsageRawIdx = pos;
+        }
+      }
+    }
+  }
+
+  let liveScale = 1;
+  if (firstSegUsageIdx >= 0 && lastSegUsageIdx > firstSegUsageIdx && firstSegUsage && lastSegUsage) {
+    const realDelta = lastSegUsage.totalTokens - firstSegUsage.inputTokens;
+    let estDelta = 0;
+    for (let i = firstSegUsageIdx; i <= lastSegUsageIdx; i++) estDelta += items[i]!;
+    if (realDelta > 0 && estDelta >= 4_000) {
+      liveScale = Math.min(3, Math.max(0.5, realDelta / estDelta));
+    }
+  }
+
+  let estBeforeFirst = 0;
+  if (firstSegUsageIdx > 0) {
+    for (let i = 0; i < firstSegUsageIdx; i++) estBeforeFirst += items[i]!;
+  }
+  const overheadTokens = firstSegUsage
+    ? Math.max(0, Math.round(firstSegUsage.inputTokens - estBeforeFirst * liveScale))
+    : 0;
+
+  return { liveScale, overheadTokens, hasUsage: firstSegUsage !== null };
+}
 
 export const ACM_TELEMETRY_CUSTOM_TYPE = "acm:telemetry";
 
@@ -65,15 +196,7 @@ export function evaluateTelemetryPulse(
 
   const index = buildSessionIndex(allEntries, sessionId, branch);
   const active = sliceEffectiveBranch(branch);
-  const rawPos = new Map<string, number>();
-  let boundaryRawIdx = -1;
-  for (let i = 0; i < branch.length; i++) {
-    const e = branch[i]!;
-    rawPos.set(e.id, i);
-    if (e.type === "compaction" || e.type === "branch_summary" || e.type === "context_edit" || e.type === "model_change") {
-      boundaryRawIdx = i;
-    }
-  }
+  const { rawPos, boundaryRawIdx } = scanBranchBoundaries(branch);
 
   let baselineRawIdx = boundaryRawIdx;
   let baselineTokens = 0;

@@ -9,7 +9,7 @@ export interface DurableRef {
 
 export interface NodeEffectSummary {
   writes?: Array<{ path: string; op?: string }>;
-  commands?: Array<{ command?: string; cmd?: string; exitCode?: number | null; errTail?: string }>;
+  commands?: Array<{ command?: string; cmd?: string; state?: string; exitCode?: number | null; jobId?: string; errTail?: string }>;
 }
 
 export interface SessionIndex {
@@ -408,7 +408,7 @@ export function extractNodeEffects(entry: SessionEntry): NodeEffectSummary | und
   const ve = details?.verifiedEffects as
     | {
         writes?: Array<{ path?: string; op?: string }>;
-        commands?: Array<{ command?: string; cmd?: string; exitCode?: number | null; errTail?: string }>;
+        commands?: Array<{ command?: string; cmd?: string; state?: string; exitCode?: number | null; jobId?: string; errTail?: string }>;
       }
     | undefined;
   if (!ve || typeof ve !== "object") return undefined;
@@ -421,7 +421,9 @@ export function extractNodeEffects(entry: SessionEntry): NodeEffectSummary | und
     ? ve.commands.map((c) => ({
         ...(typeof c.command === "string" ? { command: c.command } : {}),
         ...(typeof c.cmd === "string" ? { cmd: c.cmd } : {}),
+        ...(typeof c.state === "string" && c.state ? { state: c.state } : {}),
         ...(c.exitCode !== undefined ? { exitCode: c.exitCode } : {}),
+        ...(typeof c.jobId === "string" && c.jobId ? { jobId: c.jobId } : {}),
         ...(typeof c.errTail === "string" && c.errTail ? { errTail: c.errTail } : {}),
       }))
     : [];

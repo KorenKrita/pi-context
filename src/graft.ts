@@ -23,7 +23,7 @@ import {
   type SessionIndex,
 } from "./coords.js";
 import { ACM_GRAFT_MARKER } from "./guidance.js";
-import { ACM_TELEMETRY_CUSTOM_TYPE } from "./telemetry.js";
+import { ACM_TELEMETRY_CUSTOM_TYPE, computeBranchCalibration } from "./telemetry.js";
 
 export type RawGraftPayloadItem =
   | { ref: string }
@@ -294,26 +294,30 @@ export function prepareGraft(
     };
   }
 
-  // Budget pre-check: ensure effective target ancestry + expanded graft payload fits safe input budget
+  // Budget pre-check: ensure system/tools overhead + calibrated target ancestry + expanded graft payload fits safe input budget
   const targetAncestry = sliceEffectiveBranch(getPathToEntry(index.byId, targetId));
-  let targetTokens = 0;
+  let targetRawTokens = 0;
   for (const e of targetAncestry) {
-    if (index.hiddenIds.has(e.id)) continue;
-    targetTokens += estimateEntryTokens(e, index);
+    if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
+    if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
+    targetRawTokens += estimateEntryTokens(e, index);
   }
-  let payloadTokens = 80; // framing overhead
+  let payloadRawTokens = 80; // framing overhead
   for (const b of blocks) {
     if (b.kind === "synthesis") {
-      payloadTokens += estimateTextTokens(b.text) + 16;
+      payloadRawTokens += estimateTextTokens(b.text) + 16;
     } else {
       const entry = index.byId.get(b.ref.entryId);
       if (entry) {
-        payloadTokens += estimateEntryTokens(entry, index);
+        payloadRawTokens += estimateEntryTokens(entry, index);
       }
-      payloadTokens += 24;
+      payloadRawTokens += 24;
     }
   }
-  const estimatedResultTokens = targetTokens + payloadTokens;
+  const cal = computeBranchCalibration(index, activeBranch);
+  const targetTokens = Math.round(targetRawTokens * cal.liveScale);
+  const payloadTokens = Math.round(payloadRawTokens * cal.liveScale);
+  const estimatedResultTokens = cal.overheadTokens + targetTokens + payloadTokens;
   const projectedBudgetLimit =
     typeof contextWindowTokens === "number" && contextWindowTokens > 0
       ? Math.floor(contextWindowTokens * BUDGET_GUARD_RATIO)
@@ -324,10 +328,11 @@ export function prepareGraft(
       targetDisplay === "root"
         ? "Summarize large verbatim { ref } blocks into compact { text, refs } blocks."
         : 'Trim or summarize verbatim { ref } blocks into { text, refs }, or graft to an earlier node / "root".';
+    const overheadPart = cal.overheadTokens > 0 ? `system/tools ~${cal.overheadTokens.toLocaleString()} + ` : "";
     return {
       ok: false,
       code: "BUDGET_EXCEEDED",
-      message: `Refused graft: projected context (~${estimatedResultTokens.toLocaleString()} tokens: target ancestry ~${targetTokens.toLocaleString()} + payload ~${payloadTokens.toLocaleString()}) exceeds safe limit (~${projectedBudgetLimit.toLocaleString()} tokens). ${remedy}`,
+      message: `Refused graft: projected context (~${estimatedResultTokens.toLocaleString()} tokens: ${overheadPart}target ancestry ~${targetTokens.toLocaleString()} + payload ~${payloadTokens.toLocaleString()}) exceeds safe limit (~${projectedBudgetLimit.toLocaleString()} tokens). ${remedy}`,
     };
   }
 
