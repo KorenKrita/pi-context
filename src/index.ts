@@ -165,7 +165,7 @@ const GraftParams = Type.Object({
       Type.Array(GraftBlockSchema, { minItems: 1 }),
     ],
     {
-      description: 'Summary string or ordered array of verbatim { ref } and synthesis { text, refs? } blocks.',
+      description: 'Summary string or ordered array of verbatim { ref } and synthesis { text, optional refs } blocks.',
     },
   ),
   clearVm: Type.Optional(
