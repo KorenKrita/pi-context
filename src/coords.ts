@@ -460,23 +460,60 @@ export function extractNodePageIds(entry: SessionEntry): string[] {
   return [...ids];
 }
 
-function estimateToolCallArgsChars(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): number {
+const CJK_CHAR_RE = /[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/g;
+
+/**
+ * CJK-aware token heuristic (~0.7 tokens per CJK/full-width char, ~0.25 per ASCII/code char).
+ * Pure ASCII remains identical to `Math.ceil(text.length / 4)`.
+ */
+export function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  const cjk = text.match(CJK_CHAR_RE)?.length ?? 0;
+  if (cjk === 0) return Math.ceil(text.length / 4);
+  const other = text.length - cjk;
+  return Math.ceil(cjk * 0.7 + other * 0.25);
+}
+
+function estimateAssistantExtrasTokens(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): number {
   if (replacements?.has(entry.id)) return 0;
   if (entry.type !== "message" || entry.message.role !== "assistant" || !Array.isArray(entry.message.content)) {
     return 0;
   }
-  let chars = 0;
+  let tokens = 0;
   for (const part of entry.message.content) {
     if (part && typeof part === "object" && (part as { type?: unknown }).type === "toolCall") {
       const args = (part as { arguments?: unknown }).arguments;
       if (args !== undefined) {
         try {
-          chars += JSON.stringify(args).length;
+          tokens += estimateTextTokens(JSON.stringify(args));
         } catch {}
       }
     }
   }
-  return chars;
+  return tokens;
+}
+
+export interface AssistantUsageTokens {
+  inputTokens: number;
+  totalTokens: number;
+}
+
+/** Extracts real provider-reported token usage from a completed assistant entry, if present. */
+export function extractAssistantUsageTokens(entry: SessionEntry): AssistantUsageTokens | null {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return null;
+  const msg = entry.message as {
+    stopReason?: unknown;
+    usage?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; totalTokens?: unknown };
+  };
+  if (msg.stopReason === "error" || msg.stopReason === "aborted") return null;
+  const u = msg.usage;
+  if (!u || typeof u !== "object") return null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+  const inputTokens = num(u.input) + num(u.cacheRead) + num(u.cacheWrite);
+  const summed = inputTokens + num(u.output);
+  const totalTokens = num(u.totalTokens) || summed;
+  if (totalTokens <= 0) return null;
+  return { inputTokens: inputTokens || totalTokens, totalTokens };
 }
 
 export function estimateEntryTokens(
@@ -500,7 +537,7 @@ export function estimateEntryTokens(
       let tokens = 80;
       for (const b of d.blocks) {
         if (b.kind === "synthesis" && typeof b.text === "string") {
-          tokens += Math.ceil(b.text.length / 4) + 16;
+          tokens += estimateTextTokens(b.text) + 16;
         } else if (b.kind === "verbatim" && b.ref) {
           if (b.ref.sessionId === index.sessionId && !index.hiddenIds.has(b.ref.entryId)) {
             const src = index.byId.get(b.ref.entryId);
@@ -514,9 +551,9 @@ export function estimateEntryTokens(
   }
 
   const text = extractNodeText(entry, replacements);
-  const argsChars = estimateToolCallArgsChars(entry, replacements);
+  const extrasTokens = estimateAssistantExtrasTokens(entry, replacements);
   const images = extractNodeImages(entry, replacements);
-  return Math.ceil((text.length + argsChars) / 4) + images.length * 1600;
+  return estimateTextTokens(text) + extrasTokens + images.length * 1600;
 }
 
 export function makeDurableRef(index: SessionIndex, entryId: string): DurableRef | null {

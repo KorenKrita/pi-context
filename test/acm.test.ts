@@ -1190,4 +1190,92 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const lblTree = await pi.tools.get("acm_tree")!.execute("tc-lt", {}, undefined, undefined, { sessionManager: smLbl });
     const treeTok = (lblTree.structuredContent as { branches: Array<{ estimatedTokens: number }> }).branches[0]!.estimatedTokens;
     expect(lblPulse?.details.totalTokens).toBe(treeTok);
+  });
+  test("13. Telemetry uses real provider usage + liveScale calibration, isolates compaction/edit/model boundaries, and fires accurate 88% redline", async () => {
+    // Turn 1 with 60k static system prompt overhead must not false-fire a 60k growth pulse
+    const sm = createFakeSession("sess-real-cal");
+    sm.append({ type: "message", message: { role: "user", content: "你好，帮我查一下这个问题" } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "好的，我来查。" }],
+        usage: { input: 60_500, output: 300, cacheRead: 0, cacheWrite: 0, totalTokens: 60_800 },
+      },
+    } as any);
+    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
+
+    // Real provider usage reaching 88% (923.5k) fires redline even when raw char estimate is much lower
+    const bigToolEntry = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "c1", toolName: "codemode", content: [{ type: "text", text: "中文日志结果".repeat(4000) }] },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "分析完成" }],
+        usage: { input: 3_000, output: 500, cacheRead: 920_000, cacheWrite: 0, totalTokens: 923_500 },
+      },
+    } as any);
+    const pRed = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
+    expect(pRed).not.toBeNull();
+    expect(pRed!.details.redline).toBe(true);
+    expect(pRed!.details.totalSource).toBe("actual");
+    expect(pRed!.details.totalTokens).toBe(923_500);
+    expect(pRed!.text).toContain("924k / 1049k (88%)");
+
+    // Persist pulse -> +10k stays silent, +62k fires exact real delta
+    sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: pRed!.text, display: false, details: pRed!.details } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "s1" }], usage: { input: 933_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 933_500 } },
+    } as any);
+    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "s2" }], usage: { input: 985_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 985_500 } },
+    } as any);
+    const pNext = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
+    expect(pNext!.details.redline).toBe(false);
+    expect(pNext!.details.deltaTokens).toBe(62_000);
+
+    // Compaction keeping pre-compaction entries must not leak stale 985k usage; context_edit(null) resets boundary & excludes target
+    sm.append({ type: "compaction", summary: "compacted summary", firstKeptEntryId: bigToolEntry.id, tokensBefore: 985_500 } as any);
+    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
+    sm.append({ type: "context_edit", targetId: bigToolEntry.id, replacement: null } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode", content: [{ type: "text", text: "x".repeat(250_000) }] } } as any);
+    const pPostEdit = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
+    expect(pPostEdit!.details.totalSource).toBe("estimated");
+    expect(pPostEdit!.details.totalTokens).toBeLessThan(65_000);
+
+    // Live marginal scale (1.5x) via turn_end scales trailing toolResult and avoids fake growth when absorbed on next turn
+    const h = createHarness();
+    const smLive = createFakeSession("sess-live-scale");
+    smLive.append({ type: "message", message: { role: "user", content: "start" } } as any);
+    smLive.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "a".repeat(20_000) }], usage: { input: 60_000, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 67_500 } },
+    } as any);
+    smLive.append({ type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "text", text: "b".repeat(40_000) }] } } as any);
+    smLive.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "c".repeat(20_000) }], usage: { input: 82_500, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 90_000 } },
+    } as any);
+    smLive.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "d".repeat(160_000) }] } } as any);
+    await h.emit("turn_end", { outcome: "completed", toolResults: [] }, { sessionManager: smLive, model: { contextWindow: 1_048_576 } });
+    const sent = h.sentMessages.find((m) => m.msg.customType === ACM_TELEMETRY_CUSTOM_TYPE)?.msg;
+    expect(sent).toBeDefined();
+    expect(sent.details.totalSource).toBe("projected");
+    expect(sent.details.liveScale).toBe(1.5);
+    expect(sent.details.totalTokens).toBe(150_000);
+
+    smLive.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: sent.content, display: false, details: sent.details } as any);
+    smLive.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 230_000, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 230_001 } },
+    } as any);
+    const beforeCount = h.sentMessages.length;
+    await h.emit("turn_end", { outcome: "completed", toolResults: [] }, { sessionManager: smLive, model: { contextWindow: 1_048_576 } });
+    expect(h.sentMessages.length).toBe(beforeCount);
   });});

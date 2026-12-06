@@ -2,10 +2,12 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   buildSessionIndex,
   estimateEntryTokens,
+  extractAssistantUsageTokens,
   findNearestSafeEntry,
   formatLine,
   isContentBearingEntry,
   sliceEffectiveBranch,
+  type AssistantUsageTokens,
 } from "./coords.js";
 
 export const ACM_TELEMETRY_CUSTOM_TYPE = "acm:telemetry";
@@ -27,6 +29,8 @@ export const DEFAULT_TELEMETRY_CONFIG: TelemetryConfig = {
 export interface TelemetryDetails {
   kind: "acm_telemetry";
   totalTokens: number;
+  totalSource?: "actual" | "projected" | "estimated";
+  liveScale?: number;
   contextWindow: number;
   deltaTokens: number;
   turnsSinceBaseline: number;
@@ -46,9 +50,9 @@ function fmtK(tokens: number): string {
 
 /**
  * Evaluates whether the active branch should emit a sparse objective telemetry pulse
- * or a single physical redline warning. Stateless across restarts: reads the last
- * baseline directly from the active branch's most recent `acm:telemetry`, `branch_summary`,
- * or `compaction` entry.
+ * or a single physical redline warning. Uses real provider-reported assistant `usage`
+ * on the active post-boundary segment plus live-calibrated trailing tokens so totals,
+ * deltas, and the 88% redline stay aligned with the model's true context window.
  */
 export function evaluateTelemetryPulse(
   branch: readonly SessionEntry[],
@@ -61,43 +65,69 @@ export function evaluateTelemetryPulse(
 
   const index = buildSessionIndex(allEntries, sessionId, branch);
   const active = sliceEffectiveBranch(branch);
+  const rawPos = new Map<string, number>();
+  let boundaryRawIdx = -1;
+  for (let i = 0; i < branch.length; i++) {
+    const e = branch[i]!;
+    rawPos.set(e.id, i);
+    if (e.type === "compaction" || e.type === "branch_summary" || e.type === "context_edit" || e.type === "model_change") {
+      boundaryRawIdx = i;
+    }
+  }
 
-  let baselineIndex = -1;
+  let baselineRawIdx = boundaryRawIdx;
   let baselineTokens = 0;
+  let baselineFromTelemetry = false;
+  let baselineSource: "actual" | "projected" | "estimated" | "legacy" = "legacy";
   let redlineEmittedSinceBoundary = false;
 
-  for (let i = active.length - 1; i >= 0; i--) {
-    const e = active[i]!;
-    if (e.type === "branch_summary" || e.type === "compaction") {
-      if (baselineIndex < 0) baselineIndex = i;
-      break;
-    }
+  for (let i = branch.length - 1; i > boundaryRawIdx; i--) {
+    const e = branch[i]!;
     if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) {
       const det = e.details as Partial<TelemetryDetails> | undefined;
       if (det?.redline === true) redlineEmittedSinceBoundary = true;
-      if (baselineIndex < 0) {
-        baselineIndex = i;
+      if (!baselineFromTelemetry) {
+        baselineRawIdx = i;
+        baselineFromTelemetry = true;
         baselineTokens = typeof det?.totalTokens === "number" ? det.totalTokens : 0;
+        baselineSource =
+          det?.totalSource === "actual" || det?.totalSource === "projected" || det?.totalSource === "estimated"
+            ? det.totalSource
+            : "legacy";
       }
     }
   }
 
-  let totalTokens = 0;
+  // Single pass over effective content entries: estimate once, collect usage anchors & role breakdown
+  let estimatedTotal = 0;
   let toolTokens = 0;
   let userTokens = 0;
   let assistantTokens = 0;
   let turnsSinceBaseline = 0;
   let tokensAtBoundary = 0;
 
+  let firstSegUsageIdx = -1;
+  let firstSegUsage: AssistantUsageTokens | null = null;
+  let lastSegUsageIdx = -1;
+  let lastSegUsage: AssistantUsageTokens | null = null;
+  let lastSegUsageRawIdx = -1;
+
+  let firstUsageAfterBaselineRawIdx = -1;
+  let firstUsageAfterBaselineInput = 0;
+
+  const items: Array<{ pos: number; tok: number }> = [];
+
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
-    if (index.hiddenIds.has(e.id)) continue;
-    if (!isContentBearingEntry(e)) continue;
+    if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
     if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
 
+    const pos = rawPos.get(e.id) ?? -1;
     const tok = estimateEntryTokens(e, index);
-    totalTokens += tok;
-    if (i <= baselineIndex) tokensAtBoundary += tok;
+    const itemIdx = items.length;
+    items.push({ pos, tok });
+    estimatedTotal += tok;
+    if (pos <= baselineRawIdx) tokensAtBoundary += tok;
 
     if (e.type === "message") {
       const role = (e.message as { role?: string }).role;
@@ -107,13 +137,74 @@ export function evaluateTelemetryPulse(
         userTokens += tok;
       } else if (role === "assistant") {
         assistantTokens += tok;
-        if (i > baselineIndex) turnsSinceBaseline++;
+        if (pos > baselineRawIdx) turnsSinceBaseline++;
+        const u = extractAssistantUsageTokens(e);
+        if (u && pos > boundaryRawIdx) {
+          if (firstSegUsageIdx < 0) {
+            firstSegUsageIdx = itemIdx;
+            firstSegUsage = u;
+          }
+          if (pos > lastSegUsageRawIdx) {
+            lastSegUsageIdx = itemIdx;
+            lastSegUsage = u;
+            lastSegUsageRawIdx = pos;
+          }
+          if (pos > baselineRawIdx && firstUsageAfterBaselineRawIdx < 0) {
+            firstUsageAfterBaselineRawIdx = pos;
+            firstUsageAfterBaselineInput = u.inputTokens;
+          }
+        }
       }
     }
   }
 
-  const effectiveBaseline = baselineTokens > 0 ? baselineTokens : tokensAtBoundary;
-  const deltaTokens = Math.max(0, totalTokens - effectiveBaseline);
+  // Live marginal calibration ratio from real API growth vs estimated content growth in this segment
+  let liveScale = 1;
+  if (firstSegUsageIdx >= 0 && lastSegUsageIdx > firstSegUsageIdx && firstSegUsage && lastSegUsage) {
+    const realDelta = lastSegUsage.totalTokens - firstSegUsage.inputTokens;
+    let estDelta = 0;
+    for (let i = firstSegUsageIdx; i <= lastSegUsageIdx; i++) estDelta += items[i]!.tok;
+    if (realDelta > 0 && estDelta >= 4_000) {
+      liveScale = Math.min(3, Math.max(0.5, realDelta / estDelta));
+    }
+  }
+
+  let trailingAfterLastUsage = 0;
+  let estimatedUncoveredAfterBaseline = 0;
+  for (const { pos, tok } of items) {
+    if (lastSegUsageRawIdx >= 0 && pos > lastSegUsageRawIdx) trailingAfterLastUsage += tok;
+    if (pos > baselineRawIdx && (firstUsageAfterBaselineRawIdx < 0 || pos < firstUsageAfterBaselineRawIdx)) {
+      estimatedUncoveredAfterBaseline += tok;
+    }
+  }
+
+  const hasBranchUsage = lastSegUsage !== null;
+  const totalTokens =
+    lastSegUsage !== null
+      ? Math.round(lastSegUsage.totalTokens + trailingAfterLastUsage * liveScale)
+      : Math.round(estimatedTotal * liveScale);
+  const totalSource: "actual" | "projected" | "estimated" = hasBranchUsage
+    ? trailingAfterLastUsage === 0
+      ? "actual"
+      : "projected"
+    : "estimated";
+
+  let deltaTokens: number;
+  if (hasBranchUsage) {
+    if (baselineFromTelemetry && baselineSource === "actual" && baselineTokens > 0) {
+      deltaTokens = Math.max(0, totalTokens - baselineTokens);
+    } else {
+      const actualGrowth = firstUsageAfterBaselineInput > 0 ? Math.max(0, totalTokens - firstUsageAfterBaselineInput) : 0;
+      deltaTokens = actualGrowth + Math.round(estimatedUncoveredAfterBaseline * liveScale);
+    }
+  } else {
+    const effectiveBaseline =
+      baselineFromTelemetry && baselineSource === "estimated" && baselineTokens > 0
+        ? baselineTokens
+        : Math.round(tokensAtBoundary * liveScale);
+    deltaTokens = Math.max(0, totalTokens - effectiveBaseline);
+  }
+
   const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
   const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
 
@@ -144,6 +235,8 @@ export function evaluateTelemetryPulse(
     details: {
       kind: "acm_telemetry",
       totalTokens,
+      totalSource,
+      liveScale: Number(liveScale.toFixed(2)),
       contextWindow,
       deltaTokens,
       turnsSinceBaseline,

@@ -6,6 +6,7 @@ import {
   cleanText,
   entryRole,
   estimateEntryTokens,
+  estimateTextTokens,
   extractNodeContentBlocks,
   extractNodePageIds,
   formatLine,
@@ -303,7 +304,7 @@ export function prepareGraft(
   let payloadTokens = 80; // framing overhead
   for (const b of blocks) {
     if (b.kind === "synthesis") {
-      payloadTokens += Math.ceil(b.text.length / 4) + 16;
+      payloadTokens += estimateTextTokens(b.text) + 16;
     } else {
       const entry = index.byId.get(b.ref.entryId);
       if (entry) {
