@@ -133,8 +133,8 @@ export function evaluateTelemetryPulse(
   const safeLeaf = safeLeafLine !== undefined ? formatLine(safeLeafLine) : undefined;
   const leafSegment = safeLeaf ? ` · leaf ${safeLeaf}` : "";
 
-  const turnLabel = turnsSinceBaseline === 1 ? "1 turn" : `${turnsSinceBaseline} turns`;
-  const baseLine = `[context: ${fmtK(totalTokens)} / ${fmtK(contextWindow)} (${pct}%) · +${fmtK(deltaTokens)} in ${turnLabel} · tool ${toolPct}% / user ${userPct}% / assistant ${asstPct}%${leafSegment}]`;
+  const stepLabel = turnsSinceBaseline === 1 ? "1 step" : `${turnsSinceBaseline} steps`;
+  const baseLine = `[context: ${fmtK(totalTokens)} / ${fmtK(contextWindow)} (${pct}%) · +${fmtK(deltaTokens)} in ${stepLabel} · tool ${toolPct}% / user ${userPct}% / assistant ${asstPct}%${leafSegment}]`;
   const text = hitRedline
     ? `${baseLine} — approaching model context limit; call acm.graft(...) to stay within the model window.`
     : baseLine;
