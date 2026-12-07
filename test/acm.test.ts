@@ -1620,5 +1620,99 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(compView!).toContain("L3..L4");
     expect(compView!).not.toMatch(/L3\.\.L[1-9]\d/);
     expect(compView!).toContain("2 calls");
+
+    // 8. Debt fixes (R1-A11/A27 & R2-A8): prepareGraft skips excludeFromContext bashExecution in target ancestry budget,
+    //    and verbatim graft refs to redacted acm:telemetry pulses project as missing/redacted instead of leaking hidden previews.
+    const smExcl = createFakeSession("sess-excl-budget");
+    smExcl.append({ type: "message", message: { role: "user", content: "keep" } } as any); // L2
+    const exclTarget = smExcl.append({
+      type: "message",
+      message: { role: "bashExecution", command: "cat huge.log", output: "H".repeat(80_000), excludeFromContext: true },
+    } as any); // L3 (~20k excluded)
+    smExcl.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } } as any); // L4
+    const exclIdx = buildSessionIndex(smExcl.getEntries(), smExcl.getSessionId(), smExcl.getBranch());
+    const exclPrep = prepareGraft(exclIdx, smExcl.getBranch(), `L${exclIdx.lineById.get(exclTarget.id)}`, "short", 10_000);
+    expect(exclPrep.ok).toBe(true);
+    if (exclPrep.ok) {
+      expect(exclPrep.prepared.estimatedResultTokens).toBeLessThan(1_000);
+    }
+
+    // Verbatim graft referencing a telemetry pulse whose source user entry was later redacted -> must not leak preview text
+    const smRedGraft = createFakeSession("sess-red-graft-pulse");
+    const secretNode = smRedGraft.append({ type: "message", message: { role: "user", content: "TOP-SECRET-PREVIEW-88" } } as any); // L2
+    smRedGraft.append({ type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "text", text: "z".repeat(100_000) }] } } as any); // L3
+    const pLeak = evaluateTelemetryPulse(smRedGraft.getBranch(), smRedGraft.getEntries(), smRedGraft.getSessionId(), 100_000)!;
+    const pEntry = smRedGraft.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: pLeak.text, display: false, details: pLeak.details } as any); // L4
+    const pLine = `L${buildSessionIndex(smRedGraft.getEntries(), smRedGraft.getSessionId(), smRedGraft.getBranch()).lineById.get(pEntry.id)}`;
+    const preIdx = buildSessionIndex(smRedGraft.getEntries(), smRedGraft.getSessionId(), smRedGraft.getBranch());
+    const graftPrep = prepareGraft(preIdx, smRedGraft.getBranch(), "root", [{ ref: pLine }], 200_000);
+    expect(graftPrep.ok).toBe(true);
+    if (graftPrep.ok) {
+      const graftSummary = smRedGraft.append({
+        type: "branch_summary",
+        fromId: pEntry.id,
+        summary: "<!-- ACM-GRAFT:v1 -->\nref",
+        fromHook: true,
+        details: {
+          kind: "acm_graft",
+          version: 1,
+          preserveVm: true,
+          target: "root",
+          targetId: null,
+          origin: null,
+          blocks: graftPrep.prepared.blocks,
+        },
+      } as any);
+      smRedGraft.append({ type: "context_edit", targetId: secretNode.id, replacement: null } as any);
+      const proj = projectAcmContext(
+        [{ role: "branchSummary", summary: graftSummary.summary, fromId: pEntry.id, timestamp: new Date(graftSummary.timestamp).getTime() } as any],
+        smRedGraft.getBranch(),
+        smRedGraft.getEntries(),
+        smRedGraft.getSessionId(),
+      );
+      const rendered = JSON.stringify(proj);
+      expect(rendered).not.toContain("TOP-SECRET-PREVIEW-88");
+      expect(rendered).toContain("missing ref");
+      // Public acm_graft tool rejects fresh verbatim ref to redacted pulse and leaves branch unchanged after turn_end
+      const hPub = createHarness();
+      const graftTool = hPub.tools.get("acm_graft")!;
+      const beforeLeaf = smRedGraft.getLeafId();
+      const beforeBranchSummaries = smRedGraft.getEntries().filter((e) => e.type === "branch_summary").length;
+      const batchEntry = smRedGraft.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-red-verb", name: "acm_graft", arguments: { to: "root", payload: [{ ref: pLine }] } }] },
+      } as any);
+      const pubVerbatim = await graftTool.execute("tc-red-verb", { to: "root", payload: [{ ref: pLine }] }, undefined, undefined, {
+        sessionManager: smRedGraft,
+        model: { contextWindow: 200_000 },
+      });
+      expect(pubVerbatim.isError).toBe(true);
+      expect((pubVerbatim.details as { code?: string }).code).toBe("REF_NOT_FOUND");
+      await hPub.emit(
+        "turn_end",
+        { outcome: "completed", messageEntryId: batchEntry.id, toolResults: [{ isError: true }] },
+        { sessionManager: smRedGraft, model: { contextWindow: 200_000 } },
+      );
+      expect(smRedGraft.getEntries().filter((e) => e.type === "branch_summary").length).toBe(beforeBranchSummaries);
+      expect(smRedGraft.getBranch().some((e) => e.id === beforeLeaf)).toBe(true);
+
+      // Synthesis provenance ref to the same visible pulse is still staged via public acm_graft
+      const batchSyn = smRedGraft.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-red-syn", name: "acm_graft", arguments: { to: "root", payload: [{ text: "settled", refs: [pLine] }] } }] },
+      } as any);
+      const pubSynthesis = await graftTool.execute("tc-red-syn", { to: "root", payload: [{ text: "settled", refs: [pLine] }] }, undefined, undefined, {
+        sessionManager: smRedGraft,
+        model: { contextWindow: 200_000 },
+      });
+      expect(pubSynthesis.isError).toBeFalsy();
+      expect((pubSynthesis.details as { status?: string }).status).toBe("staged");
+      await hPub.emit(
+        "turn_end",
+        { outcome: "completed", messageEntryId: batchSyn.id, toolResults: [{ isError: false }] },
+        { sessionManager: smRedGraft, model: { contextWindow: 200_000 } },
+      );
+      expect(smRedGraft.getEntries().filter((e) => e.type === "branch_summary").length).toBe(beforeBranchSummaries + 1);
+    }
   });
 });

@@ -23,7 +23,12 @@ import {
   type SessionIndex,
 } from "./coords.js";
 import { ACM_GRAFT_MARKER } from "./guidance.js";
-import { ACM_TELEMETRY_CUSTOM_TYPE, computeBranchCalibration } from "./telemetry.js";
+import {
+  ACM_TELEMETRY_CUSTOM_TYPE,
+  computeBranchCalibration,
+  isExcludedBashExecution,
+  isRedactedTelemetryEntry,
+} from "./telemetry.js";
 
 export type RawGraftPayloadItem =
   | { ref: string }
@@ -250,6 +255,14 @@ export function prepareGraft(
             message: `Payload block #${i} ref ${rLine ? formatLine(rLine) : resolved.entryId} is metadata (${entry.type}), not a content message.`,
           };
         }
+        if (isRedactedTelemetryEntry(entry, index)) {
+          const rLine = index.lineById.get(resolved.entryId);
+          return {
+            ok: false,
+            code: "REF_NOT_FOUND",
+            message: `Payload block #${i} ref ${rLine ? formatLine(rLine) : resolved.entryId} references a redacted telemetry pulse.`,
+          };
+        }
         const durable = makeDurableRef(index, resolved.entryId)!;
         blocks.push({ kind: "verbatim", ref: durable });
       } else if (hasText) {
@@ -300,6 +313,7 @@ export function prepareGraft(
   for (const e of targetAncestry) {
     if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
     if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
+    if (isExcludedBashExecution(e)) continue;
     targetRawTokens += estimateEntryTokens(e, index);
   }
   let payloadRawTokens = 80; // framing overhead
@@ -437,7 +451,7 @@ function appendProjectedBlocks(
     if (block.kind === "verbatim") {
       const resolvedLine = resolveDurableRefLine(block.ref, index);
       const entry = resolvedLine ? index.byId.get(block.ref.entryId) : undefined;
-      if (!resolvedLine || !entry) {
+      if (!resolvedLine || !entry || isRedactedTelemetryEntry(entry, index)) {
         content.push({
           type: "text",
           text: `[missing ref · ${formatLine(block.ref.line)}: source node unavailable in this session or redacted]`,

@@ -40,6 +40,7 @@ import {
   buildTurnViewport,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateTelemetryPulse,
+  isRedactedTelemetryEntry,
   type TelemetryConfig,
 } from "./telemetry.js";
 
@@ -811,31 +812,11 @@ function filterRedactedTelemetryMessages(
 
   const redactedByTimestamp = new Set<number>();
   const redactedByContent = new Set<string>();
-  const hiddenEntryPos = new Map<string, number>();
-  for (let i = 0; i < branch.length; i++) {
-    const e = branch[i]!;
-    if (index.hiddenIds.has(e.id)) hiddenEntryPos.set(e.id, i);
-  }
-  if (hiddenEntryPos.size === 0) return messages;
-
-  let earliestHiddenPos = Infinity;
-  for (const pos of hiddenEntryPos.values()) {
-    if (pos < earliestHiddenPos) earliestHiddenPos = pos;
-  }
-
-  for (let i = 0; i < branch.length; i++) {
-    const e = branch[i]!;
-    if (e.type !== "custom_message" || e.customType !== ACM_TELEMETRY_CUSTOM_TYPE) continue;
-    const det = e.details as { previewEntryIds?: unknown } | undefined;
-    const ids = Array.isArray(det?.previewEntryIds) ? det.previewEntryIds.filter((x): x is string => typeof x === "string") : null;
-    const isTainted = ids !== null
-      ? ids.some((id) => index.hiddenIds.has(id))
-      : i > earliestHiddenPos;
-    if (isTainted) {
-      const ts = new Date(e.timestamp).getTime();
-      if (Number.isFinite(ts)) redactedByTimestamp.add(ts);
-      if (typeof e.content === "string") redactedByContent.add(e.content);
-    }
+  for (const e of branch) {
+    if (e.type !== "custom_message" || !isRedactedTelemetryEntry(e, index)) continue;
+    const ts = new Date(e.timestamp).getTime();
+    if (Number.isFinite(ts)) redactedByTimestamp.add(ts);
+    if (typeof e.content === "string") redactedByContent.add(e.content);
   }
   if (redactedByTimestamp.size === 0 && redactedByContent.size === 0) return messages;
 

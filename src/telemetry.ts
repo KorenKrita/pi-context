@@ -9,6 +9,7 @@ import {
   extractNodeText,
   findNearestSafeEntry,
   getAssistantToolCallIds,
+  getPathToEntry,
   formatLine,
   isContentBearingEntry,
   previewText,
@@ -75,7 +76,7 @@ function scanBranchBoundaries(branch: readonly SessionEntry[]): {
   return { rawPos, boundaryRawIdx };
 }
 
-function isExcludedBashExecution(entry: SessionEntry): boolean {
+export function isExcludedBashExecution(entry: SessionEntry): boolean {
   return (
     entry.type === "message" &&
     (entry.message as { role?: unknown; excludeFromContext?: unknown }).role === "bashExecution" &&
@@ -168,6 +169,24 @@ export const DEFAULT_TELEMETRY_CONFIG: TelemetryConfig = {
   fogRatio: 0.48,
   redlineRatio: 0.84,
 };
+
+/**
+ * Returns true when a persisted `acm:telemetry` entry may expose a preview of a node
+ * redacted on the active branch via `context_edit(null)`. Entries with `previewEntryIds`
+ * check exact source membership; legacy entries without it conservatively check whether
+ * any causal ancestor of the pulse is currently hidden.
+ */
+export function isRedactedTelemetryEntry(entry: SessionEntry, index: SessionIndex): boolean {
+  if (index.hiddenIds.size === 0) return false;
+  if (entry.type !== "custom_message" || entry.customType !== ACM_TELEMETRY_CUSTOM_TYPE) return false;
+  const det = entry.details as { previewEntryIds?: unknown } | undefined;
+  const ids = Array.isArray(det?.previewEntryIds)
+    ? det.previewEntryIds.filter((x): x is string => typeof x === "string")
+    : null;
+  if (ids !== null) return ids.some((id) => index.hiddenIds.has(id));
+  const ancestors = getPathToEntry(index.byId, entry.id);
+  return ancestors.some((a) => a.id !== entry.id && index.hiddenIds.has(a.id));
+}
 
 export interface TelemetryDetails {
   kind: "acm_telemetry";
