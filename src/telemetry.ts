@@ -18,7 +18,6 @@ import {
   type AssistantUsageTokens,
   type SessionIndex,
 } from "./coords.js";
-import type { AcmGraftDetails } from "./graft.js";
 
 export interface BranchCalibration {
   liveScale: number;
@@ -244,6 +243,7 @@ interface BranchSegment {
   baseEntryId: string;
   basePreview: string;
   preview: string;
+  replyPreview: string;
   turnCount: number;
   isUserTurn: boolean;
   isBoundary: boolean;
@@ -284,7 +284,6 @@ interface BranchMetrics {
   userTokensScaled: number;
   safeLeaf: string | undefined;
   lastNonCustomRole: string | null;
-  graftCount: number;
   segments: ScaledSegment[];
   deltaTokens: number;
   turnsSinceBaseline: number;
@@ -444,6 +443,7 @@ function compactSegments(segments: readonly ScaledSegment[], maxHead = 5, tailKe
     a.writes += b.writes;
     a.commits += b.commits;
     a.turnCount += b.turnCount;
+    a.replyPreview = "";
     a.preview = `${a.basePreview.slice(0, 26)} (+${a.turnCount - 1} turns)`;
     head.splice(bestIdx + 1, 1);
   }
@@ -582,14 +582,34 @@ function formatMidTurnStepLines(steps: readonly ScaledTurnStep[], heaviestCount 
   return lines;
 }
 
-function formatSegmentLine(seg: ScaledSegment): string {
+function extractAssistantReplyText(entry: SessionEntry, replacements: ReadonlyMap<string, unknown>): string {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return "";
+  const raw = replacements.has(entry.id) ? replacements.get(entry.id) : entry.message.content;
+  if (typeof raw === "string") return raw;
+  if (!Array.isArray(raw)) return "";
+  const texts: string[] = [];
+  for (const part of raw) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "text" &&
+      typeof (part as { text?: unknown }).text === "string"
+    ) {
+      texts.push((part as { text: string }).text);
+    }
+  }
+  return texts.join("\n");
+}
+
+function formatSegmentLine(seg: ScaledSegment, includeReply = false): string {
   const calls = seg.displayCalls;
   const bits: string[] = [`tool ${fmtK(seg.scaledTool)}`];
   if (calls > 0) bits.push(`${calls} calls`);
   if (seg.writes > 0) bits.push(`${seg.writes} writes`);
   if (seg.commits > 0) bits.push(`${seg.commits} commit`);
   const range = seg.startLine === seg.endLine ? `L${seg.startLine}` : `L${seg.startLine}..L${seg.endLine}`;
-  const label = seg.preview ? `  "${seg.preview}"` : "";
+  const reply = includeReply && !seg.isBoundary && seg.turnCount === 1 && seg.replyPreview ? ` -> "${seg.replyPreview}"` : "";
+  const label = seg.preview ? `  "${seg.preview}"${reply}` : "";
   return `  ${range}  ${fmtK(seg.scaledTokens)} (${bits.join(" · ")})${label}`;
 }
 
@@ -622,14 +642,6 @@ function collectBranchMetrics(
             ? det.totalSource
             : "legacy";
       }
-    }
-  }
-
-  let graftCount = 0;
-  for (const e of allEntries) {
-    if (e.type === "branch_summary") {
-      const d = e.details as Partial<AcmGraftDetails> | undefined;
-      if (d?.kind === "acm_graft") graftCount++;
     }
   }
 
@@ -741,6 +753,7 @@ function collectBranchMetrics(
         baseEntryId: e.id,
         basePreview: preview,
         preview,
+        replyPreview: "",
         turnCount: 1,
         isUserTurn: role === "user",
         isBoundary: isBoundaryEntry,
@@ -759,6 +772,12 @@ function collectBranchMetrics(
       curSeg.toolResults += entryToolResults;
       curSeg.writes += writesCount;
       curSeg.commits += commitsCount;
+      if (!curSeg.isBoundary && curSeg.isUserTurn && role === "assistant") {
+        const replyText = cleanText(extractAssistantReplyText(e, index.replacements));
+        if (replyText.length > 0) {
+          curSeg.replyPreview = previewText(replyText, 56);
+        }
+      }
     }
 
     if (pos <= boundaryRawIdx && role === "assistant") {
@@ -947,7 +966,6 @@ function collectBranchMetrics(
     userTokensScaled: Math.round(userTokens * segScale),
     safeLeaf,
     lastNonCustomRole,
-    graftCount,
     segments,
     deltaTokens,
     turnsSinceBaseline,
@@ -990,7 +1008,7 @@ export function evaluateTelemetryPulse(
   const leafSegment = m.safeLeaf ? ` · leaf ${m.safeLeaf}` : "";
 
   const shown = compactSegments(m.segments, 5, 2);
-  const body = shown.map(formatSegmentLine).join("\n");
+  const body = shown.map((s) => formatSegmentLine(s, false)).join("\n");
   const previewEntryIds = shown.map((s) => s.baseEntryId);
 
   let header: string;
@@ -1051,19 +1069,20 @@ export function buildTurnViewport(
 
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
   const shownPrior = compactSegments(priorSegments, 5, 2);
+  const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
   const leftTokens = Math.max(0, contextWindow - m.totalTokens);
 
   const branchHead = pastRedline
-    ? `branch: ${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} (${fmtK(leftTokens)} left, nearing window limit)`
+    ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (${fmtK(leftTokens)} left, nearing window limit)`
     : pastFog
-      ? `branch: ${fmtK(m.totalTokens)} live (in fog zone)`
-      : `branch: ${fmtK(m.totalTokens)} live`;
+      ? `branch: ~${fmtK(m.totalTokens)} tokens (in fog zone)`
+      : `branch: ~${fmtK(m.totalTokens)} tokens`;
 
   const lines = [
     `<acm_view>`,
-    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef} · grafts: ${m.graftCount}`,
-    `prior turns:`,
-    ...shownPrior.map(formatSegmentLine),
+    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+    `prior context (~${fmtK(priorTotalTokens)} tokens):`,
+    ...shownPrior.map((s) => formatSegmentLine(s, true)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
     `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`,
     `</acm_view>`,
@@ -1139,13 +1158,14 @@ export function evaluateMidTurnViewport(
   const leftTokens = Math.max(0, contextWindow - m.totalTokens);
 
   const branchHead = pastRedline
-    ? `branch: ${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} (${fmtK(leftTokens)} left, nearing window limit)`
+    ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (${fmtK(leftTokens)} left, nearing window limit)`
     : pastFog
-      ? `branch: ${fmtK(m.totalTokens)} live (in fog zone)`
-      : `branch: ${fmtK(m.totalTokens)} live`;
+      ? `branch: ~${fmtK(m.totalTokens)} tokens (in fog zone)`
+      : `branch: ~${fmtK(m.totalTokens)} tokens`;
 
   const priorSegments = m.segments.slice(0, -1);
   const shownPrior = priorSegments.length > 0 ? compactSegments(priorSegments, 4, 2) : [];
+  const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
 
   const curRange = lastSeg.startLine === lastSeg.endLine ? `L${lastSeg.startLine}` : `L${lastSeg.startLine}..L${lastSeg.endLine}`;
   const curBits: string[] = [`${stepCount} ${stepCount === 1 ? "step" : "steps"}`];
@@ -1155,12 +1175,12 @@ export function evaluateMidTurnViewport(
 
   const lines = [
     `<acm_view>`,
-    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef} · grafts: ${m.graftCount}`,
+    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
   ];
 
   if (shownPrior.length > 0) {
-    lines.push(`prior turns:`);
-    lines.push(...shownPrior.map(formatSegmentLine));
+    lines.push(`prior context (~${fmtK(priorTotalTokens)} tokens):`);
+    lines.push(...shownPrior.map((s) => formatSegmentLine(s, true)));
   }
 
   lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);

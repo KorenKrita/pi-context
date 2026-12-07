@@ -1459,12 +1459,15 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const view200k = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_000_000);
     expect(view200k).not.toBeNull();
     expect(view200k!).toContain("<acm_view>");
-    expect(view200k!).toContain("200k live");
     expect(view200k!).not.toContain("/ 1000k");
     expect(view200k!).not.toContain("fog line");
     expect(view200k!).not.toContain("SECRET_SHOULD_NOT_APPEAR");
     expect(view200k!).toContain("1 writes");
     expect(view200k!).toContain("1 commit");
+    expect(view200k!).toContain("branch: ~200k tokens (");
+    expect(view200k!).toContain("prior context (~");
+    expect(view200k!).toContain('-> "done repo A"');
+    expect(view200k!).not.toContain("grafts:");
     expect(view200k!).toContain("Fog carries no felt signal; judge by the trail");
     expect(view200k!).not.toContain("in fog zone");
     expect(view200k!).not.toContain("nearing window limit");
@@ -1618,6 +1621,9 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(compView!).toContain("L3..L4");
     expect(compView!).not.toMatch(/L3\.\.L[1-9]\d/);
     expect(compView!).toContain("2 calls");
+    // Merged multi-turn prior rows drop single-turn reply preview, while unmerged tail turns keep visible reply preview
+    expect(compView!).toContain('-> "ans-5"');
+    expect(compView!).not.toMatch(/\(\+\d+ turns\)" -> /);
 
     // 8. Debt fixes (R1-A11/A27 & R2-A8): prepareGraft skips excludeFromContext bashExecution in target ancestry budget,
     //    and verbatim graft refs to redacted acm:telemetry pulses project as missing/redacted instead of leaking hidden previews.
@@ -2255,6 +2261,8 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(view4).toContain("<acm_view>");
     expect(view4).toContain("current turn:");
     expect(view4).toContain("4 steps");
+    expect(view4).toContain("tokens (");
+    expect(view4).not.toContain("grafts:");
     expect(view4).toContain("codemode (edit target file)  [write]");
     expect(view4).toContain("Fog carries no felt signal; judge by the trail");
     expect(view4).not.toContain("48%");
