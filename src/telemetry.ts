@@ -4,6 +4,7 @@ import {
   cleanText,
   entryRole,
   estimateEntryTokens,
+  estimateTextTokens,
   extractAssistantUsageTokens,
   extractNodeEffects,
   extractNodeText,
@@ -154,21 +155,46 @@ export function computeBranchCalibration(
 export const ACM_TELEMETRY_CUSTOM_TYPE = "acm:telemetry";
 
 export interface TelemetryConfig {
-  /** Max token growth before emitting a pulse (actual step = min(maxStepTokens, floor(window * stepRatio))). */
+  /** Max token growth before emitting a mid-turn view (actual step = min(maxStepTokens, max(20k, floor(window * stepRatio)))). */
   maxStepTokens: number;
   stepRatio: number;
   /** Soft fog-line fraction of contextWindow where attention begins to degrade (default 0.48). */
   fogRatio: number;
   /** Physical safety redline fraction of contextWindow (default 0.84). */
   redlineRatio: number;
+  /** Minimum tool-loop steps since turn start / previous mid-turn view before emitting again (default 4; redline exempt). */
+  minMidTurnSteps?: number;
+  /** Fallback step count for emitting a mid-turn view when token growth hasn't reached stepTokens (default 10). */
+  maxMidTurnSteps?: number;
 }
 
-export const DEFAULT_TELEMETRY_CONFIG: TelemetryConfig = {
+export const DEFAULT_TELEMETRY_CONFIG: Required<TelemetryConfig> = {
   maxStepTokens: 60_000,
   stepRatio: 0.12,
   fogRatio: 0.48,
   redlineRatio: 0.84,
+  minMidTurnSteps: 4,
+  maxMidTurnSteps: 10,
 };
+
+export interface MidTurnBaseline {
+  scopeKey: string;
+  lastViewStepCount: number;
+  baselineTokens: number;
+  baselineSource: "actual" | "projected" | "estimated";
+  fogEmitted: boolean;
+  redlineEmitted: boolean;
+}
+
+export interface StagedMidTurnView extends MidTurnBaseline {
+  viewTokens: number;
+}
+
+export interface MidTurnViewportResult {
+  text: string;
+  reason: "redline" | "fog" | "tokens" | "steps";
+  staged: StagedMidTurnView;
+}
 
 /**
  * Returns true when a persisted `acm:telemetry` entry may expose a preview of a node
@@ -229,8 +255,24 @@ interface ScaledSegment extends BranchSegment {
   displayCalls: number;
 }
 
+interface RawTurnStep {
+  startLine: number;
+  endLine: number;
+  tokens: number;
+  writes: number;
+  commits: number;
+  hasError: boolean;
+  label: string;
+  toolCallIds?: Set<string>;
+}
+
+interface ScaledTurnStep extends RawTurnStep {
+  scaledTokens: number;
+}
+
 interface BranchMetrics {
   index: SessionIndex;
+  boundaryId: string;
   totalTokens: number;
   totalSource: "actual" | "projected" | "estimated";
   liveScale: number;
@@ -247,6 +289,11 @@ interface BranchMetrics {
   deltaTokens: number;
   turnsSinceBaseline: number;
   redlineEmittedSinceBoundary: boolean;
+  hasActiveUser: boolean;
+  currentTurnSteps: ScaledTurnStep[];
+  currentTurnFirstUsageInput: number | null;
+  currentTurnPreUsageTokensScaled: number;
+  currentTurnNonUserTokensScaled: number;
 }
 
 function fmtK(tokens: number): string {
@@ -404,6 +451,138 @@ function compactSegments(segments: readonly ScaledSegment[], maxHead = 5, tailKe
   return [...head, ...tail];
 }
 
+function extractToolCallBlocks(
+  entry: SessionEntry,
+  replacements: ReadonlyMap<string, unknown>,
+): Array<{ id: string; name: string; arguments?: Record<string, unknown> | undefined }> {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return [];
+  const raw = replacements.has(entry.id) ? replacements.get(entry.id) : entry.message.content;
+  if (!Array.isArray(raw)) return [];
+  const calls: Array<{ id: string; name: string; arguments?: Record<string, unknown> | undefined }> = [];
+  for (const part of raw) {
+    if (!part || typeof part !== "object") continue;
+    const p = part as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
+    if (p.type === "toolCall" && typeof p.name === "string" && p.name.length > 0) {
+      const args =
+        p.arguments && typeof p.arguments === "object" && !Array.isArray(p.arguments)
+          ? (p.arguments as Record<string, unknown>)
+          : undefined;
+      calls.push({
+        id: typeof p.id === "string" ? p.id : "",
+        name: p.name,
+        ...(args ? { arguments: args } : {}),
+      });
+    }
+  }
+  return calls;
+}
+
+function summarizeToolCallArg(toolName: string, args?: Record<string, unknown>): string {
+  if (!args) return "";
+  if (toolName === "codemode") {
+    const desc = args.description;
+    return typeof desc === "string" && desc.trim().length > 0 ? previewText(cleanText(desc), 48) : "";
+  }
+  for (const [, val] of Object.entries(args)) {
+    if (typeof val === "string" && val.trim().length > 0) {
+      return previewText(cleanText(val), 48);
+    }
+    if (typeof val === "number" || typeof val === "boolean") {
+      return String(val);
+    }
+  }
+  return "";
+}
+
+function formatAssistantStepLabel(
+  entry: SessionEntry,
+  replacements: ReadonlyMap<string, unknown>,
+): string {
+  const calls = extractToolCallBlocks(entry, replacements);
+  if (calls.length === 0) return "step";
+  if (calls.length === 1) {
+    const c = calls[0]!;
+    const arg = summarizeToolCallArg(c.name, c.arguments);
+    return arg ? `${c.name} (${arg})` : c.name;
+  }
+  const names = calls.slice(0, 3).map((c) => c.name);
+  const more = calls.length > 3 ? ` +${calls.length - 3}` : "";
+  return `${calls.length} tools (${names.join(", ")}${more})`;
+}
+
+function formatStepLine(step: ScaledTurnStep): string {
+  const range = step.startLine === step.endLine ? `L${step.startLine}` : `L${step.startLine}..L${step.endLine}`;
+  const tags: string[] = [];
+  if (step.writes > 0) tags.push(step.writes === 1 ? "write" : `${step.writes} writes`);
+  if (step.commits > 0) tags.push(step.commits === 1 ? "commit" : `${step.commits} commits`);
+  if (step.hasError) tags.push("err");
+  const tagSuffix = tags.length > 0 ? `  [${tags.join(", ")}]` : "";
+  return `  ${range}  ${fmtK(step.scaledTokens)}  ${step.label}${tagSuffix}`;
+}
+
+function formatFoldedStepsLine(steps: readonly ScaledTurnStep[]): string {
+  const first = steps[0]!;
+  const last = steps[steps.length - 1]!;
+  const range = first.startLine === last.endLine ? `L${first.startLine}` : `L${first.startLine}..L${last.endLine}`;
+  let totalTok = 0;
+  let writes = 0;
+  let commits = 0;
+  let errs = 0;
+  for (const s of steps) {
+    totalTok += s.scaledTokens;
+    writes += s.writes;
+    commits += s.commits;
+    if (s.hasError) errs++;
+  }
+  const bits: string[] = [`${steps.length} steps`];
+  if (writes > 0) bits.push(writes === 1 ? "1 write" : `${writes} writes`);
+  if (commits > 0) bits.push(commits === 1 ? "1 commit" : `${commits} commits`);
+  if (errs > 0) bits.push(errs === 1 ? "1 err" : `${errs} err`);
+  return `  ${range}  ${fmtK(totalTok)}  (${bits.join(" · ")})`;
+}
+
+/**
+ * Selects the union of the heaviest 3 steps and the most recent 3 steps in chronological order,
+ * collapsing unselected runs of >=2 steps into compact summary rows while keeping singletons expanded.
+ */
+function formatMidTurnStepLines(steps: readonly ScaledTurnStep[], heaviestCount = 3, recentCount = 3): string[] {
+  if (steps.length === 0) return [];
+  const selected = new Set<number>();
+  for (let i = Math.max(0, steps.length - recentCount); i < steps.length; i++) {
+    selected.add(i);
+  }
+  const byWeight = steps
+    .map((s, idx) => ({ idx, tok: s.scaledTokens }))
+    .sort((a, b) => (b.tok !== a.tok ? b.tok - a.tok : b.idx - a.idx));
+  for (let k = 0; k < Math.min(heaviestCount, byWeight.length); k++) {
+    selected.add(byWeight[k]!.idx);
+  }
+
+  const lines: string[] = [];
+  let runStart = -1;
+  const flushRun = (endExclusive: number) => {
+    if (runStart < 0) return;
+    const len = endExclusive - runStart;
+    if (len === 1) {
+      lines.push(formatStepLine(steps[runStart]!));
+    } else if (len > 1) {
+      lines.push(formatFoldedStepsLine(steps.slice(runStart, endExclusive)));
+    }
+    runStart = -1;
+  };
+
+  for (let i = 0; i < steps.length; i++) {
+    if (selected.has(i)) {
+      flushRun(i);
+      lines.push(formatStepLine(steps[i]!));
+    } else if (runStart < 0) {
+      runStart = i;
+    }
+  }
+  flushRun(steps.length);
+  return lines;
+}
+
 function formatSegmentLine(seg: ScaledSegment): string {
   const calls = seg.displayCalls;
   const bits: string[] = [`tool ${fmtK(seg.scaledTool)}`];
@@ -471,10 +650,18 @@ function collectBranchMetrics(
   let firstUsageAfterBaselineRawIdx = -1;
   let firstUsageAfterBaselineInput = 0;
 
+  const boundaryId = boundaryRawIdx >= 0 ? branch[boundaryRawIdx]!.id : "root";
   const items: Array<{ pos: number; tok: number }> = [];
   const rawSegments: BranchSegment[] = [];
   let curSeg: BranchSegment | null = null;
   let lastNonCustomRole: string | null = null;
+  let hasActiveUser = false;
+  let curTurnSteps: RawTurnStep[] = [];
+  let openStep: RawTurnStep | null = null;
+  let curTurnFirstUsageInput: number | null = null;
+  let curTurnPreUsageTokens = 0;
+  let curTurnNonUserTokens = 0;
+  const outOfScopeToolCallIds = new Set<string>();
 
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
@@ -541,6 +728,8 @@ function collectBranchMetrics(
       curSeg.isBoundary ||
       line < curSeg.endLine;
 
+    if (role === "user") hasActiveUser = true;
+
     if (startsNewSegment || curSeg === null) {
       const rawText = cleanText(extractNodeText(e, index.replacements));
       const preview = previewText(rawText, 46);
@@ -561,6 +750,11 @@ function collectBranchMetrics(
         isBoundary: isBoundaryEntry,
       };
       rawSegments.push(curSeg);
+      curTurnSteps = [];
+      openStep = null;
+      curTurnFirstUsageInput = null;
+      curTurnPreUsageTokens = 0;
+      curTurnNonUserTokens = 0;
     } else {
       curSeg.endLine = line;
       curSeg.tokens += tok;
@@ -569,6 +763,100 @@ function collectBranchMetrics(
       curSeg.toolResults += entryToolResults;
       curSeg.writes += writesCount;
       curSeg.commits += commitsCount;
+    }
+
+    if (pos <= boundaryRawIdx && role === "assistant") {
+      for (const c of extractToolCallBlocks(e, index.replacements)) {
+        if (c.id.length > 0) outOfScopeToolCallIds.add(c.id);
+      }
+    }
+
+    if (!curSeg.isBoundary && pos > boundaryRawIdx) {
+      if (role === "assistant") {
+        const u = extractAssistantUsageTokens(e);
+        if (u && curTurnFirstUsageInput === null) {
+          curTurnFirstUsageInput = u.inputTokens;
+        }
+      }
+      if (role !== "user" && !role.startsWith("custom:")) {
+        curTurnNonUserTokens += tok;
+        if (curTurnFirstUsageInput === null) {
+          curTurnPreUsageTokens += tok;
+        }
+      }
+      if (role === "assistant") {
+        if (entryToolCalls > 0) {
+          const callIds = new Set(
+            extractToolCallBlocks(e, index.replacements)
+              .map((c) => c.id)
+              .filter((id) => id.length > 0),
+          );
+          const nextStep: RawTurnStep = {
+            startLine: line,
+            endLine: line,
+            tokens: tok,
+            writes: writesCount,
+            commits: commitsCount,
+            hasError: false,
+            label: formatAssistantStepLabel(e, index.replacements),
+            ...(callIds.size > 0 ? { toolCallIds: callIds } : {}),
+          };
+          openStep = nextStep;
+          curTurnSteps.push(nextStep);
+        } else {
+          openStep = null;
+        }
+      } else if (role === "toolResult") {
+        const isErr = e.type === "message" && (e.message as { isError?: unknown }).isError === true;
+        const trCallId =
+          e.type === "message" && typeof (e.message as { toolCallId?: unknown }).toolCallId === "string"
+            ? (e.message as { toolCallId: string }).toolCallId
+            : "";
+        const matchesOpen =
+          openStep !== null &&
+          (!openStep.toolCallIds || (trCallId.length > 0 && openStep.toolCallIds.has(trCallId)));
+        if (matchesOpen && openStep) {
+          openStep.endLine = line;
+          openStep.tokens += tok;
+          openStep.writes += writesCount;
+          openStep.commits += commitsCount;
+          if (isErr) openStep.hasError = true;
+        } else {
+          openStep = null;
+          if (trCallId.length > 0 && outOfScopeToolCallIds.has(trCallId)) {
+            // Result belongs to an in-flight batch initiated before the latest effective boundary.
+          } else {
+            const toolName =
+              e.type === "message" && typeof (e.message as { toolName?: unknown }).toolName === "string"
+                ? (e.message as { toolName: string }).toolName
+                : "toolResult";
+            curTurnSteps.push({
+              startLine: line,
+              endLine: line,
+              tokens: tok,
+              writes: writesCount,
+              commits: commitsCount,
+              hasError: isErr,
+              label: toolName,
+            });
+          }
+        }
+      } else if (role === "bashExecution") {
+        const cmd =
+          e.type === "message" && typeof (e.message as { command?: unknown }).command === "string"
+            ? previewText(cleanText((e.message as { command: string }).command), 48)
+            : "bash";
+        openStep = null;
+        curTurnSteps.push({
+          startLine: line,
+          endLine: line,
+          tokens: tok,
+          writes: writesCount,
+          commits: commitsCount,
+          hasError: false,
+          label: `$ ${cmd}`,
+        });
+      }
     }
   }
 
@@ -644,8 +932,14 @@ function collectBranchMetrics(
   const safeLeafLine = safeLeafEntry ? index.lineById.get(safeLeafEntry.id) : undefined;
   const safeLeaf = safeLeafLine !== undefined ? formatLine(safeLeafLine) : undefined;
 
+  const currentTurnSteps: ScaledTurnStep[] = curTurnSteps.map((s) => ({
+    ...s,
+    scaledTokens: Math.round(s.tokens * segScale),
+  }));
+
   return {
     index,
+    boundaryId,
     totalTokens,
     totalSource,
     liveScale,
@@ -662,6 +956,11 @@ function collectBranchMetrics(
     deltaTokens,
     turnsSinceBaseline,
     redlineEmittedSinceBoundary,
+    hasActiveUser,
+    currentTurnSteps,
+    currentTurnFirstUsageInput: curTurnFirstUsageInput,
+    currentTurnPreUsageTokensScaled: Math.round(curTurnPreUsageTokens * segScale),
+    currentTurnNonUserTokensScaled: Math.round(curTurnNonUserTokens * segScale),
   };
 }
 
@@ -776,7 +1075,7 @@ export function buildTurnViewport(
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
     `Before acting, ask silently: which prior segments above still feed the live ask, and which are already settled form?`,
     `- If prior trail feeds this ask (or this is a direct Q&A answerable in place) -> remain on ${leafRef}.`,
-    `- If prior segments are settled ground or spent scouting -> cross first via: await acm.graft(to, [{ text, refs? }, { ref: "current_user" }], { clearVm? }) (to = ancestor to KEEP — "root" sheds all prior segments; "L<n>" keeps through L<n> and sheds after it).`,
+    `- If prior segments are settled ground or spent scouting -> cross first via: await acm.graft(to, [{ text, refs? }, { ref: "current_user" }], { clearVm? }) (to = ancestor to KEEP — "root" sheds all prior segments; "L<n>" keeps through L<n> and sheds after it; use { range: ["L<start>", "leaf"] } to carry a causal slice verbatim).`,
   ];
 
   if (pastRedline) {
@@ -791,4 +1090,138 @@ export function buildTurnViewport(
 
   lines.push(`</acm_view>`);
   return lines.join("\n");
+}
+
+/**
+ * Evaluates whether an in-flight tool loop should receive an ephemeral mid-turn `<acm_view>`
+ * with a step-level breakdown of the current turn.
+ *
+ * Cadence (in-memory per `(boundaryId, currentTurnBaseEntryId)` scope):
+ * - Regular floor: at least `minMidTurnSteps` (default 4) tool-loop steps since turn start / previous view.
+ * - Regular trigger (once floor met): token growth >= `min(maxStepTokens, max(20k, floor(window * stepRatio)))`,
+ *   OR accumulated steps >= `maxMidTurnSteps` (default 10), OR first crossing of the 48% fog line.
+ * - Physical safety exemption: first crossing of the 84% redline bypasses the step floor immediately.
+ */
+export function evaluateMidTurnViewport(
+  branch: readonly SessionEntry[],
+  allEntries: readonly SessionEntry[],
+  sessionId: string,
+  contextWindow: number,
+  baseline: MidTurnBaseline | ReadonlyMap<string, MidTurnBaseline> | undefined,
+  cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
+): MidTurnViewportResult | null {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) return null;
+
+  const m = collectBranchMetrics(branch, allEntries, sessionId);
+  if (m.lastNonCustomRole !== "toolResult" || m.segments.length === 0) return null;
+
+  const lastSeg = m.segments[m.segments.length - 1]!;
+  if (lastSeg.isBoundary || m.currentTurnSteps.length === 0) return null;
+
+  const scopeKey = `${m.boundaryId}::${lastSeg.baseEntryId}`;
+  const candidate = baseline instanceof Map ? baseline.get(scopeKey) : (baseline as MidTurnBaseline | undefined);
+  const activeBaseline = candidate && candidate.scopeKey === scopeKey ? candidate : undefined;
+
+  const stepCount = m.currentTurnSteps.length;
+  const stepsSinceLastView = activeBaseline
+    ? Math.max(0, stepCount - activeBaseline.lastViewStepCount)
+    : stepCount;
+
+  const deltaTokens = activeBaseline
+    ? Math.max(0, m.totalTokens - activeBaseline.baselineTokens)
+    : m.currentTurnFirstUsageInput !== null
+      ? Math.max(0, m.totalTokens - m.currentTurnFirstUsageInput) + m.currentTurnPreUsageTokensScaled
+      : m.currentTurnNonUserTokensScaled;
+
+  const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
+  const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
+  const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
+  const minSteps = Math.max(1, cfg.minMidTurnSteps ?? DEFAULT_TELEMETRY_CONFIG.minMidTurnSteps);
+  const maxSteps = Math.max(minSteps, cfg.maxMidTurnSteps ?? DEFAULT_TELEMETRY_CONFIG.maxMidTurnSteps);
+
+  const pastRedline = m.totalTokens >= redlineThreshold;
+  const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
+
+  const hitRedline = pastRedline && !(activeBaseline?.redlineEmitted ?? false);
+  if (!hitRedline && stepsSinceLastView < minSteps) return null;
+
+  const hitFog = pastFog && !(activeBaseline?.fogEmitted ?? false);
+  const hitTokens = deltaTokens >= stepTokens;
+  const hitSteps = stepsSinceLastView >= maxSteps;
+
+  let reason: "redline" | "fog" | "tokens" | "steps" | null = null;
+  if (hitRedline) reason = "redline";
+  else if (hitFog) reason = "fog";
+  else if (hitTokens) reason = "tokens";
+  else if (hitSteps) reason = "steps";
+  if (!reason) return null;
+
+  const fogPct = Math.round(cfg.fogRatio * 100);
+  const redlinePct = Math.round(cfg.redlineRatio * 100);
+  const pct = Math.min(100, Math.round((m.totalTokens / contextWindow) * 100));
+  const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
+
+  const statusTag = pastRedline
+    ? ` / ${fmtK(contextWindow)} (${pct}%, past ${redlinePct}% limit)`
+    : pastFog
+      ? ` (past ${fogPct}% fog line · ${fmtK(fogThreshold)})`
+      : "";
+
+  const priorSegments = m.segments.slice(0, -1);
+  const shownPrior = priorSegments.length > 0 ? compactSegments(priorSegments, 4, 2) : [];
+
+  const curRange = lastSeg.startLine === lastSeg.endLine ? `L${lastSeg.startLine}` : `L${lastSeg.startLine}..L${lastSeg.endLine}`;
+  const curBits: string[] = [`${stepCount} ${stepCount === 1 ? "step" : "steps"}`];
+  if (lastSeg.writes > 0) curBits.push(lastSeg.writes === 1 ? "1 write" : `${lastSeg.writes} writes`);
+  if (lastSeg.commits > 0) curBits.push(lastSeg.commits === 1 ? "1 commit" : `${lastSeg.commits} commits`);
+  const curLabel = lastSeg.preview ? `  "${lastSeg.preview}"` : "";
+
+  const payloadExample = m.hasActiveUser
+    ? `[{ text, refs? }, { ref: "current_user" }, { range: ["L<start>", "leaf"] }]`
+    : `[{ text, refs? }, { range: ["L<start>", "leaf"] }]`;
+
+  const lines = [
+    `<acm_view>`,
+    `branch: ${fmtK(m.totalTokens)} live${statusTag} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef} · grafts: ${m.graftCount}`,
+  ];
+
+  if (shownPrior.length > 0) {
+    lines.push(`prior turns:`);
+    lines.push(...shownPrior.map(formatSegmentLine));
+  }
+
+  lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);
+  lines.push(...formatMidTurnStepLines(m.currentTurnSteps, 3, 3));
+  lines.push(`Before continuing, ask silently: has earlier scouting in this turn or prior turns already served its purpose?`);
+  lines.push(`- If the full raw trail is still needed right now -> continue on ${leafRef}.`);
+  lines.push(
+    `- If earlier scouting is spent -> shed it via: await acm.graft(to, ${payloadExample}, { clearVm? }) (use "before_current_turn" to keep prior turns, "root" to shed all, and { range: ["L<start>", "leaf"] } to carry the live working tail verbatim).`,
+  );
+
+  if (pastRedline) {
+    lines.push(
+      `limit: Branch is past the ${redlinePct}% physical context limit (${fmtK(redlineThreshold)}); graft settled segments now to stay within the model window.`,
+    );
+  } else if (pastFog) {
+    lines.push(
+      `fog: Branch has crossed the ${fogPct}% fog line (${fmtK(fogThreshold)}) where long-range attention degrades; unless the full raw trail is actively needed right now, graft settled segments before continuing.`,
+    );
+  }
+
+  lines.push(`</acm_view>`);
+  const text = lines.join("\n");
+
+  return {
+    text,
+    reason,
+    staged: {
+      scopeKey,
+      lastViewStepCount: stepCount,
+      baselineTokens: m.totalTokens,
+      baselineSource: m.totalSource,
+      fogEmitted: (activeBaseline?.fogEmitted ?? false) || pastFog || pastRedline,
+      redlineEmitted: (activeBaseline?.redlineEmitted ?? false) || pastRedline,
+      viewTokens: estimateTextTokens(text),
+    },
+  };
 }

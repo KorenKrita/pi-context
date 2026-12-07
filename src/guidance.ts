@@ -31,7 +31,7 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
   ]);
   \`\`\`
 
-**One-breath awareness:** When a new user turn arrives after prior tool activity, an ephemeral \`<acm_view>\` reflects the live branch ancestry. If the prior trail still feeds the live ask (or the ask is a direct Q&A answerable in place), remain on the current leaf without hesitation; if prior segments are settled ground or spent scouting, shed them first via \`await acm.graft(to, payload, { clearVm? })\`.
+**One-breath awareness:** At new user turns (after prior tool activity) and sparse mid-turn tool-loop checkpoints, an ephemeral \`<acm_view>\` reflects the live branch and current-turn steps. If the raw trail still feeds the work in place, remain on the current leaf without hesitation; if earlier scouting is spent, shed it via \`await acm.graft(to, payload, { clearVm? })\` (carrying any live working tail with \`{ range: ["L<start>", "leaf"] }\`).
 
 **Reality & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. The \`codemode\` VM heap follows by default and \`@pN\` pages stay readable, letting you shed verbose traces while keeping computed state alive; pass \`{ clearVm: true }\` when VM bindings rest on broken premises or would bias an independent trial — a stale variable is a confident lie.
 

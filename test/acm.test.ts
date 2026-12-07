@@ -11,6 +11,7 @@ import {
   buildTurnViewport,
   createAcmExtension,
   DEFAULT_TELEMETRY_CONFIG,
+  evaluateMidTurnViewport,
   evaluateTelemetryPulse,
   isSafeGraftTarget,
   prepareGraft,
@@ -1253,7 +1254,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(pPostEdit!.details.totalSource).toBe("estimated");
     expect(pPostEdit!.details.totalTokens).toBeLessThan(65_000);
 
-    // Live marginal scale (1.5x) via turn_end scales trailing toolResult and avoids fake growth when absorbed on next turn
+    // Live marginal scale (1.5x) scales trailing toolResult cleanly, while turn_end no longer persists legacy acm:telemetry messages
     const h = createHarness();
     const smLive = createFakeSession("sess-live-scale");
     smLive.append({ type: "message", message: { role: "user", content: "start" } } as any);
@@ -1267,21 +1268,15 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       message: { role: "assistant", content: [{ type: "text", text: "c".repeat(20_000) }], usage: { input: 82_500, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 90_000 } },
     } as any);
     smLive.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "d".repeat(160_000) }] } } as any);
-    await h.emit("turn_end", { outcome: "completed", toolResults: [] }, { sessionManager: smLive, model: { contextWindow: 1_048_576 } });
-    const sent = h.sentMessages.find((m) => m.msg.customType === ACM_TELEMETRY_CUSTOM_TYPE)?.msg;
-    expect(sent).toBeDefined();
-    expect(sent.details.totalSource).toBe("projected");
-    expect(sent.details.liveScale).toBe(1.5);
-    expect(sent.details.totalTokens).toBe(150_000);
+    const projectedPulse = evaluateTelemetryPulse(smLive.getBranch(), smLive.getEntries(), smLive.getSessionId(), 1_048_576);
+    expect(projectedPulse).not.toBeNull();
+    expect(projectedPulse!.details.totalSource).toBe("projected");
+    expect(projectedPulse!.details.liveScale).toBe(1.5);
+    expect(projectedPulse!.details.totalTokens).toBe(150_000);
 
-    smLive.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: sent.content, display: false, details: sent.details } as any);
-    smLive.append({
-      type: "message",
-      message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 230_000, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 230_001 } },
-    } as any);
-    const beforeCount = h.sentMessages.length;
+    // turn_end must NOT emit persisted acm:telemetry anymore (replaced by ephemeral mid-turn <acm_view>)
     await h.emit("turn_end", { outcome: "completed", toolResults: [] }, { sessionManager: smLive, model: { contextWindow: 1_048_576 } });
-    expect(h.sentMessages.length).toBe(beforeCount);
+    expect(h.sentMessages.length).toBe(0);
   });
 
   test("14. No-op same-model model_change preserves telemetry & liveScale; graft budget applies calibration/overhead; acm_path preserves running job state/jobId", async () => {
@@ -1547,7 +1542,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(baseMsgs[4].content).toBe(origUserContentRef);
     expect(baseMsgs[4].content.length).toBe(1);
 
-    // Mid-turn toolResult -> context_with_system does NOT inject <acm_view>
+    // Mid-turn toolResult on a branch whose latest entry is still user (no tool steps in current turn) -> does NOT inject <acm_view>
     const toolMsgs: any[] = [
       ...baseMsgs,
       { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "codemode", arguments: {} }] },
@@ -2151,5 +2146,443 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       await controller.shutdown();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("18. Ephemeral mid-turn <acm_view> enforces 4-step floor, formula/10-step/48%-fog/84%-redline cadence, in-memory baseline commit, step breakdown, and redaction", async () => {
+    const appendStep = (
+      sm: FakeSession,
+      stepIdx: number,
+      opts: {
+        desc?: string;
+        resultText?: string;
+        isError?: boolean;
+        writes?: Array<{ path: string; op?: string }>;
+        commands?: Array<{ cmd: string; exitCode: number }>;
+        usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number };
+        multiTools?: number;
+      } = {},
+    ) => {
+      const count = opts.multiTools ?? 1;
+      const calls = Array.from({ length: count }, (_, k) => ({
+        type: "toolCall",
+        id: `tc-${stepIdx}-${k}`,
+        name: count === 1 ? "codemode" : k === 0 ? "read" : "grep",
+        arguments: count === 1 ? { description: opts.desc ?? `step ${stepIdx}` } : { path: `f${k}.ts` },
+      }));
+      const asst = sm.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: calls,
+          ...(opts.usage
+            ? {
+                usage: {
+                  input: opts.usage.input,
+                  output: opts.usage.output,
+                  cacheRead: opts.usage.cacheRead ?? 0,
+                  cacheWrite: opts.usage.cacheWrite ?? 0,
+                  totalTokens: opts.usage.totalTokens ?? opts.usage.input + opts.usage.output,
+                },
+              }
+            : {}),
+        },
+      } as any);
+      let lastRes: SessionEntry = asst;
+      for (let k = 0; k < count; k++) {
+        lastRes = sm.append({
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: `tc-${stepIdx}-${k}`,
+            toolName: count === 1 ? "codemode" : k === 0 ? "read" : "grep",
+            isError: Boolean(opts.isError && k === count - 1),
+            content: [{ type: "text", text: opts.resultText ?? `res-${stepIdx}-${k}` }],
+            ...(opts.writes || opts.commands
+              ? {
+                  details: {
+                    verifiedEffects: {
+                      writes: opts.writes ?? [],
+                      commands: opts.commands ?? [],
+                    },
+                  },
+                }
+              : {}),
+          },
+        } as any);
+      }
+      return { asst, lastRes };
+    };
+
+    const buildMsgsForBranch = (sm: FakeSession) =>
+      sm
+        .getBranch()
+        .filter((e) => e.type === "message")
+        .map((e) => structuredClone((e as any).message));
+
+    // A. 4-step floor blocks early heavy token growth (< 84% redline); step 4 fires on token formula (60k on 1M window)
+    const h = createHarness();
+    const sm = createFakeSession("sess-mid-a");
+    sm.append({ type: "message", message: { role: "user", content: "audit big repo" } } as any);
+
+    // Steps 1..3 dump 30k tokens each (90k total > 60k formula, but steps < 4 and < 84% redline) -> must stay silent
+    for (let s = 1; s <= 3; s++) {
+      appendStep(sm, s, { desc: `heavy scout ${s}`, resultText: "x".repeat(120_000) });
+      const res = await h.emit(
+        "context_with_system",
+        { messages: buildMsgsForBranch(sm) },
+        { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+      );
+      expect(res).toBeUndefined();
+    }
+
+    // Step 4 reaches floor (4 steps) + formula (>= 60k) -> injects ephemeral <acm_view> onto cloned trailing toolResult
+    appendStep(sm, 4, { desc: "edit target file", resultText: "ok", writes: [{ path: "src/a.ts", op: "edit" }] });
+    const msgs4 = buildMsgsForBranch(sm);
+    const origLastContent = msgs4[msgs4.length - 1].content;
+    const res4 = await h.emit(
+      "context_with_system",
+      { messages: msgs4 },
+      { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+    );
+    expect(res4?.messages).toBeDefined();
+    const injectedTool = res4.messages[res4.messages.length - 1];
+    expect(injectedTool.role).toBe("toolResult");
+    expect(injectedTool.content).toHaveLength(2);
+    const view4 = injectedTool.content[1].text as string;
+    expect(view4).toContain("<acm_view>");
+    expect(view4).toContain("current turn:");
+    expect(view4).toContain("4 steps");
+    expect(view4).toContain("codemode (edit target file)  [write]");
+    expect(view4).toContain('{ range: ["L<start>", "leaf"] }');
+    // Original messages array and content must NOT be mutated; re-entry is idempotent
+    expect(msgs4[msgs4.length - 1].content).toBe(origLastContent);
+    expect(msgs4[msgs4.length - 1].content).toHaveLength(1);
+    expect(
+      await h.emit(
+        "context_with_system",
+        { messages: structuredClone(res4.messages) },
+        { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+      ),
+    ).toBeUndefined();
+
+    // Aborted turn_end must NOT advance baseline -> retry at step 4 still injects
+    await h.emit(
+      "turn_end",
+      { outcome: "aborted", toolResults: [] },
+      { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+    );
+    const retry4 = await h.emit(
+      "context_with_system",
+      { messages: buildMsgsForBranch(sm) },
+      { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+    );
+    expect(retry4?.messages).toBeDefined();
+
+    // Completed turn_end commits baseline (using real post-stage assistant usage when present) & never persists acm:telemetry
+    const step5 = appendStep(sm, 5, {
+      desc: "post-view step 5",
+      resultText: "y".repeat(260_000),
+      usage: { input: 95_000, output: 500, totalTokens: 95_500 },
+    });
+    await h.emit(
+      "turn_end",
+      { outcome: "completed", messageEntryId: step5.asst.id, toolResults: [] },
+      { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+    );
+    expect(h.sentMessages.length).toBe(0);
+
+    // Steps 5, 6, 7 are within 4-step cooldown (1, 2, 3 steps after step 4) -> silent even with huge growth
+    expect(
+      await h.emit(
+        "context_with_system",
+        { messages: buildMsgsForBranch(sm) },
+        { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+      ),
+    ).toBeUndefined();
+    for (let s = 6; s <= 7; s++) {
+      appendStep(sm, s, { desc: `cooldown ${s}`, resultText: "z".repeat(80_000) });
+      expect(
+        await h.emit(
+          "context_with_system",
+          { messages: buildMsgsForBranch(sm) },
+          { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+        ),
+      ).toBeUndefined();
+    }
+
+    // Step 8 (4 steps after step 4) with > 60k growth fires again
+    appendStep(sm, 8, { desc: "step 8 error check", resultText: "fail", isError: true });
+    const res8 = await h.emit(
+      "context_with_system",
+      { messages: buildMsgsForBranch(sm) },
+      { sessionManager: sm, model: { contextWindow: 1_000_000 } },
+    );
+    expect(res8?.messages).toBeDefined();
+    const view8 = res8.messages[res8.messages.length - 1].content[1].text as string;
+    expect(view8).toContain("8 steps");
+    expect(view8).toContain("codemode (step 8 error check)  [err]");
+
+    // B. 10-step fallback fires on low-token grind; parallel multi-tool call counts as 1 step; breakdown shows heaviest 3 + recent 3 and folds unselected runs
+    const hSteps = createHarness();
+    const smSteps = createFakeSession("sess-mid-steps");
+    smSteps.append({ type: "message", message: { role: "user", content: "small grind" } } as any);
+    for (let s = 1; s <= 9; s++) {
+      const heavy = s === 2 || s === 5 ? "h".repeat(12_000) : "tiny";
+      appendStep(smSteps, s, {
+        desc: `grind ${s}`,
+        resultText: heavy,
+        multiTools: s === 4 ? 3 : 1,
+        commands: s === 6 ? [{ cmd: "git commit -m ok", exitCode: 0 }] : undefined,
+      });
+      const r = await hSteps.emit(
+        "context_with_system",
+        { messages: buildMsgsForBranch(smSteps) },
+        { sessionManager: smSteps, model: { contextWindow: 1_000_000 } },
+      );
+      expect(r).toBeUndefined();
+    }
+    appendStep(smSteps, 10, { desc: "grind 10", resultText: "tiny" });
+    const res10 = await hSteps.emit(
+      "context_with_system",
+      { messages: buildMsgsForBranch(smSteps) },
+      { sessionManager: smSteps, model: { contextWindow: 1_000_000 } },
+    );
+    expect(res10?.messages).toBeDefined();
+    const view10 = res10.messages[res10.messages.length - 1].content[1].text as string;
+    expect(view10).toContain("10 steps");
+    expect(view10).toContain("codemode (grind 2)");
+    expect(view10).toContain("codemode (grind 5)");
+    expect(view10).toContain("codemode (grind 10)");
+    // Unselected consecutive steps between heaviest and recent collapse into compact summary line
+    expect(view10).toMatch(/\(\d+ steps/);
+
+    // B2 (A2): mid-turn effective boundaries (genuine model switch, context_edit, compaction keeping old tail) reset step count scope, while no-op same-model model_change preserves it
+    for (const mode of ["switch", "edit", "compact", "same"] as const) {
+      const hScope = createHarness();
+      const smScope = createFakeSession(`sess-mid-scope-${mode}`);
+      smScope.append({ type: "model_change", provider: "local", modelId: "m-a" } as any);
+      smScope.append({ type: "message", message: { role: "user", content: "scope task" } } as any);
+      let keepId = "";
+      let editId = "";
+      for (let s = 1; s <= 9; s++) {
+        const st = appendStep(smScope, s, { desc: `pre-${s}`, resultText: "tiny" });
+        if (s === 2) keepId = st.asst.id;
+        if (s === 5) editId = st.lastRes.id;
+      }
+      if (mode === "switch") {
+        smScope.append({ type: "model_change", provider: "local", modelId: "m-b" } as any);
+      } else if (mode === "edit") {
+        smScope.append({ type: "context_edit", targetId: editId, replacement: [{ type: "text", text: "trimmed" }] } as any);
+      } else if (mode === "compact") {
+        smScope.append({ type: "compaction", summary: "mid summary", firstKeptEntryId: keepId, tokensBefore: 5_000 } as any);
+      } else {
+        smScope.append({ type: "model_change", provider: "local", modelId: "m-a" } as any);
+      }
+      const hits: number[] = [];
+      for (let s = 10; s <= 19; s++) {
+        appendStep(smScope, s, { desc: `post-${s}`, resultText: "tiny" });
+        const r = await hScope.emit(
+          "context_with_system",
+          { messages: buildMsgsForBranch(smScope) },
+          { sessionManager: smScope, model: { contextWindow: 1_000_000 } },
+        );
+        if (r?.messages) {
+          hits.push(s);
+          await hScope.emit(
+            "turn_end",
+            { outcome: "completed", toolResults: [] },
+            { sessionManager: smScope, model: { contextWindow: 1_000_000 } },
+          );
+        }
+      }
+      expect(hits).toEqual(mode === "same" ? [10] : [19]);
+    }
+
+    // B3 (A4): missing usage on step 1 does not drop step 1's in-scope growth when step 2 resumes usage
+    const hPre = createHarness();
+    const smPre = createFakeSession("sess-mid-pre-usage");
+    smPre.append({ type: "message", message: { role: "user", content: "read two big files" } } as any);
+    appendStep(smPre, 1, { desc: "no-usage step 1", resultText: "r".repeat(88_000) });
+    appendStep(smPre, 2, { desc: "usage resumes", resultText: "ok", usage: { input: 25_030, output: 10, totalTokens: 25_040 } });
+    appendStep(smPre, 3, { desc: "step 3", resultText: "ok", usage: { input: 25_060, output: 10, totalTokens: 25_070 } });
+    appendStep(smPre, 4, { desc: "step 4", resultText: "ok", usage: { input: 25_090, output: 10, totalTokens: 25_100 } });
+    const resPre = await hPre.emit(
+      "context_with_system",
+      { messages: buildMsgsForBranch(smPre) },
+      { sessionManager: smPre, model: { contextWindow: 128_000 } },
+    );
+    expect(resPre?.messages).toBeDefined();
+    expect(resPre.messages[resPre.messages.length - 1].content[1].text).toContain("<acm_view>");
+
+    // B4 (A10): trailing host tool-set update system patch does not block mid-turn delivery to trailing toolResult, while ordinary system messages are not skipped
+    const hPatch = createHarness();
+    const smPatch = createFakeSession("sess-mid-tool-patch");
+    smPatch.append({ type: "message", message: { role: "user", content: "search tools" } } as any);
+    for (let s = 1; s <= 10; s++) {
+      appendStep(smPatch, s, { desc: `patch-${s}`, resultText: "tiny" });
+    }
+    const patchMsgs: any[] = [
+      ...buildMsgsForBranch(smPatch),
+      { role: "system", content: "", toolsAdded: [{ name: "local_archive", description: "archive", parameters: {} }], timestamp: Date.now() },
+    ];
+    const resPatch = await hPatch.emit(
+      "context_with_system",
+      { messages: patchMsgs },
+      { sessionManager: smPatch, model: { contextWindow: 1_000_000 } },
+    );
+    expect(resPatch?.messages).toBeDefined();
+    expect(resPatch.messages.length).toBe(patchMsgs.length);
+    expect(resPatch.messages[resPatch.messages.length - 1].role).toBe("system");
+    expect(resPatch.messages[resPatch.messages.length - 1].toolsAdded[0].name).toBe("local_archive");
+    expect(resPatch.messages[resPatch.messages.length - 2].role).toBe("toolResult");
+    expect(resPatch.messages[resPatch.messages.length - 2].content[1].text).toContain("<acm_view>");
+    // Idempotency when re-entering with the trailing tool-set system patch intact
+    expect(
+      await hPatch.emit(
+        "context_with_system",
+        { messages: structuredClone(resPatch.messages) },
+        { sessionManager: smPatch, model: { contextWindow: 1_000_000 } },
+      ),
+    ).toBeUndefined();
+    // Ordinary trailing system message without toolsAdded/toolsRemoved is NOT skipped
+    const plainSysMsgs: any[] = [
+      ...buildMsgsForBranch(smPatch),
+      { role: "system", content: "plain system instruction", timestamp: Date.now() },
+    ];
+    expect(
+      await hPatch.emit(
+        "context_with_system",
+        { messages: plainSysMsgs },
+        { sessionManager: smPatch, model: { contextWindow: 1_000_000 } },
+      ),
+    ).toBeUndefined();
+
+    // B5 (R2-A14): idempotent re-projection of a single-result patched request preserves staged baseline commit at turn_end
+    const hReplay = createHarness();
+    const smReplay = createFakeSession("sess-mid-replay-commit");
+    smReplay.append({ type: "message", message: { role: "user", content: "replay cadence" } } as any);
+    for (let s = 1; s <= 10; s++) {
+      appendStep(smReplay, s, { desc: `rp-${s}`, resultText: "tiny" });
+    }
+    const rpMsgs10: any[] = [
+      ...buildMsgsForBranch(smReplay),
+      { role: "system", content: "", toolsAdded: [{ name: "local_archive", description: "archive", parameters: {} }], timestamp: Date.now() },
+    ];
+    const rpFirst = await hReplay.emit(
+      "context_with_system",
+      { messages: rpMsgs10 },
+      { sessionManager: smReplay, model: { contextWindow: 1_000_000 } },
+    );
+    expect(rpFirst?.messages).toBeDefined();
+    // Re-project the already-injected patched messages before consuming -> must return undefined WITHOUT clearing stagedMidViews
+    expect(
+      await hReplay.emit(
+        "context_with_system",
+        { messages: structuredClone(rpFirst.messages) },
+        { sessionManager: smReplay, model: { contextWindow: 1_000_000 } },
+      ),
+    ).toBeUndefined();
+    const rpStep11 = appendStep(smReplay, 11, { desc: "rp-11", resultText: "tiny" });
+    await hReplay.emit(
+      "turn_end",
+      { outcome: "completed", messageEntryId: rpStep11.asst.id, toolResults: [] },
+      { sessionManager: smReplay, model: { contextWindow: 1_000_000 } },
+    );
+    // Step 11 must now be in cooldown (baseline committed at step 10), not re-triggering
+    expect(
+      await hReplay.emit(
+        "context_with_system",
+        { messages: buildMsgsForBranch(smReplay) },
+        { sessionManager: smReplay, model: { contextWindow: 1_000_000 } },
+      ),
+    ).toBeUndefined();
+
+    // B6 (R2-A3): in-flight parallel tool results initiated before a model_change do not split into extra new-scope steps
+    const hFlight = createHarness();
+    const smFlight = createFakeSession("sess-mid-inflight-switch");
+    smFlight.append({ type: "model_change", provider: "local", modelId: "m-old" } as any);
+    smFlight.append({ type: "message", message: { role: "user", content: "in-flight switch" } } as any);
+    smFlight.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [0, 1, 2, 3].map((k) => ({ type: "toolCall", id: `inflight-${k}`, name: "read", arguments: { path: `f${k}.ts` } })),
+      },
+    } as any);
+    smFlight.append({ type: "model_change", provider: "local", modelId: "m-new" } as any);
+    for (let k = 0; k < 4; k++) {
+      smFlight.append({
+        type: "message",
+        message: { role: "toolResult", toolCallId: `inflight-${k}`, toolName: "read", content: [{ type: "text", text: "tiny" }] },
+      } as any);
+    }
+    const flightHits: number[] = [];
+    for (let s = 1; s <= 10; s++) {
+      appendStep(smFlight, s, { desc: `new-${s}`, resultText: "tiny" });
+      const r = await hFlight.emit(
+        "context_with_system",
+        { messages: buildMsgsForBranch(smFlight) },
+        { sessionManager: smFlight, model: { contextWindow: 1_000_000 } },
+      );
+      if (r?.messages) flightHits.push(s);
+    }
+    expect(flightHits).toEqual([10]);
+
+    // C. 48% fog line waits for 4-step floor, fires once per scope; 84% redline bypasses 4-step floor immediately & fires once per scope
+    const smFog = createFakeSession("sess-mid-fog");
+    smFog.append({ type: "message", message: { role: "user", content: "fog check" } } as any);
+    // Prior context already at 49% of 200k (= 98k) via usage
+    appendStep(smFog, 1, { desc: "s1", resultText: "ok", usage: { input: 97_000, output: 1_000, totalTokens: 98_000 } });
+    // Step 1 < 4-step floor -> fog waits
+    expect(evaluateMidTurnViewport(smFog.getBranch(), smFog.getEntries(), smFog.getSessionId(), 200_000, undefined)).toBeNull();
+    appendStep(smFog, 2, { desc: "s2", resultText: "ok", usage: { input: 98_100, output: 200, totalTokens: 98_300 } });
+    appendStep(smFog, 3, { desc: "s3", resultText: "ok", usage: { input: 98_400, output: 200, totalTokens: 98_600 } });
+    expect(evaluateMidTurnViewport(smFog.getBranch(), smFog.getEntries(), smFog.getSessionId(), 200_000, undefined)).toBeNull();
+    appendStep(smFog, 4, { desc: "s4", resultText: "ok", usage: { input: 98_700, output: 200, totalTokens: 98_900 } });
+    const fogHit = evaluateMidTurnViewport(smFog.getBranch(), smFog.getEntries(), smFog.getSessionId(), 200_000, undefined);
+    expect(fogHit).not.toBeNull();
+    expect(fogHit!.reason).toBe("fog");
+    expect(fogHit!.text).toContain("past 48% fog line");
+    expect(fogHit!.text).toContain("fog: Branch has crossed the 48% fog line");
+
+    // Next 4 steps still in fog with tiny growth must NOT re-trigger on fog alone
+    const fogBaseline = fogHit!.staged;
+    for (let s = 5; s <= 8; s++) {
+      appendStep(smFog, s, { desc: `s${s}`, resultText: "ok", usage: { input: 99_000 + s * 100, output: 100, totalTokens: 99_100 + s * 100 } });
+    }
+    expect(evaluateMidTurnViewport(smFog.getBranch(), smFog.getEntries(), smFog.getSessionId(), 200_000, fogBaseline)).toBeNull();
+
+    // 84% redline bypasses 4-step floor immediately (even at step 1 after turn start!)
+    const smRed = createFakeSession("sess-mid-red");
+    smRed.append({ type: "message", message: { role: "user", content: "redline check" } } as any);
+    appendStep(smRed, 1, { desc: "huge dump", resultText: "ok", usage: { input: 168_000, output: 1_000, totalTokens: 169_000 } });
+    const redHit = evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, undefined);
+    expect(redHit).not.toBeNull();
+    expect(redHit!.reason).toBe("redline");
+    expect(redHit!.text).toContain("past 84% limit");
+    expect(redHit!.text).toContain("limit: Branch is past the 84% physical context limit");
+
+    // Step 2 right after committed redline does NOT spam again
+    appendStep(smRed, 2, { desc: "after redline", resultText: "ok", usage: { input: 170_000, output: 500, totalTokens: 170_500 } });
+    expect(evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, redHit!.staged)).toBeNull();
+
+    // D. Post-graft branch without an active user entry omits { ref: "current_user" } from mid-turn hint
+    const smPostGraft = createFakeSession("sess-mid-postgraft");
+    smPostGraft.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\nsettled", {
+      kind: "acm_graft",
+      version: 1,
+      preserveVm: true,
+      target: "root",
+      targetId: null,
+      origin: null,
+      blocks: [{ kind: "synthesis", text: "settled" }],
+    }, true);
+    for (let s = 1; s <= 4; s++) {
+      appendStep(smPostGraft, s, { desc: `pg ${s}`, resultText: "p".repeat(100_000) });
+    }
+    const pgHit = evaluateMidTurnViewport(smPostGraft.getBranch(), smPostGraft.getEntries(), smPostGraft.getSessionId(), 1_000_000, undefined);
+    expect(pgHit).not.toBeNull();
+    expect(pgHit!.text).not.toContain('{ ref: "current_user" }');
+    expect(pgHit!.text).toContain('{ range: ["L<start>", "leaf"] }');
   });
 });

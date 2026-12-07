@@ -14,7 +14,7 @@
 | `src/index.ts` | 扩展入口（`createAcmExtension`）；注册 5 个 `acm_*` 工具及 `before_agent_start`、`context`、`turn_end`、清理钩子；实现 `acm_path` 的逐节点与 `view: "turns"` 回合视图 |
 | `src/coords.ts` | 会话索引与 `L<n>`（1-indexed `.jsonl` 行号）坐标解析；`resolveSetupRootId`、`sliceEffectiveBranch`、`isSafeGraftTarget`、`findNearestSafeEntry`、效果/页/图文提取与 token 估算 |
 | `src/graft.ts` | `prepareGraft`（校验目标/语义别名/payload 块与 92% 预算保护）、`collectDepartedPageIds`、`formatPlainGraftSummary`、`projectAcmContext`（相邻 `TextContent` 以 `"\n\n"` 合并、保留图文交错顺序、校验 `context_edit(null)` 与跨会话 `/fork` 缺失引用） |
-| `src/telemetry.ts` | 共享分支拓扑计算、无状态去分母稀疏脉搏（默认步长 `min(60k, max(20k, 12% window))`）、48% 起雾线、84% 物理红线单次预警，以及用户回合边界临时 `<acm_view>` 视口生成 |
+| `src/telemetry.ts` | 共享分支拓扑计算、用户回合边界临时 `<acm_view>` 视口与单轮中段步骤拆解临时 `<acm_view>`（纯内存基准、4 步冷却下限、`min(60k, max(20k, 12% window))` 步长 / 10 步兜底 / 48% 起雾线 / 84% 红线豁免），以及历史 `acm:telemetry` 脱敏兼容 |
 | `src/guidance.ts` | 注入给模型的英文 `<acm_core>` 引导文案（`ACM_DAO_GUIDANCE`）与导出给 `pi-codemode` 的 `ACM_CODEMODE_TOOL_ADAPTERS` 常量 |
 
 ## 5 个原语
@@ -32,7 +32,7 @@
 - **坐标与持久引用**：`.jsonl` 第 1 行为 session header，第 `i` 个 entry 位于 `L(i + 2)`。跨分支持久引用同时记录 `{ sessionId, entryId, line }`，经 `/fork` 到不同会话且源节点不存在时显式投影为 `[missing ref · L<n>]`，绝不按行号误指。
 - **安全锚点与原子提交**：目标节点祖先链上不得存在未配对 `toolCall`；`acm_graft` 仅在 `turn_end` 且 `outcome === "completed"`、无 error、未 abort、匹配当前 batch 时调用 `branchWithSummary` 提交，同一 batch 内拒绝二次暂存。
 - **脱敏边界**：被 `context_edit(null)` 隐藏的节点不可作为 graft 目标或引用，不进入 `acm_path`/`acm_search`/`acm_read`，也不会把正文静态烘焙进 `branch_summary.summary` 或移交 `@pN` 页。
-- **前缀缓存与投影**：不改写已提交的用户历史消息；稀疏脉搏为只追加 `acm:telemetry` 自定义消息；用户回合边界（存在前置工具历史时）在 `context_with_system` 阶段临时投影不落盘的 `<acm_view>`（支持 `supportsMidConvoSystemMessages` 时走中段 `role: "system"`，否则仅对本次请求克隆追加到最新 `user` 末尾，不碰前序前缀）；`projectAcmContext` 合并相邻文本块（`"\n\n"`）防 provider 粘连，同时保持单节点内多图文字交错顺序。
+- **前缀缓存与投影**：不改写已提交的历史消息，不再向 `.jsonl` 永久写入新的 `acm:telemetry`（保留对旧历史中已有脉搏的跳过与脱敏过滤）；用户回合边界（存在前置工具历史时）与单轮工具循环中段（在最新 `toolResult` 克隆体末尾）均在 `context_with_system` 阶段临时投影不落盘的 `<acm_view>`，下一拍自动消失；`projectAcmContext` 合并相邻文本块（`"\n\n"`）防 provider 粘连，同时保持单节点内多图文字交错顺序。
 
 ## 与 `pi-codemode` 的薄适配契约
 

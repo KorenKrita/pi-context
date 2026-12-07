@@ -7,6 +7,7 @@ import {
   cleanText,
   entryRole,
   estimateEntryTokens,
+  extractAssistantUsageTokens,
   extractNodeEffects,
   extractNodeImages,
   extractNodePageIds,
@@ -39,8 +40,10 @@ import {
   ACM_TELEMETRY_CUSTOM_TYPE,
   buildTurnViewport,
   DEFAULT_TELEMETRY_CONFIG,
-  evaluateTelemetryPulse,
+  evaluateMidTurnViewport,
   isRedactedTelemetryEntry,
+  type MidTurnBaseline,
+  type StagedMidTurnView,
   type TelemetryConfig,
 } from "./telemetry.js";
 
@@ -57,7 +60,11 @@ export {
   ACM_TELEMETRY_CUSTOM_TYPE,
   buildTurnViewport,
   DEFAULT_TELEMETRY_CONFIG,
+  evaluateMidTurnViewport,
   evaluateTelemetryPulse,
+  type MidTurnBaseline,
+  type MidTurnViewportResult,
+  type StagedMidTurnView,
   type TelemetryConfig,
 } from "./telemetry.js";
 
@@ -812,12 +819,32 @@ function isAcmInjectedMessage(message: unknown): boolean {
   return Boolean(message && typeof message === "object" && (message as Record<string, unknown>)[ACM_VIEW_INJECTED] === true);
 }
 
+function isHostToolSetUpdateSystemMessage(message: unknown): boolean {
+  if (!message || typeof message !== "object") return false;
+  const m = message as { role?: unknown; toolsAdded?: unknown; toolsRemoved?: unknown };
+  if (m.role !== "system") return false;
+  const hasAdded = Array.isArray(m.toolsAdded) && m.toolsAdded.length > 0;
+  const hasRemoved = Array.isArray(m.toolsRemoved) && m.toolsRemoved.length > 0;
+  return hasAdded || hasRemoved;
+}
+
 function findLastNonCustomMessageIndex(messages: readonly AgentMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (isAcmInjectedMessage(msg)) continue;
     const role = (msg as { role?: unknown }).role;
+    if (role === "system" && isAcmInjectedMessage(msg)) continue;
     if (role !== "custom") return i;
+  }
+  return -1;
+}
+
+function findTrailingMidTurnToolResultIndex(messages: readonly AgentMessage[], startIdx: number): number {
+  for (let i = startIdx; i >= 0; i--) {
+    const msg = messages[i];
+    const role = (msg as { role?: unknown }).role;
+    if (role === "system" && isAcmInjectedMessage(msg)) continue;
+    if (role === "custom" || isHostToolSetUpdateSystemMessage(msg)) continue;
+    return role === "toolResult" ? i : -1;
   }
   return -1;
 }
@@ -859,6 +886,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
   return function registerAcmExtension(pi: ExtensionAPI): void {
     const pendingGrafts = new WeakMap<object, PendingGraft>();
+  const midTurnBaselines = new WeakMap<object, Map<string, MidTurnBaseline>>();
+  const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
 
     pi.registerTool({
       name: "acm_tree",
@@ -1064,13 +1093,23 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
       if (disableTelemetry) return fallbackResult;
       const lastNonCustomIdx = findLastNonCustomMessageIndex(filtered);
-      if (lastNonCustomIdx < 0 || (filtered[lastNonCustomIdx] as { role?: unknown }).role !== "user") {
+      if (lastNonCustomIdx < 0) return fallbackResult;
+      const lastRole = (filtered[lastNonCustomIdx] as { role?: unknown }).role;
+      const midToolIdx =
+        lastRole === "toolResult"
+          ? lastNonCustomIdx
+          : isHostToolSetUpdateSystemMessage(filtered[lastNonCustomIdx])
+            ? findTrailingMidTurnToolResultIndex(filtered, lastNonCustomIdx - 1)
+            : -1;
+      if (lastRole !== "user" && midToolIdx < 0) {
+        stagedMidViews.delete(sm as object);
         return fallbackResult;
       }
-      // Idempotency across both routes using an ephemeral marker key preserved across
-      // structuredClone in ExtensionRunner.emitContext (never scans literal user prose).
-      if (isAcmInjectedMessage(filtered[lastNonCustomIdx])) return fallbackResult;
-      for (let i = lastNonCustomIdx + 1; i < filtered.length; i++) {
+      const targetIdx = lastRole === "user" ? lastNonCustomIdx : midToolIdx;
+      // Idempotency across routes using an ephemeral marker key preserved across
+      // structuredClone in ExtensionRunner.emitContext (never scans literal prose).
+      if (isAcmInjectedMessage(filtered[targetIdx])) return fallbackResult;
+      for (let i = targetIdx + 1; i < filtered.length; i++) {
         if (isAcmInjectedMessage(filtered[i])) return fallbackResult;
       }
 
@@ -1078,100 +1117,174 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         model?: { contextWindow?: number; compat?: { supportsMidConvoSystemMessages?: boolean } };
       }).model;
       const contextWindow = model?.contextWindow ?? 0;
-      const viewText = buildTurnViewport(branch, allEntries, sessionId, contextWindow, telemetryCfg);
-      if (!viewText) return fallbackResult;
 
-      if (model?.compat?.supportsMidConvoSystemMessages === true) {
-        const injected = {
-          role: "system",
-          content: viewText,
-          timestamp: Date.now(),
-          [ACM_VIEW_INJECTED]: true,
-        } as unknown as AgentMessage;
-        return { messages: [...filtered, injected] as typeof event.messages };
+      if (lastRole === "user") {
+        stagedMidViews.delete(sm as object);
+        const viewText = buildTurnViewport(branch, allEntries, sessionId, contextWindow, telemetryCfg);
+        if (!viewText) return fallbackResult;
+
+        if (model?.compat?.supportsMidConvoSystemMessages === true) {
+          const injected = {
+            role: "system",
+            content: viewText,
+            timestamp: Date.now(),
+            [ACM_VIEW_INJECTED]: true,
+          } as unknown as AgentMessage;
+          return { messages: [...filtered, injected] as typeof event.messages };
+        }
+
+        const target = filtered[lastNonCustomIdx] as { role: "user"; content: unknown };
+        const updatedUser =
+          typeof target.content === "string"
+            ? { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true }
+            : Array.isArray(target.content)
+              ? {
+                  ...target,
+                  content: [...target.content, { type: "text" as const, text: `\n\n${viewText}` }],
+                  [ACM_VIEW_INJECTED]: true,
+                }
+              : target;
+        if (updatedUser === target) return fallbackResult;
+        const projected = filtered.slice();
+        projected[lastNonCustomIdx] = updatedUser as unknown as AgentMessage;
+        return { messages: projected as typeof event.messages };
       }
 
-      const target = filtered[lastNonCustomIdx] as { role: "user"; content: unknown };
-      const updatedUser =
-        typeof target.content === "string"
-          ? { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true }
-          : Array.isArray(target.content)
+      // Mid-turn tool-loop route: clone the trailing toolResult and append an ephemeral
+      // <acm_view> text block (cross-protocol safe on Anthropic, Bedrock, Gemini, and OpenAI).
+      const sessionBaselines = midTurnBaselines.get(sm as object);
+      const midView = evaluateMidTurnViewport(branch, allEntries, sessionId, contextWindow, sessionBaselines, telemetryCfg);
+      if (!midView) {
+        stagedMidViews.delete(sm as object);
+        return fallbackResult;
+      }
+
+      const targetTool = filtered[midToolIdx] as { role: "toolResult"; content: unknown };
+      const updatedTool =
+        typeof targetTool.content === "string"
+          ? { ...targetTool, content: `${targetTool.content}\n\n${midView.text}`, [ACM_VIEW_INJECTED]: true }
+          : Array.isArray(targetTool.content)
             ? {
-                ...target,
-                content: [...target.content, { type: "text" as const, text: `\n\n${viewText}` }],
+                ...targetTool,
+                content: [...targetTool.content, { type: "text" as const, text: `\n\n${midView.text}` }],
                 [ACM_VIEW_INJECTED]: true,
               }
-            : target;
-      if (updatedUser === target) return fallbackResult;
+            : targetTool;
+      if (updatedTool === targetTool) {
+        stagedMidViews.delete(sm as object);
+        return fallbackResult;
+      }
+      stagedMidViews.set(sm as object, { staged: midView.staged, leafId: sm.getLeafId() });
       const projected = filtered.slice();
-      projected[lastNonCustomIdx] = updatedUser as unknown as AgentMessage;
+      projected[midToolIdx] = updatedTool as unknown as AgentMessage;
       return { messages: projected as typeof event.messages };
     });
 
     pi.on("turn_end", (event, ctx) => {
       const sm = ctx.sessionManager as unknown as HostSessionManager;
+      const aborted = Boolean((ctx as { signal?: AbortSignal }).signal?.aborted);
+      const stagedRecord = stagedMidViews.get(sm as object);
+      if (stagedRecord) stagedMidViews.delete(sm as object);
+
       const pending = pendingGrafts.get(sm as object);
+      let graftCommitted = false;
       if (pending) {
         pendingGrafts.delete(sm as object);
         const anyError = event.toolResults.some((r) => r.isError);
-        const aborted = Boolean((ctx as { signal?: AbortSignal }).signal?.aborted);
-        if (event.outcome !== "completed" || aborted || anyError || event.messageEntryId !== pending.batchEntryId) {
-          return undefined;
+        if (event.outcome === "completed" && !aborted && !anyError && event.messageEntryId === pending.batchEntryId) {
+          const entries = sm.getEntries();
+          const activeBranch = sm.getBranch();
+          const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+          if (!pending.prepared.targetId || !index.hiddenIds.has(pending.prepared.targetId)) {
+            const safeOriginEntry = findNearestSafeEntry(index.byId, sm.getLeafId(), index.hiddenIds);
+            const origin = safeOriginEntry ? makeDurableRef(index, safeOriginEntry.id) : null;
+            const handedOffPageIds = collectDepartedPageIds(index, activeBranch, pending.prepared.targetId);
+            const plainSummary = formatPlainGraftSummary(index, pending.prepared, origin);
+            const details: AcmGraftDetails = {
+              kind: "acm_graft",
+              version: 1,
+              preserveVm: !pending.clearVm,
+              ...(handedOffPageIds.length > 0 ? { handedOffPageIds } : {}),
+              target: pending.prepared.targetDisplay,
+              targetId: pending.prepared.targetId,
+              origin,
+              blocks: pending.prepared.blocks,
+            };
+            sm.branchWithSummary(
+              pending.prepared.targetId,
+              plainSummary,
+              details as unknown as Record<string, unknown>,
+              true,
+            );
+            graftCommitted = true;
+          }
         }
-        const entries = sm.getEntries();
-        const activeBranch = sm.getBranch();
-        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
-        if (pending.prepared.targetId && index.hiddenIds.has(pending.prepared.targetId)) {
-          return undefined;
+      }
+      if (graftCommitted) return undefined;
+
+      if (disableTelemetry || !stagedRecord || event.outcome !== "completed" || aborted) return undefined;
+
+      // Calibrate baselineTokens using the actual provider inputTokens of the assistant entry
+      // appended strictly after the staged leaf (minus the ephemeral view itself) when available.
+      const stagedMid = stagedRecord.staged;
+      let calibratedTokens = stagedMid.baselineTokens;
+      let calibratedSource = stagedMid.baselineSource;
+      const activeBranch = sm.getBranch();
+      const stagedLeafIdx = stagedRecord.leafId
+        ? activeBranch.findIndex((e) => e.id === stagedRecord.leafId)
+        : -1;
+      const searchStartIdx = stagedLeafIdx >= 0 ? stagedLeafIdx + 1 : activeBranch.length;
+      let responseEntry: SessionEntry | undefined;
+      if (typeof event.messageEntryId === "string" && event.messageEntryId.length > 0) {
+        for (let i = activeBranch.length - 1; i >= searchStartIdx; i--) {
+          if (activeBranch[i]!.id === event.messageEntryId) {
+            responseEntry = activeBranch[i];
+            break;
+          }
         }
-        const safeOriginEntry = findNearestSafeEntry(index.byId, sm.getLeafId(), index.hiddenIds);
-        const origin = safeOriginEntry ? makeDurableRef(index, safeOriginEntry.id) : null;
-        const handedOffPageIds = collectDepartedPageIds(index, activeBranch, pending.prepared.targetId);
-        const plainSummary = formatPlainGraftSummary(index, pending.prepared, origin);
-        const details: AcmGraftDetails = {
-          kind: "acm_graft",
-          version: 1,
-          preserveVm: !pending.clearVm,
-          ...(handedOffPageIds.length > 0 ? { handedOffPageIds } : {}),
-          target: pending.prepared.targetDisplay,
-          targetId: pending.prepared.targetId,
-          origin,
-          blocks: pending.prepared.blocks,
-        };
-        sm.branchWithSummary(
-          pending.prepared.targetId,
-          plainSummary,
-          details as unknown as Record<string, unknown>,
-          true,
-        );
-        return undefined;
+      }
+      if (!responseEntry) {
+        for (let i = activeBranch.length - 1; i >= searchStartIdx; i--) {
+          const cand = activeBranch[i]!;
+          if (cand.type === "message" && cand.message.role === "assistant") {
+            responseEntry = cand;
+            break;
+          }
+        }
+      }
+      if (responseEntry) {
+        const usage = extractAssistantUsageTokens(responseEntry);
+        if (usage && usage.inputTokens > 0) {
+          calibratedTokens = Math.max(0, usage.inputTokens - stagedMid.viewTokens);
+          calibratedSource = "actual";
+        }
       }
 
-      if (disableTelemetry || event.outcome !== "completed") return undefined;
-      const contextWindow = (ctx as { model?: { contextWindow?: number } }).model?.contextWindow ?? 0;
-      const pulse = evaluateTelemetryPulse(
-        sm.getBranch(),
-        sm.getEntries(),
-        sm.getSessionId(),
-        contextWindow,
-        telemetryCfg,
-      );
-      if (pulse) {
-        pi.sendMessage(
-          {
-            customType: ACM_TELEMETRY_CUSTOM_TYPE,
-            content: pulse.text,
-            display: false,
-            details: pulse.details,
-          },
-          { triggerTurn: false },
-        );
+      let map = midTurnBaselines.get(sm as object);
+      if (!map) {
+        map = new Map<string, MidTurnBaseline>();
+        midTurnBaselines.set(sm as object, map);
       }
+      if (!map.has(stagedMid.scopeKey) && map.size >= 32) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      map.set(stagedMid.scopeKey, {
+        scopeKey: stagedMid.scopeKey,
+        lastViewStepCount: stagedMid.lastViewStepCount,
+        baselineTokens: calibratedTokens,
+        baselineSource: calibratedSource,
+        fogEmitted: stagedMid.fogEmitted,
+        redlineEmitted: stagedMid.redlineEmitted,
+      });
       return undefined;
     });
 
     const clearPending = (_e: unknown, ctx: ExtensionContext) => {
-      pendingGrafts.delete(ctx.sessionManager as object);
+      const key = ctx.sessionManager as object;
+      pendingGrafts.delete(key);
+      stagedMidViews.delete(key);
+      midTurnBaselines.delete(key);
     };
     pi.on("agent_end", clearPending);
     pi.on("session_start", clearPending);
