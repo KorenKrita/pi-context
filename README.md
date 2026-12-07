@@ -19,7 +19,7 @@ Exposed as standard Pi tools and mapped to `acm.*` when paired with `pi-codemode
 ## Key Properties
 
 - **Unified `L<n>` coordinates**: 1-indexed `.jsonl` line numbers for display/input, backed by durable `(sessionId, entryId, line)` persistence on disk with strict `/fork` and branch-local `context_edit(null)` enforcement.
-- **No auto-folding**: Silent during normal turns; emits a sparse objective telemetry pulse every `min(60k, max(20k, 12% window))` net growth (appending `· leaf L<n>`) and a single 88% physical redline warning.
+- **No auto-folding**: Emits denominator-free sparse topology pulses every `min(60k, max(20k, 12% window))` net growth, an ephemeral `<acm_view>` branch mirror at new user turns once prior tool activity exists (mid-convo `system` when supported, user-tail fallback otherwise), a soft **48% fog line**, and a single **84% physical redline** warning.
 - **Thin `pi-codemode` integration**: `branch_summary.details` writes `preserveVm: !clearVm` and `handedOffPageIds`; no private event buses.
 
 ## Verification

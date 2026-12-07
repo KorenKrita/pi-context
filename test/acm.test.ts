@@ -8,7 +8,9 @@ import {
   ACM_CORE_MARKER,
   ACM_TELEMETRY_CUSTOM_TYPE,
   buildSessionIndex,
+  buildTurnViewport,
   createAcmExtension,
+  DEFAULT_TELEMETRY_CONFIG,
   evaluateTelemetryPulse,
   isSafeGraftTarget,
   prepareGraft,
@@ -425,34 +427,36 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(rBad.isError).toBe(true);
   });
 
-  test("5. Sparse objective telemetry uses min(60k, max(20k, 12%)) step, appends safe leaf L<n>, resets after graft, and fires single 88% redline", async () => {
+  test("5. Sparse objective telemetry uses min(60k, max(20k, 12%)) step, omits window denominator below 84%, appends safe leaf L<n>, and fires single 84% redline", async () => {
     const sm = createFakeSession("sess-tel");
-    // 100k window -> step = min(60k, max(20k, 12k)) = 20k, redline = 88k
+    // 100k window -> step = min(60k, max(20k, 12k)) = 20k, fog = 48k, redline = 84k
     sm.append({ type: "message", message: { role: "user", content: "u".repeat(4000) } } as any); // L2 (~1k)
     sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "a".repeat(8000) }] } } as any); // L3 (~2k)
     expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
 
-    // Grow by 20k tool output -> triggers pulse with safe leaf coordinate
+    // Grow by 20k tool output -> triggers denominator-free topology pulse with safe leaf coordinate
     sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "text", text: "t".repeat(80_000) }] } } as any); // L4 (~20k)
     const p1 = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000);
     expect(p1).not.toBeNull();
     expect(p1!.details.redline).toBe(false);
     expect(p1!.details.safeLeaf).toBe("L4");
-    expect(p1!.text).toContain("[context: 23k / 100k (23%)");
-    expect(p1!.text).toContain("tool 87%");
+    expect(p1!.text).toContain("[branch: 23k live");
+    expect(p1!.text).not.toContain("/ 100k");
+    expect(p1!.text).toContain("tool 20k");
     expect(p1!.text).toContain("· leaf L4]");
+    expect(p1!.text).toContain("L2..L4");
 
     // Persist pulse -> next evaluation without growth stays silent
     sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: p1!.text, display: false, details: p1!.details } as any);
     expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
 
-    // Push past 88% redline -> emits redline once, then stays silent until graft
-    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "t".repeat(280_000) }] } } as any); // L6 (+70k -> 93k)
+    // Push past 84% redline -> emits redline once, then stays silent until graft
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "t".repeat(252_000) }] } } as any); // L6 (+63k -> 86k >= 84k)
     const pRed = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000);
     expect(pRed).not.toBeNull();
     expect(pRed!.details.redline).toBe(true);
     expect(pRed!.details.safeLeaf).toBe("L6");
-    expect(pRed!.text).toContain("· leaf L6] — approaching model context limit");
+    expect(pRed!.text).toContain("· leaf L6] — approaching model context limit (84%)");
     sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: pRed!.text, display: false, details: pRed!.details } as any);
     expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
 
@@ -1191,7 +1195,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const treeTok = (lblTree.structuredContent as { branches: Array<{ estimatedTokens: number }> }).branches[0]!.estimatedTokens;
     expect(lblPulse?.details.totalTokens).toBe(treeTok);
   });
-  test("13. Telemetry uses real provider usage + liveScale calibration, isolates compaction/edit/model boundaries, and fires accurate 88% redline", async () => {
+  test("13. Telemetry uses real provider usage + liveScale calibration, isolates compaction/edit/model boundaries, and fires accurate 84% redline", async () => {
     // Turn 1 with 60k static system prompt overhead must not false-fire a 60k growth pulse
     const sm = createFakeSession("sess-real-cal");
     sm.append({ type: "message", message: { role: "user", content: "你好，帮我查一下这个问题" } } as any);
@@ -1205,7 +1209,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     } as any);
     expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
 
-    // Real provider usage reaching 88% (923.5k) fires redline even when raw char estimate is much lower
+    // Real provider usage reaching 84% (881.5k >= 880,803) fires redline even when raw char estimate is much lower
     const bigToolEntry = sm.append({
       type: "message",
       message: { role: "toolResult", toolCallId: "c1", toolName: "codemode", content: [{ type: "text", text: "中文日志结果".repeat(4000) }] },
@@ -1215,26 +1219,26 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       message: {
         role: "assistant",
         content: [{ type: "text", text: "分析完成" }],
-        usage: { input: 3_000, output: 500, cacheRead: 920_000, cacheWrite: 0, totalTokens: 923_500 },
+        usage: { input: 1_000, output: 500, cacheRead: 880_000, cacheWrite: 0, totalTokens: 881_500 },
       },
     } as any);
     const pRed = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
     expect(pRed).not.toBeNull();
     expect(pRed!.details.redline).toBe(true);
     expect(pRed!.details.totalSource).toBe("actual");
-    expect(pRed!.details.totalTokens).toBe(923_500);
-    expect(pRed!.text).toContain("924k / 1049k (88%)");
+    expect(pRed!.details.totalTokens).toBe(881_500);
+    expect(pRed!.text).toContain("882k / 1049k (84%)");
 
     // Persist pulse -> +10k stays silent, +62k fires exact real delta
     sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: pRed!.text, display: false, details: pRed!.details } as any);
     sm.append({
       type: "message",
-      message: { role: "assistant", content: [{ type: "text", text: "s1" }], usage: { input: 933_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 933_500 } },
+      message: { role: "assistant", content: [{ type: "text", text: "s1" }], usage: { input: 891_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 891_500 } },
     } as any);
     expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
     sm.append({
       type: "message",
-      message: { role: "assistant", content: [{ type: "text", text: "s2" }], usage: { input: 985_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 985_500 } },
+      message: { role: "assistant", content: [{ type: "text", text: "s2" }], usage: { input: 943_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 943_500 } },
     } as any);
     const pNext = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
     expect(pNext!.details.redline).toBe(false);
@@ -1418,5 +1422,203 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     if (bashPrep.ok) {
       expect(bashPrep.prepared.estimatedResultTokens).toBeGreaterThanOrEqual(40_000);
     }
+  });
+
+  test("15. Ephemeral <acm_view> projects at user-turn boundaries (mid-convo system vs user fallback), enforces 48% fog / 84% redline, honors redaction, and stays silent on chitchat/tool-loops", async () => {
+    expect(DEFAULT_TELEMETRY_CONFIG.fogRatio).toBe(0.48);
+    expect(DEFAULT_TELEMETRY_CONFIG.redlineRatio).toBe(0.84);
+
+    // 1. Fresh Turn 1 and pure chitchat (no prior tool activity) -> no <acm_view>
+    const smChat = createFakeSession("sess-chat-only");
+    smChat.append({ type: "message", message: { role: "user", content: "hi" } } as any);
+    expect(buildTurnViewport(smChat.getBranch(), smChat.getEntries(), smChat.getSessionId(), 1_000_000)).toBeNull();
+    smChat.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "hello" }] } } as any);
+    smChat.append({ type: "message", message: { role: "user", content: "how are you" } } as any);
+    expect(buildTurnViewport(smChat.getBranch(), smChat.getEntries(), smChat.getSessionId(), 1_000_000)).toBeNull();
+
+    // 2. Branch with prior tool activity + trailing day-pulse custom message -> emits denominator-free <acm_view> below 48%
+    const sm = createFakeSession("sess-view");
+    sm.append({ type: "message", message: { role: "user", content: "audit repo A" } } as any); // L2
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "checking" }], usage: { input: 35_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 35_100 } } } as any); // L3
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "codemode",
+        content: [{ type: "text", text: "x".repeat(40_000) }],
+        details: { verifiedEffects: { writes: [{ path: "src/a.ts", op: "edit" }], commands: [{ cmd: "git commit -m fix", exitCode: 0 }] } },
+      },
+    } as any); // L4
+    const secret = sm.append({ type: "message", message: { role: "user", content: "SECRET_SHOULD_NOT_APPEAR" } } as any); // L5
+    sm.append({ type: "context_edit", targetId: secret.id, replacement: null } as any); // L6
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "done repo A" }], usage: { input: 200_000, output: 200, cacheRead: 0, cacheWrite: 0, totalTokens: 200_200 } } } as any); // L7
+
+    // Mid-turn (last entry is assistant/toolResult) -> buildTurnViewport returns null
+    expect(buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_000_000)).toBeNull();
+
+    // New user turn + trailing day-pulse custom_message
+    sm.append({ type: "message", message: { role: "user", content: "now work on repo B" } } as any); // L8
+    sm.append({ type: "custom_message", customType: "day-pulse", content: "<day_pulse_tick>ok</day_pulse_tick>", display: false } as any); // L9
+
+    const view200k = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_000_000);
+    expect(view200k).not.toBeNull();
+    expect(view200k!).toContain("<acm_view>");
+    expect(view200k!).toContain("200k live");
+    expect(view200k!).not.toContain("/ 1000k");
+    expect(view200k!).not.toContain("fog line");
+    expect(view200k!).not.toContain("SECRET_SHOULD_NOT_APPEAR");
+    expect(view200k!).toContain("1 writes");
+    expect(view200k!).toContain("1 commit");
+    expect(view200k!).toContain('to = ancestor to KEEP');
+    expect(view200k!).toContain('current ask: L8 "now work on repo B"');
+
+    // 3. Past 48% fog line (200k on 400k window = 50% >= 48% -> 192k fog line, < 84% = 336k)
+    const viewFog = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 400_000);
+    expect(viewFog).not.toBeNull();
+    expect(viewFog!).toContain("past 48% fog line");
+    expect(viewFog!).toContain("192k");
+    expect(viewFog!).toContain("fog: Branch has crossed the 48% fog line");
+    expect(viewFog!).not.toContain("limit: Branch is past the 84%");
+
+    // 4. Past 84% physical redline (200k on 230k window = 87% >= 84% -> 193k limit)
+    const viewRed = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 230_000);
+    expect(viewRed).not.toBeNull();
+    expect(viewRed!).toContain("past 84% limit");
+    expect(viewRed!).toContain("limit: Branch is past the 84% physical context limit");
+
+    // 5. context_with_system hook routing (A7: keeps context hook untouched so host never folds mid-convo system patches into head)
+    const h = createHarness();
+    const baseMsgs: any[] = [
+      { role: "system", content: "leading prompt" },
+      { role: "user", content: "audit repo A" },
+      { role: "assistant", content: [{ type: "text", text: "done repo A" }] },
+      { role: "system", content: "mid-convo section patch" },
+      { role: "user", content: [{ type: "text", text: "What does literal <acm_view> mean?" }] },
+      { role: "custom", customType: "day-pulse", content: "<day_pulse_tick>ok</day_pulse_tick>" },
+    ];
+    const origUserContentRef = baseMsgs[4].content;
+
+    // context hook alone does not inject <acm_view> (preserves mid-convo system patch placement)
+    const ctxOnly = await h.emit(
+      "context",
+      { messages: baseMsgs.filter((m) => m.role !== "system") },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
+    );
+    expect(ctxOnly).toBeUndefined();
+
+    // mid-convo system route preserves prior mid-convo system patch at index 3 and dedups on re-entry (A7, A9)
+    const midSysRes = await h.emit(
+      "context_with_system",
+      { messages: baseMsgs },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
+    );
+    expect(midSysRes?.messages).toBeDefined();
+    expect(midSysRes.messages.length).toBe(baseMsgs.length + 1);
+    expect(midSysRes.messages[3].content).toBe("mid-convo section patch");
+    expect(midSysRes.messages[midSysRes.messages.length - 1].role).toBe("system");
+    expect(midSysRes.messages[midSysRes.messages.length - 1].content).toContain("<acm_view>");
+    // Re-running context_with_system on already-projected messages must NOT add a 2nd <acm_view>
+    const midSysRe = await h.emit(
+      "context_with_system",
+      { messages: structuredClone(midSysRes.messages) },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
+    );
+    expect(midSysRe).toBeUndefined();
+    expect(baseMsgs[4].content).toBe(origUserContentRef);
+    expect(baseMsgs[4].content.length).toBe(1);
+
+    // Fallback route still injects even when user prose contains literal "<acm_view>", and dedups via Symbol (A9)
+    const fallbackRes = await h.emit(
+      "context_with_system",
+      { messages: baseMsgs },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: false } } },
+    );
+    expect(fallbackRes?.messages).toBeDefined();
+    expect(fallbackRes.messages.length).toBe(baseMsgs.length);
+    expect(fallbackRes.messages[4].content).toHaveLength(2);
+    expect(fallbackRes.messages[4].content[1].text).toContain("<acm_view>");
+    const fallbackRe = await h.emit(
+      "context_with_system",
+      { messages: structuredClone(fallbackRes.messages) },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: false } } },
+    );
+    expect(fallbackRe).toBeUndefined();
+    expect(baseMsgs[4].content).toBe(origUserContentRef);
+    expect(baseMsgs[4].content.length).toBe(1);
+
+    // Mid-turn toolResult -> context_with_system does NOT inject <acm_view>
+    const toolMsgs: any[] = [
+      ...baseMsgs,
+      { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "codemode", arguments: {} }] },
+      { role: "toolResult", toolCallId: "tc1", toolName: "codemode", content: [{ type: "text", text: "ok" }] },
+    ];
+    const toolRes = await h.emit(
+      "context_with_system",
+      { messages: toolMsgs },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
+    );
+    expect(toolRes).toBeUndefined();
+
+    // 6. R1-A10 & R2-A1: context_with_system strips redacted old pulses while preserving mid-convo system patches (even when telemetry disabled)
+    const smRed = createFakeSession("sess-redact-pulse");
+    const leakUser = smRed.append({ type: "message", message: { role: "user", content: "CONFIDENTIAL-CASE-99" } } as any);
+    smRed.append({ type: "message", message: { role: "toolResult", toolCallId: "r1", toolName: "codemode", content: [{ type: "text", text: "z".repeat(100_000) }] } } as any);
+    const oldPulse = evaluateTelemetryPulse(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 100_000)!;
+    expect(oldPulse.text).toContain("CONFIDENTIAL-CASE-99");
+    expect(oldPulse.details.previewEntryIds).toContain(leakUser.id);
+    const pulseEntry = smRed.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: oldPulse.text, display: false, details: oldPulse.details } as any);
+    smRed.append({ type: "context_edit", targetId: leakUser.id, replacement: null } as any);
+    const hDisabled = createHarness({ disableTelemetry: true });
+    const redSysMsgs: any[] = [
+      { role: "system", content: "head" },
+      { role: "custom", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: oldPulse.text, timestamp: new Date(pulseEntry.timestamp).getTime() },
+      { role: "system", content: "mid-patch" },
+      { role: "user", content: "next question" },
+    ];
+    expect(await hDisabled.emit("context", { messages: redSysMsgs.filter((m) => m.role !== "system") }, { sessionManager: smRed })).toBeUndefined();
+    const redCtxRes = await hDisabled.emit("context_with_system", { messages: redSysMsgs }, { sessionManager: smRed });
+    expect(redCtxRes?.messages).toBeDefined();
+    expect(JSON.stringify(redCtxRes.messages)).not.toContain("CONFIDENTIAL-CASE-99");
+    expect(redCtxRes.messages.map((m: any) => m.content)).toEqual(["head", "mid-patch", "next question"]);
+
+    // 7. R1-A12/A17 & R2-A12/A15/A16: mid-turn compaction keeps summary separate across merges, drops superseded compactions, respects assistant context_edit replacement, and sums displayCalls on merge
+    const smComp = createFakeSession("sess-comp-calls");
+    smComp.append({ type: "message", message: { role: "user", content: "initial" } } as any); // L2
+    const keptAsst = smComp.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "p1", name: "read", arguments: { path: "a" } },
+          { type: "toolCall", id: "p2", name: "read", arguments: { path: "b" } },
+        ],
+      },
+    } as any); // L3
+    smComp.append({ type: "message", message: { role: "toolResult", toolCallId: "p1", toolName: "read", content: [{ type: "text", text: "a".repeat(90_000) }] } } as any); // L4
+    const tr2 = smComp.append({ type: "message", message: { role: "toolResult", toolCallId: "p2", toolName: "read", content: [{ type: "text", text: "b".repeat(400) }] } } as any); // L5
+    smComp.append({ type: "compaction", summary: "superseded summary", firstKeptEntryId: keptAsst.id, tokensBefore: 50_000 } as any); // L6
+    smComp.append({ type: "compaction", summary: "latest summary", firstKeptEntryId: keptAsst.id, tokensBefore: 60_000 } as any); // L7
+    smComp.append({ type: "context_edit", targetId: tr2.id, replacement: null } as any); // L8
+    smComp.append({ type: "context_edit", targetId: keptAsst.id, replacement: [{ type: "toolCall", id: "p1", name: "read", arguments: { path: "a" } }] } as any); // L9
+    smComp.append({ type: "message", message: { role: "user", content: "r-only" } } as any);
+    const hiddenAsst = smComp.append({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "q1", name: "read", arguments: {} }] } } as any);
+    smComp.append({ type: "message", message: { role: "toolResult", toolCallId: "q1", toolName: "read", content: [{ type: "text", text: "ok" }] } } as any);
+    smComp.append({ type: "context_edit", targetId: hiddenAsst.id, replacement: null } as any);
+    smComp.append({ type: "message", message: { role: "user", content: "c-turn" } } as any);
+    smComp.append({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "q2", name: "read", arguments: {} }] } } as any);
+    smComp.append({ type: "message", message: { role: "toolResult", toolCallId: "q2", toolName: "read", content: [{ type: "text", text: "ok" }] } } as any);
+    for (let k = 1; k <= 5; k++) {
+      smComp.append({ type: "message", message: { role: "user", content: `turn-${k}` } } as any);
+      smComp.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `ans-${k}` }] } } as any);
+    }
+    smComp.append({ type: "message", message: { role: "user", content: "follow up" } } as any);
+    const compView = buildTurnViewport(smComp.getBranch(), smComp.getEntries(), smComp.getSessionId(), 1_000_000);
+    expect(compView).not.toBeNull();
+    expect(compView!).not.toContain("superseded summary");
+    expect(compView!).toContain("latest summary");
+    expect(compView!).toContain("L3..L4");
+    expect(compView!).not.toMatch(/L3\.\.L[1-9]\d/);
+    expect(compView!).toContain("2 calls");
   });
 });
