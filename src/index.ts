@@ -40,6 +40,7 @@ import {
   buildTurnViewport,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewport,
+  isExcludedBashExecution,
   type MidTurnBaseline,
   type StagedMidTurnView,
   type TelemetryConfig,
@@ -298,6 +299,16 @@ const SearchOutputSchema = Type.Object({
   ),
 });
 
+function resolveGraftTargetDisplay(d: Partial<AcmGraftDetails>, index: SessionIndex): string | undefined {
+  if (typeof d.target !== "string") return undefined;
+  if (parseLineRef(d.target) === null) return d.target;
+  if (typeof d.targetId === "string" && !index.hiddenIds.has(d.targetId)) {
+    const line = index.lineById.get(d.targetId);
+    if (line !== undefined) return formatLine(line);
+  }
+  return `${d.target} (missing)`;
+}
+
 function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEntry[], activeLeafId: string | null) {
   const activeSet = new Set(activeBranch.map((e) => e.id));
   const tips: SessionEntry[] = [];
@@ -315,19 +326,24 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
     let turns = 0;
     let lastGraftOrigin: string | undefined;
     let lastGraftTarget: string | undefined;
+    for (const e of path) {
+      if (branchIndex.hiddenIds.has(e.id)) continue;
+      if (e.type === "branch_summary") {
+        const d = e.details as Partial<AcmGraftDetails> | undefined;
+        if (d?.kind === "acm_graft") {
+          lastGraftTarget = resolveGraftTargetDisplay(d, branchIndex);
+          lastGraftOrigin = resolveDurableRefLine(d.origin, branchIndex) ?? undefined;
+        }
+      }
+    }
     for (const e of effective) {
       if (branchIndex.hiddenIds.has(e.id)) continue;
       if (!isContentBearingEntry(e)) continue;
       entriesCount++;
-      tokens += estimateEntryTokens(e, branchIndex);
-      if (e.type === "message" && e.message.role === "user") turns++;
-      if (e.type === "branch_summary") {
-        const d = e.details as Partial<AcmGraftDetails> | undefined;
-        if (d?.kind === "acm_graft") {
-          lastGraftTarget = d.target;
-          lastGraftOrigin = resolveDurableRefLine(d.origin, branchIndex) ?? undefined;
-        }
+      if (!isExcludedBashExecution(e)) {
+        tokens += estimateEntryTokens(e, branchIndex);
       }
+      if (e.type === "message" && e.message.role === "user") turns++;
     }
     // Nearest fork ancestor on this branch (node with >1 child)
     let forkRef: string | null = null;
@@ -401,7 +417,7 @@ function buildPathPayload(
   params: Static<typeof PathParams>,
 ) {
   let rawPath: readonly SessionEntry[] = activeBranch;
-  if (params.from) {
+  if (params.from !== undefined) {
     const fromLine = parseLineRef(params.from);
     if (fromLine === null) {
       return { error: `Invalid from coordinate ${JSON.stringify(params.from)}; expected "L<n>".` };
@@ -447,7 +463,7 @@ function buildPathPayload(
     const item: Record<string, unknown> = {
       ref: formatLine(line),
       role,
-      tokens: estimateEntryTokens(entry, index),
+      tokens: isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index),
       ...(includeText ? { text: rawText } : { preview: previewText(rawText, 180) }),
       ...(images.length > 0 ? { images: images.length } : {}),
       ...(effects ? { effects } : {}),
@@ -458,7 +474,7 @@ function buildPathPayload(
       const d = entry.details as Partial<AcmGraftDetails> | undefined;
       if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
         item.graft = {
-          target: d.target,
+          target: resolveGraftTargetDisplay(d, index),
           origin: resolveDurableRefLine(d.origin, index),
           blocks: d.blocks.map((b) => {
             if (b.kind === "verbatim") {
@@ -565,7 +581,7 @@ function buildTurnsPathPayload(
     const line = index.lineById.get(entry.id)!;
     const ref = formatLine(line);
     const role = entryRole(entry);
-    const tok = estimateEntryTokens(entry, index);
+    const tok = isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index);
     totalEntries++;
     totalTokens += tok;
 
@@ -583,8 +599,9 @@ function buildTurnsPathPayload(
       if (entry.type === "branch_summary") {
         const d = entry.details as Partial<AcmGraftDetails> | undefined;
         if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+          const resolvedTarget = resolveGraftTargetDisplay(d, index);
           graftMeta = {
-            ...(d.target !== undefined ? { target: d.target } : {}),
+            ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
             origin: resolveDurableRefLine(d.origin, index),
             blockCount: d.blocks.length,
           };

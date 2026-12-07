@@ -207,7 +207,11 @@ export function sliceEffectiveBranch(branch: readonly SessionEntry[]): SessionEn
     : -1;
   const out: SessionEntry[] = [comp];
   if (keptIdx >= 0 && keptIdx < lastCompactionIdx) {
-    for (let i = keptIdx; i < lastCompactionIdx; i++) out.push(branch[i]!);
+    for (let i = keptIdx; i < lastCompactionIdx; i++) {
+      // Superseded compaction summaries inside a later compaction's kept range are never projected by Pi.
+      if (branch[i]!.type === "compaction") continue;
+      out.push(branch[i]!);
+    }
   }
   for (let i = lastCompactionIdx + 1; i < branch.length; i++) out.push(branch[i]!);
   return out;
@@ -347,26 +351,18 @@ export function extractNodeContentBlocks(
   if (!Array.isArray(raw)) return [];
 
   const blocks: Array<TextContent | ImageContent> = [];
-  const flushText = (t: string) => {
-    const prev = blocks.at(-1);
-    if (prev && prev.type === "text") {
-      prev.text = `${prev.text}\n${t}`;
-    } else {
-      blocks.push({ type: "text", text: t });
-    }
-  };
 
   for (const part of raw) {
     if (!part || typeof part !== "object") continue;
     const b = part as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown; data?: unknown; mimeType?: unknown };
     if (b.type === "text" && typeof b.text === "string") {
-      flushText(b.text);
+      if (b.text.trim()) blocks.push({ type: "text", text: b.text });
     } else if (b.type === "toolCall" && typeof b.name === "string") {
       const desc =
         b.arguments && typeof b.arguments === "object" && typeof (b.arguments as { description?: unknown }).description === "string"
           ? ` (${(b.arguments as { description: string }).description.trim()})`
           : "";
-      flushText(`[toolCall: ${b.name}${desc}]`);
+      blocks.push({ type: "text", text: `[toolCall: ${b.name}${desc}]` });
     } else if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
       blocks.push({ type: "image", data: b.data, mimeType: b.mimeType });
     }
@@ -477,12 +473,15 @@ export function estimateTextTokens(text: string): number {
 }
 
 function estimateAssistantExtrasTokens(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): number {
-  if (replacements?.has(entry.id)) return 0;
-  if (entry.type !== "message" || entry.message.role !== "assistant" || !Array.isArray(entry.message.content)) {
+  if (entry.type !== "message" || entry.message.role !== "assistant") {
+    return 0;
+  }
+  const raw = replacements?.has(entry.id) ? replacements.get(entry.id) : entry.message.content;
+  if (!Array.isArray(raw)) {
     return 0;
   }
   let tokens = 0;
-  for (const part of entry.message.content) {
+  for (const part of raw) {
     if (part && typeof part === "object" && (part as { type?: unknown }).type === "toolCall") {
       const args = (part as { arguments?: unknown }).arguments;
       if (args !== undefined) {
@@ -539,27 +538,31 @@ export function estimateEntryTokens(
       const seen = visited ?? new Set<string>();
       if (seen.has(entry.id)) return 0;
       seen.add(entry.id);
-      let tokens = 80;
-      for (const b of d.blocks) {
-        if (b.kind === "synthesis" && typeof b.text === "string") {
-          tokens += estimateTextTokens(b.text) + 16;
-        } else if (b.kind === "verbatim" && b.ref) {
-          if (b.ref.sessionId === index.sessionId && !index.hiddenIds.has(b.ref.entryId)) {
-            const src = index.byId.get(b.ref.entryId);
-            if (src) tokens += estimateEntryTokens(src, index, seen);
-          }
-          tokens += 24;
-        } else if (b.kind === "verbatim_range" && Array.isArray(b.refs)) {
-          for (const ref of b.refs) {
-            if (ref && ref.sessionId === index.sessionId && !index.hiddenIds.has(ref.entryId)) {
-              const src = index.byId.get(ref.entryId);
+      try {
+        let tokens = 80;
+        for (const b of d.blocks) {
+          if (b.kind === "synthesis" && typeof b.text === "string") {
+            tokens += estimateTextTokens(b.text) + 16;
+          } else if (b.kind === "verbatim" && b.ref) {
+            if (b.ref.sessionId === index.sessionId && !index.hiddenIds.has(b.ref.entryId)) {
+              const src = index.byId.get(b.ref.entryId);
               if (src) tokens += estimateEntryTokens(src, index, seen);
             }
             tokens += 24;
+          } else if (b.kind === "verbatim_range" && Array.isArray(b.refs)) {
+            for (const ref of b.refs) {
+              if (ref && ref.sessionId === index.sessionId && !index.hiddenIds.has(ref.entryId)) {
+                const src = index.byId.get(ref.entryId);
+                if (src) tokens += estimateEntryTokens(src, index, seen);
+              }
+              tokens += 24;
+            }
           }
         }
+        return tokens;
+      } finally {
+        seen.delete(entry.id);
       }
-      return tokens;
     }
   }
 

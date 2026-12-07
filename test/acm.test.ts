@@ -2710,4 +2710,124 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(pgHit!.text).toContain("Fog carries no felt signal; judge by the trail");
     expect(pgHit!.text).not.toContain("current_user");
   });
+
+  test("19. Panoramic audit (coords/read primitives): skips superseded compactions, keeps edited toolCall arg weights, excludes !! bash tokens, resolves /fork graft targets & post-compaction lastGraftOrigin", async () => {
+    const h = createHarness();
+    const callTool = (name: string, params: Record<string, unknown>, ctx: any) =>
+      h.tools.get(name)!.execute(`tc-${name}`, params, undefined, undefined, ctx);
+
+    // A. Overlapping compactions: superseded compaction inside kept range is excluded from tree & path
+    const smComp = createFakeSession("sess-p1-comp");
+    const u1 = smComp.append({ type: "message", message: { role: "user", content: "turn one" } } as any);
+    const a1 = smComp.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "ans one" }] } } as any);
+    const c1 = smComp.append({ type: "compaction", summary: "OLD_COMPACT_SUMMARY " + "x".repeat(400), firstKeptEntryId: u1.id } as any);
+    smComp.append({ type: "message", message: { role: "user", content: "turn two" } } as any);
+    const c2 = smComp.append({ type: "compaction", summary: "NEW_COMPACT_SUMMARY", firstKeptEntryId: a1.id } as any);
+    smComp.append({ type: "message", message: { role: "user", content: "turn three" } } as any);
+    const pathNodes = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smComp })).structuredContent;
+    const pathTurns = (await callTool("acm_path", { view: "turns" }, { sessionManager: smComp })).structuredContent;
+    const c1Ref = `L${smComp.getEntries().findIndex((e) => e.id === c1.id) + 2}`;
+    const c2Ref = `L${smComp.getEntries().findIndex((e) => e.id === c2.id) + 2}`;
+    expect(pathNodes.items.some((it: any) => it.ref === c2Ref)).toBe(true);
+    expect(pathNodes.items.some((it: any) => it.ref === c1Ref)).toBe(false);
+    expect(pathTurns.turns.some((t: any) => t.startRef === c1Ref)).toBe(false);
+
+    // B. !! bashExecution (excludeFromContext) stays visible in path/tree but contributes 0 model tokens
+    const smBash = createFakeSession("sess-p1-bash");
+    smBash.append({ type: "message", message: { role: "user", content: "run shell" } } as any);
+    const baseTree = (await callTool("acm_tree", {}, { sessionManager: smBash })).structuredContent;
+    const baseTok = baseTree.branches[0].estimatedTokens;
+    smBash.append({
+      type: "message",
+      message: { role: "bashExecution", command: "printf ok", output: "b".repeat(4096), excludeFromContext: true },
+    } as any);
+    const afterExclTree = (await callTool("acm_tree", {}, { sessionManager: smBash })).structuredContent;
+    const afterExclPath = (await callTool("acm_path", { view: "turns" }, { sessionManager: smBash })).structuredContent;
+    expect(afterExclTree.branches[0].estimatedTokens).toBe(baseTok);
+    expect(afterExclPath.totalTokens).toBe(baseTok);
+    smBash.append({
+      type: "message",
+      message: { role: "bashExecution", command: "printf ok", output: "b".repeat(4096), excludeFromContext: false },
+    } as any);
+    const afterInclTree = (await callTool("acm_tree", {}, { sessionManager: smBash })).structuredContent;
+    expect(afterInclTree.branches[0].estimatedTokens).toBeGreaterThan(baseTok + 900);
+
+    // C. context_edit replacing assistant narration while keeping toolCall arguments preserves argument token weight
+    const smEdit = createFakeSession("sess-p1-edit");
+    smEdit.append({ type: "message", message: { role: "user", content: "edit toolcall" } } as any);
+    const longCode = "const x = 1;\n".repeat(400);
+    const asstEdit = smEdit.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Original narration" },
+          { type: "toolCall", id: "tc-edit", name: "codemode", arguments: { description: "Private export", code: longCode } },
+        ],
+      },
+    } as any);
+    const beforeTok = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smEdit })).structuredContent.items[1].tokens;
+    smEdit.append({
+      type: "context_edit",
+      targetId: asstEdit.id,
+      replacement: [
+        { type: "text", text: "Short" },
+        { type: "toolCall", id: "tc-edit", name: "codemode", arguments: { description: "Public export", code: longCode } },
+      ],
+    } as any);
+    const afterTok = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smEdit })).structuredContent.items[1].tokens;
+    expect(afterTok).toBeGreaterThan(1000);
+    expect(Math.abs(beforeTok - afterTok)).toBeLessThan(50);
+
+    // D. /fork renumbered lines: numeric graft.target resolves via targetId across tree/path; missing anchor marked "(missing)"
+    const smFork = createFakeSession("sess-p1-fork");
+    const anchor = smFork.append({ type: "message", message: { role: "user", content: "retained anchor" } } as any);
+    smFork.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "after anchor" }] } } as any);
+    // Simulate a forked branch_summary whose persisted target string was L8 before sibling lines were stripped, while anchor is now L2
+    smFork.branchWithSummary(
+      anchor.id,
+      "grafted",
+      {
+        kind: "acm_graft",
+        version: 1,
+        preserveVm: true,
+        target: "L8",
+        targetId: anchor.id,
+        origin: null,
+        blocks: [{ kind: "synthesis", text: "carried" }],
+      },
+      true,
+    );
+    const forkTree = (await callTool("acm_tree", {}, { sessionManager: smFork })).structuredContent;
+    const forkNodes = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smFork })).structuredContent;
+    const forkTurns = (await callTool("acm_path", { view: "turns" }, { sessionManager: smFork })).structuredContent;
+    const curBranch = forkTree.branches.find((b: any) => b.active);
+    expect(curBranch.lastGraftTarget).toBe("L2");
+    expect(forkNodes.items.find((it: any) => it.graft)?.graft.target).toBe("L2");
+    expect(forkTurns.turns.find((t: any) => t.graft)?.graft.target).toBe("L2");
+
+    // E. Post-graft compaction keeps still-valid lastGraftOrigin on acm_tree; redacting origin omits it without falling back
+    const smOrig = createFakeSession("sess-p1-orig");
+    const ou1 = smOrig.append({ type: "message", message: { role: "user", content: "start" } } as any);
+    const oa1 = smOrig.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "branch a" }] } } as any);
+    const origLine = smOrig.getEntries().findIndex((e) => e.id === oa1.id) + 2;
+    smOrig.branchWithSummary(
+      ou1.id,
+      "graft 1",
+      {
+        kind: "acm_graft",
+        version: 1,
+        preserveVm: true,
+        target: `L${smOrig.getEntries().findIndex((e) => e.id === ou1.id) + 2}`,
+        targetId: ou1.id,
+        origin: { sessionId: smOrig.getSessionId(), entryId: oa1.id, line: origLine },
+        blocks: [{ kind: "synthesis", text: "from branch a" }],
+      },
+      true,
+    );
+    const keptPost = smOrig.append({ type: "message", message: { role: "user", content: "post graft work" } } as any);
+    smOrig.append({ type: "compaction", summary: "compacted after graft", firstKeptEntryId: keptPost.id } as any);
+    const origTree = (await callTool("acm_tree", {}, { sessionManager: smOrig })).structuredContent;
+    expect(origTree.branches.find((b: any) => b.active).lastGraftOrigin).toBe(`L${origLine}`);
+  });
 });
