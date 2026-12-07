@@ -23,10 +23,8 @@ import {
   type SessionIndex,
 } from "./coords.js";
 import {
-  ACM_TELEMETRY_CUSTOM_TYPE,
   computeBranchCalibration,
   isExcludedBashExecution,
-  isRedactedTelemetryEntry,
 } from "./telemetry.js";
 
 export type RawGraftPayloadItem =
@@ -76,9 +74,7 @@ const BUDGET_GUARD_RATIO = 0.92;
 function isEligibleRangeEntry(entry: SessionEntry, index: SessionIndex): boolean {
   if (index.hiddenIds.has(entry.id)) return false;
   if (!isContentBearingEntry(entry)) return false;
-  if (entry.type === "custom_message" && entry.customType === ACM_TELEMETRY_CUSTOM_TYPE) return false;
   if (isExcludedBashExecution(entry)) return false;
-  if (isRedactedTelemetryEntry(entry, index)) return false;
   return true;
 }
 
@@ -130,7 +126,6 @@ function resolveBeforeCurrentTurnTarget(
       if (!effectiveIds.has(entry.id)) continue;
       if (index.hiddenIds.has(entry.id)) continue;
       if (!isConversationalEntry(entry)) continue;
-      if (entry.type === "custom_message" && entry.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
       if (isSafeGraftTarget(index.byId, entry.id).safe) {
         const line = index.lineById.get(entry.id);
         return {
@@ -322,14 +317,6 @@ export function prepareGraft(
             message: `Payload block #${i} ref ${rLine ? formatLine(rLine) : resolved.entryId} is metadata (${entry.type}), not a content message.`,
           };
         }
-        if (isRedactedTelemetryEntry(entry, index)) {
-          const rLine = index.lineById.get(resolved.entryId);
-          return {
-            ok: false,
-            code: "REF_NOT_FOUND",
-            message: `Payload block #${i} ref ${rLine ? formatLine(rLine) : resolved.entryId} references a redacted telemetry pulse.`,
-          };
-        }
         const durable = makeDurableRef(index, resolved.entryId)!;
         blocks.push({ kind: "verbatim", ref: durable });
       } else if (hasRange) {
@@ -360,15 +347,6 @@ export function prepareGraft(
             message: `Payload block #${i} range start ${sLine ? formatLine(sLine) : startRes.entryId} is metadata (${startEntry.type}), not a content message.`,
           };
         }
-        if (isRedactedTelemetryEntry(startEntry, index)) {
-          const sLine = index.lineById.get(startRes.entryId);
-          return {
-            ok: false,
-            code: "REF_NOT_FOUND",
-            message: `Payload block #${i} range start ${sLine ? formatLine(sLine) : startRes.entryId} references a redacted telemetry pulse.`,
-          };
-        }
-
         const endEntry = index.byId.get(endRes.entryId)!;
         if (!isContentBearingEntry(endEntry)) {
           const eLine = index.lineById.get(endRes.entryId);
@@ -376,14 +354,6 @@ export function prepareGraft(
             ok: false,
             code: "REF_NOT_CONTENT",
             message: `Payload block #${i} range end ${eLine ? formatLine(eLine) : endRes.entryId} is metadata (${endEntry.type}), not a content message.`,
-          };
-        }
-        if (isRedactedTelemetryEntry(endEntry, index)) {
-          const eLine = index.lineById.get(endRes.entryId);
-          return {
-            ok: false,
-            code: "REF_NOT_FOUND",
-            message: `Payload block #${i} range end ${eLine ? formatLine(eLine) : endRes.entryId} references a redacted telemetry pulse.`,
           };
         }
 
@@ -412,7 +382,7 @@ export function prepareGraft(
           return {
             ok: false,
             code: "EMPTY_RANGE",
-            message: `Payload block #${i} range [${sLine ? formatLine(sLine) : startRes.entryId}, ${eLine ? formatLine(eLine) : endRes.entryId}] contains no eligible visible content nodes after filtering telemetry and excluded commands.`,
+            message: `Payload block #${i} range [${sLine ? formatLine(sLine) : startRes.entryId}, ${eLine ? formatLine(eLine) : endRes.entryId}] contains no eligible visible content nodes after filtering excluded commands.`,
           };
         }
         if (slice.length > MAX_RANGE_NODES) {
@@ -479,7 +449,6 @@ export function prepareGraft(
   let targetRawTokens = 0;
   for (const e of targetAncestry) {
     if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
-    if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
     if (isExcludedBashExecution(e)) continue;
     targetRawTokens += estimateEntryTokens(e, index);
   }
@@ -628,7 +597,7 @@ function appendProjectedVerbatimRef(
 ): void {
   const resolvedLine = resolveDurableRefLine(ref, index);
   const entry = resolvedLine ? index.byId.get(ref.entryId) : undefined;
-  if (!resolvedLine || !entry || isRedactedTelemetryEntry(entry, index)) {
+  if (!resolvedLine || !entry) {
     content.push({
       type: "text",
       text: `[missing ref · ${formatLine(ref.line)}: source node unavailable in this session or redacted]`,

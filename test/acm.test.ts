@@ -6,18 +6,18 @@ import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-age
 import {
   ACM_CODEMODE_TOOL_ADAPTERS,
   ACM_CORE_MARKER,
-  ACM_TELEMETRY_CUSTOM_TYPE,
   buildSessionIndex,
   buildTurnViewport,
+  computeBranchCalibration,
   createAcmExtension,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewport,
-  evaluateTelemetryPulse,
   isSafeGraftTarget,
   prepareGraft,
   projectAcmContext,
   resolveSetupRootId,
   type AcmGraftDetails,
+  type MidTurnBaseline,
 } from "../src/index.js";
 
 interface FakeSession {
@@ -428,51 +428,46 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(rBad.isError).toBe(true);
   });
 
-  test("5. Sparse objective telemetry uses min(60k, max(20k, 12%)) step, omits window denominator below 84%, appends safe leaf L<n>, and fires single 84% redline", async () => {
-    const sm = createFakeSession("sess-tel");
+  test("5. Mid-turn <acm_view> uses min(60k, max(20k, 12%)) step, omits window denominator below 84%, appends safe leaf L<n>, and injects <acm_core> once", async () => {
+    const appendToolStep = (sm: FakeSession, id: string, chars: number) => {
+      sm.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id, name: "codemode", arguments: { description: id } }] },
+      } as any);
+      sm.append({
+        type: "message",
+        message: { role: "toolResult", toolCallId: id, toolName: "codemode", content: [{ type: "text", text: "t".repeat(chars) }] },
+      } as any);
+    };
+
     // 100k window -> step = min(60k, max(20k, 12k)) = 20k, fog = 48k, redline = 84k
-    sm.append({ type: "message", message: { role: "user", content: "u".repeat(4000) } } as any); // L2 (~1k)
-    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "a".repeat(8000) }] } } as any); // L3 (~2k)
-    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
+    const sm = createFakeSession("sess-tel");
+    sm.append({ type: "message", message: { role: "user", content: "u".repeat(4000) } } as any); // ~1k
+    for (let i = 1; i <= 4; i++) appendToolStep(sm, `s${i}`, 10_000); // ~10k total < 20k
+    expect(evaluateMidTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000, undefined)).toBeNull();
 
-    // Grow by 20k tool output -> triggers denominator-free topology pulse with safe leaf coordinate
-    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "text", text: "t".repeat(80_000) }] } } as any); // L4 (~20k)
-    const p1 = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000);
-    expect(p1).not.toBeNull();
-    expect(p1!.details.redline).toBe(false);
-    expect(p1!.details.safeLeaf).toBe("L4");
-    expect(p1!.text).toContain("[branch: 23k live");
-    expect(p1!.text).not.toContain("/ 100k");
-    expect(p1!.text).toContain("tool 20k");
-    expect(p1!.text).toContain("· leaf L4]");
-    expect(p1!.text).toContain("L2..L4");
+    // Push past 20k -> triggers denominator-free <acm_view> with safe leaf coordinate
+    appendToolStep(sm, "s5", 48_000); // +12k -> ~23k >= 20k
+    const v1 = evaluateMidTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000, undefined);
+    expect(v1).not.toBeNull();
+    expect(v1!.reason).toBe("tokens");
+    expect(v1!.text).not.toContain("/ 100k");
+    expect(v1!.text).toContain("tool 22k");
+    expect(v1!.text).toContain("· leaf L12");
 
-    // Persist pulse -> next evaluation without growth stays silent
-    sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: p1!.text, display: false, details: p1!.details } as any);
-    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
-
-    // Push past 84% redline -> emits redline once, then stays silent until graft
-    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "t".repeat(252_000) }] } } as any); // L6 (+63k -> 86k >= 84k)
-    const pRed = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000);
-    expect(pRed).not.toBeNull();
-    expect(pRed!.details.redline).toBe(true);
-    expect(pRed!.details.safeLeaf).toBe("L6");
-    expect(pRed!.text).toContain("· leaf L6] — approaching model context limit (84%)");
-    sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: pRed!.text, display: false, details: pRed!.details } as any);
-    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000)).toBeNull();
-
-    // 1M window -> step caps at 60k (silent at 50k, fires at 60k)
+    // 1M window -> step caps at 60k (silent at ~50k after 4 steps, fires at ~62k on step 5)
     const sm1m = createFakeSession("sess-tel-1m");
-    sm1m.append({ type: "message", message: { role: "toolResult", toolCallId: "b1", toolName: "codemode", content: [{ type: "text", text: "x".repeat(200_000) }] } } as any); // ~50k
-    expect(evaluateTelemetryPulse(sm1m.getBranch(), sm1m.getEntries(), sm1m.getSessionId(), 1_000_000)).toBeNull();
-    sm1m.append({ type: "message", message: { role: "toolResult", toolCallId: "b2", toolName: "codemode", content: [{ type: "text", text: "y".repeat(44_000) }] } } as any); // +11k -> 61k
-    const p1m = evaluateTelemetryPulse(sm1m.getBranch(), sm1m.getEntries(), sm1m.getSessionId(), 1_000_000);
-    expect(p1m).not.toBeNull();
-    expect(p1m!.details.redline).toBe(false);
-    expect(p1m!.details.safeLeaf).toBe("L3");
-    expect(p1m!.text).toContain("· leaf L3]");
+    sm1m.append({ type: "message", message: { role: "user", content: "big window" } } as any);
+    for (let i = 1; i <= 4; i++) appendToolStep(sm1m, `b${i}`, 50_000); // ~50k < 60k
+    expect(evaluateMidTurnViewport(sm1m.getBranch(), sm1m.getEntries(), sm1m.getSessionId(), 1_000_000, undefined)).toBeNull();
+    appendToolStep(sm1m, "b5", 48_000); // +12k -> ~62k >= 60k
+    const v1m = evaluateMidTurnViewport(sm1m.getBranch(), sm1m.getEntries(), sm1m.getSessionId(), 1_000_000, undefined);
+    expect(v1m).not.toBeNull();
+    expect(v1m!.reason).toBe("tokens");
+    expect(v1m!.text).not.toContain("/ 1000k");
+    expect(v1m!.text).toContain("· leaf L12");
 
-    // Verify before_agent_start injects English <acm> Dao once
+    // Verify before_agent_start injects English <acm_core> Dao once
     const h = createHarness();
     const ev = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } };
     await h.emit("before_agent_start", ev, { sessionManager: sm });
@@ -652,8 +647,28 @@ describe("pi-context (ACM time-tree primitives)", () => {
     });
 
     // Redline catches huge toolCall.arguments (400k chars ~ 100k tokens on 100k window)
-    const redlinePulse = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000);
-    expect(redlinePulse?.details.redline).toBe(true);
+    const smBigArg = SessionManager.inMemory("/tmp");
+    smBigArg.appendMessage({ role: "user", content: "big arg check", timestamp: 1 });
+    smBigArg.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "tc-big", name: "codemode", arguments: { code: "x".repeat(400_000) } }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "toolUse",
+      timestamp: 2,
+    });
+    smBigArg.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-big",
+      toolName: "codemode",
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+      timestamp: 3,
+    });
+    const redlineView = evaluateMidTurnViewport(smBigArg.getBranch(), smBigArg.getEntries(), smBigArg.getSessionId(), 100_000, undefined);
+    expect(redlineView?.reason).toBe("redline");
 
     // Graft verbatim multiId onto root (large window so budget passes)
     const ctx = { sessionManager: sm, model: { contextWindow: 1_000_000 } };
@@ -698,13 +713,31 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const searchRes = await pi.tools.get("acm_search")!.execute("tc-s", { query: "SECRET_CAPTION_A" }, undefined, undefined, ctx);
     expect((searchRes.details as { count: number }).count).toBe(0);
 
-    // Compaction boundary: entries before firstKeptEntryId do not trigger false telemetry redline
+    // Compaction boundary: entries before firstKeptEntryId do not trigger false redline
     const sm2 = SessionManager.inMemory("/tmp");
     sm2.appendMessage({ role: "user", content: "A".repeat(400_000), timestamp: 1 });
     const keptId = sm2.appendMessage({ role: "user", content: "fresh", timestamp: 2 });
     sm2.appendCompaction("short summary", keptId, 100_000);
-    const afterCompPulse = evaluateTelemetryPulse(sm2.getBranch(), sm2.getEntries(), sm2.getSessionId(), 100_000);
-    expect(afterCompPulse).toBeNull();
+    sm2.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "tc-c1", name: "read", arguments: {} }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "toolUse",
+      timestamp: 3,
+    });
+    sm2.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-c1",
+      toolName: "read",
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+      timestamp: 4,
+    });
+    const afterCompView = evaluateMidTurnViewport(sm2.getBranch(), sm2.getEntries(), sm2.getSessionId(), 100_000, undefined);
+    expect(afterCompView).toBeNull();
   });
 
   test('8. acm_path({ view: "turns" }) groups semantic user turns with ranges, tokens, tool counts, effects/pages, and preserves graft separation & guidance hints', async () => {
@@ -890,8 +923,8 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(g).toContain("await acm.graft(to, payload");
   });
 
-  test('9. Semantic aliases "before_current_turn" and "current_user" resolve safely across telemetry, unsafe toolCalls, first-turn fallback, and missing user errors', () => {
-    // A. Multi-turn branch with telemetry pulse between turns -> lands on Turn 1's toolResult, skips telemetry
+  test('9. Semantic aliases "before_current_turn" and "current_user" resolve safely across metadata, unsafe toolCalls, first-turn fallback, and missing user errors', () => {
+    // A. Multi-turn branch with metadata entry between turns -> lands on Turn 1's toolResult, skips metadata
     const sm = createFakeSession("sess-alias");
     sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any); // L2
     sm.append({ type: "message", message: { role: "user", content: "Turn 1 ask" } } as any); // L3
@@ -903,13 +936,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", content: [{ type: "text", text: "ok" }] },
     } as any); // L5
-    sm.append({
-      type: "custom_message",
-      customType: ACM_TELEMETRY_CUSTOM_TYPE,
-      content: "[context: 20k / 100k (20%) · leaf L5]",
-      display: false,
-      details: { kind: "acm_telemetry" },
-    } as any); // L6
+    sm.append({ type: "thinking_level_change", thinkingLevel: "high" } as any); // L6
     const u2 = sm.append({ type: "message", message: { role: "user", content: "Turn 2 ask" } } as any); // L7
     sm.append({
       type: "message",
@@ -1158,12 +1185,11 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(JSON.stringify(nestedProj)).toContain("SECRET_ORIGIN_TEXT");
 
-    // Redact u1 & a1 on departed branch, then return to g1 branch: acm_tree must match acm_path (no stale origin, no telemetry/redacted tokens)
+    // Redact u1 & a1 on departed branch, then return to g1 branch: acm_tree must match acm_path (no stale origin, no redacted tokens)
     sm.branch(a1);
     sm.appendContextEdit(u1, null);
     sm.appendContextEdit(a1, null);
     sm.branch(g1Id);
-    sm.appendCustomMessageEntry(ACM_TELEMETRY_CUSTOM_TYPE, "[context: 1k / 100k]", false, { kind: "acm_telemetry" });
 
     const treeRes = await pi.tools.get("acm_tree")!.execute("tc-tr", {}, undefined, undefined, ctx);
     const pathRes = await pi.tools.get("acm_path")!.execute("tc-pt", { view: "turns" }, undefined, undefined, ctx);
@@ -1187,28 +1213,55 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const pC = await pi.tools.get("acm_path")!.execute("tc-pc", {}, undefined, undefined, { sessionManager: smC });
     expect((pC.structuredContent as { leaf: string }).leaf).toBe("L4");
 
-    // Label entries do not inflate evaluateTelemetryPulse totalTokens beyond acm_tree/acm_path
+    // Label entries do not inflate <acm_view> totalTokens beyond acm_tree/acm_path
     const smLbl = SessionManager.inMemory("/tmp");
-    const lu = smLbl.appendMessage({ role: "user", content: "X".repeat(80_000), timestamp: 1 });
+    const lu = smLbl.appendMessage({ role: "user", content: "X".repeat(360_000), timestamp: 1 });
+    smLbl.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "tc-lbl", name: "read", arguments: {} }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "toolUse",
+      timestamp: 2,
+    });
+    smLbl.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-lbl",
+      toolName: "read",
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+      timestamp: 3,
+    });
     smLbl.appendLabelChange(lu, "checkpoint-alpha-beta-gamma-label");
-    const lblPulse = evaluateTelemetryPulse(smLbl.getBranch(), smLbl.getEntries(), smLbl.getSessionId(), 100_000);
+    const lblView = evaluateMidTurnViewport(smLbl.getBranch(), smLbl.getEntries(), smLbl.getSessionId(), 100_000, undefined);
     const lblTree = await pi.tools.get("acm_tree")!.execute("tc-lt", {}, undefined, undefined, { sessionManager: smLbl });
     const treeTok = (lblTree.structuredContent as { branches: Array<{ estimatedTokens: number }> }).branches[0]!.estimatedTokens;
-    expect(lblPulse?.details.totalTokens).toBe(treeTok);
+    expect(lblView?.staged.baselineTokens).toBe(treeTok);
   });
-  test("13. Telemetry uses real provider usage + liveScale calibration, isolates compaction/edit/model boundaries, and fires accurate 84% redline", async () => {
-    // Turn 1 with 60k static system prompt overhead must not false-fire a 60k growth pulse
+  test("13. Branch calibration uses real provider usage + liveScale, isolates compaction/edit boundaries, and fires accurate 84% redline in <acm_view>", async () => {
+    // Turn 1 with 60k static system prompt overhead must not false-fire a 60k growth view
     const sm = createFakeSession("sess-real-cal");
     sm.append({ type: "message", message: { role: "user", content: "你好，帮我查一下这个问题" } } as any);
-    sm.append({
-      type: "message",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "好的，我来查。" }],
-        usage: { input: 60_500, output: 300, cacheRead: 0, cacheWrite: 0, totalTokens: 60_800 },
-      },
-    } as any);
-    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
+    for (let i = 1; i <= 4; i++) {
+      sm.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: `c0-${i}`, name: "codemode", arguments: {} }],
+          usage: { input: 60_500 + i * 200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 60_600 + i * 200 },
+        },
+      } as any);
+      sm.append({
+        type: "message",
+        message: { role: "toolResult", toolCallId: `c0-${i}`, toolName: "codemode", content: [{ type: "text", text: "ok" }] },
+      } as any);
+    }
+    const cal0 = computeBranchCalibration(buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch()), sm.getBranch());
+    expect(cal0.hasUsage).toBe(true);
+    expect(cal0.overheadTokens).toBeGreaterThanOrEqual(60_000);
+    expect(evaluateMidTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576, undefined)).toBeNull();
 
     // Real provider usage reaching 84% (881.5k >= 880,803) fires redline even when raw char estimate is much lower
     const bigToolEntry = sm.append({
@@ -1219,67 +1272,83 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: {
         role: "assistant",
-        content: [{ type: "text", text: "分析完成" }],
+        content: [{ type: "toolCall", id: "c2", name: "codemode", arguments: {} }],
         usage: { input: 1_000, output: 500, cacheRead: 880_000, cacheWrite: 0, totalTokens: 881_500 },
       },
     } as any);
-    const pRed = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
-    expect(pRed).not.toBeNull();
-    expect(pRed!.details.redline).toBe(true);
-    expect(pRed!.details.totalSource).toBe("actual");
-    expect(pRed!.details.totalTokens).toBe(881_500);
-    expect(pRed!.text).toContain("882k / 1049k (84%)");
-
-    // Persist pulse -> +10k stays silent, +62k fires exact real delta
-    sm.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: pRed!.text, display: false, details: pRed!.details } as any);
     sm.append({
       type: "message",
-      message: { role: "assistant", content: [{ type: "text", text: "s1" }], usage: { input: 891_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 891_500 } },
+      message: { role: "toolResult", toolCallId: "c2", toolName: "codemode", content: [{ type: "text", text: "ok" }] },
     } as any);
-    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
-    sm.append({
-      type: "message",
-      message: { role: "assistant", content: [{ type: "text", text: "s2" }], usage: { input: 943_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 943_500 } },
-    } as any);
-    const pNext = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
-    expect(pNext!.details.redline).toBe(false);
-    expect(pNext!.details.deltaTokens).toBe(62_000);
+    const vRed = evaluateMidTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576, undefined);
+    expect(vRed).not.toBeNull();
+    expect(vRed!.reason).toBe("redline");
+    expect(vRed!.staged.baselineTokens).toBeGreaterThanOrEqual(881_500);
+    expect(vRed!.text).toContain("882k / 1049k tokens");
+    expect(vRed!.text).toContain("nearing window limit");
 
     // Compaction keeping pre-compaction entries must not leak stale 985k usage; context_edit(null) resets boundary & excludes target
     sm.append({ type: "compaction", summary: "compacted summary", firstKeptEntryId: bigToolEntry.id, tokensBefore: 985_500 } as any);
-    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
-    sm.append({ type: "context_edit", targetId: bigToolEntry.id, replacement: null } as any);
-    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "codemode", content: [{ type: "text", text: "x".repeat(250_000) }] } } as any);
-    const pPostEdit = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
-    expect(pPostEdit!.details.totalSource).toBe("estimated");
-    expect(pPostEdit!.details.totalTokens).toBeLessThan(65_000);
+    const calPostComp = computeBranchCalibration(buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch()), sm.getBranch());
+    expect(calPostComp.hasUsage).toBe(false);
+    expect(calPostComp.overheadTokens).toBe(0);
 
-    // Live marginal scale (1.5x) scales trailing toolResult cleanly, while turn_end no longer persists legacy acm:telemetry messages
+    sm.append({ type: "context_edit", targetId: bigToolEntry.id, replacement: null } as any);
+    sm.append({ type: "message", message: { role: "user", content: "post-edit turn" } } as any);
+    for (let i = 1; i <= 4; i++) {
+      sm.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: `pe-${i}`, name: "codemode", arguments: {} }] },
+      } as any);
+      sm.append({
+        type: "message",
+        message: { role: "toolResult", toolCallId: `pe-${i}`, toolName: "codemode", content: [{ type: "text", text: "x".repeat(62_500) }] },
+      } as any);
+    }
+    const vPostEdit = evaluateMidTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576, undefined);
+    expect(vPostEdit).not.toBeNull();
+    expect(vPostEdit!.reason).toBe("tokens");
+    expect(vPostEdit!.staged.baselineSource).toBe("estimated");
+    expect(vPostEdit!.staged.baselineTokens).toBeLessThan(70_000);
+
+    // Live marginal scale (1.5x) scales trailing toolResult cleanly, while turn_end never persists messages
     const h = createHarness();
     const smLive = createFakeSession("sess-live-scale");
     smLive.append({ type: "message", message: { role: "user", content: "start" } } as any);
     smLive.append({
       type: "message",
-      message: { role: "assistant", content: [{ type: "text", text: "a".repeat(20_000) }], usage: { input: 60_000, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 67_500 } },
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "a".repeat(20_000) }],
+        usage: { input: 60_000, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 67_500 },
+      },
     } as any);
     smLive.append({ type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "text", text: "b".repeat(40_000) }] } } as any);
     smLive.append({
       type: "message",
-      message: { role: "assistant", content: [{ type: "text", text: "c".repeat(20_000) }], usage: { input: 82_500, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 90_000 } },
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "c".repeat(20_000) }],
+        usage: { input: 82_500, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 90_000 },
+      },
     } as any);
     smLive.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "d".repeat(160_000) }] } } as any);
-    const projectedPulse = evaluateTelemetryPulse(smLive.getBranch(), smLive.getEntries(), smLive.getSessionId(), 1_048_576);
-    expect(projectedPulse).not.toBeNull();
-    expect(projectedPulse!.details.totalSource).toBe("projected");
-    expect(projectedPulse!.details.liveScale).toBe(1.5);
-    expect(projectedPulse!.details.totalTokens).toBe(150_000);
+    const liveCal = computeBranchCalibration(buildSessionIndex(smLive.getEntries(), smLive.getSessionId(), smLive.getBranch()), smLive.getBranch());
+    expect(liveCal.liveScale).toBe(1.5);
+    expect(liveCal.overheadTokens).toBe(59_997);
+    const projectedMid = evaluateMidTurnViewport(smLive.getBranch(), smLive.getEntries(), smLive.getSessionId(), 1_048_576, undefined, {
+      ...DEFAULT_TELEMETRY_CONFIG,
+      minMidTurnSteps: 1,
+    });
+    expect(projectedMid).not.toBeNull();
+    expect(projectedMid!.staged.baselineSource).toBe("projected");
+    expect(projectedMid!.staged.baselineTokens).toBe(150_000);
 
-    // turn_end must NOT emit persisted acm:telemetry anymore (replaced by ephemeral mid-turn <acm_view>)
     await h.emit("turn_end", { outcome: "completed", toolResults: [] }, { sessionManager: smLive, model: { contextWindow: 1_048_576 } });
     expect(h.sentMessages.length).toBe(0);
   });
 
-  test("14. No-op same-model model_change preserves telemetry & liveScale; graft budget applies calibration/overhead; acm_path preserves running job state/jobId", async () => {
+  test("14. No-op same-model model_change preserves mid-turn scope & liveScale; graft budget applies calibration/overhead; acm_path preserves running job state/jobId", async () => {
     const sm = createFakeSession("sess-noop-mc");
     sm.append({ type: "model_change", provider: "local-openai", modelId: "gemini-4-neon" } as any);
     sm.append({ type: "message", message: { role: "user", content: "start" } } as any);
@@ -1318,15 +1387,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
         usage: { input: 62_500, output: 7_500, cacheRead: 0, cacheWrite: 0, totalTokens: 70_000 },
       },
     } as any);
-    // Emit initial telemetry pulse baseline at 70k
-    sm.append({
-      type: "custom_message",
-      customType: ACM_TELEMETRY_CUSTOM_TYPE,
-      content: "[context: 70k]",
-      display: false,
-      details: { kind: "acm_telemetry", totalTokens: 70_000, totalSource: "actual", contextWindow: 1_048_576, deltaTokens: 70_000, turnsSinceBaseline: 2, redline: false },
-    } as any);
-    // Repeated no-op same-model model_change (as emitted by host wakeup) must NOT reset growth baseline or liveScale
+    // Repeated no-op same-model model_change (as emitted by host wakeup) must NOT reset liveScale or overhead
     sm.append({ type: "model_change", provider: "local-openai", modelId: "gemini-4-neon" } as any);
     sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t2", toolName: "codemode", content: [{ type: "text", text: "e".repeat(92_000) }] } } as any);
     sm.append({
@@ -1339,7 +1400,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
         usage: { input: 104_500, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 105_000 },
       },
     } as any);
-    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
     sm.append({ type: "model_change", provider: "local-openai", modelId: "gemini-4-neon" } as any);
     sm.append({ type: "message", message: { role: "toolResult", toolCallId: "t3", toolName: "codemode", content: [{ type: "text", text: "f".repeat(72_000) }] } } as any);
     sm.append({
@@ -1352,13 +1412,13 @@ describe("pi-context (ACM time-tree primitives)", () => {
         usage: { input: 132_000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 132_500 },
       },
     } as any);
-    const pulse = evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576);
-    expect(pulse).not.toBeNull();
-    expect(pulse!.details.deltaTokens).toBe(62_500);
-    expect(pulse!.details.liveScale).toBe(1.52);
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const cal = computeBranchCalibration(idx, sm.getBranch());
+    expect(cal.hasUsage).toBe(true);
+    expect(Number(cal.liveScale.toFixed(2))).toBe(1.52);
+    expect(cal.overheadTokens).toBeGreaterThanOrEqual(39_000);
 
     // Calibrated prepareGraft accounts for ~40k system/tools overhead + 1.5x liveScale
-    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
     const refused = prepareGraft(idx, sm.getBranch(), "root", "x".repeat(200_000), 120_000);
     expect(refused.ok).toBe(false);
     if (!refused.ok) {
@@ -1368,7 +1428,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
     // Genuine switch to a different model still isolates boundary
     sm.append({ type: "model_change", provider: "local-claude", modelId: "claude-opus-5.5" } as any);
-    expect(evaluateTelemetryPulse(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 1_048_576)).toBeNull();
+    const calAfterSwitch = computeBranchCalibration(buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch()), sm.getBranch());
+    expect(calAfterSwitch.hasUsage).toBe(false);
+    expect(calAfterSwitch.liveScale).toBe(1);
 
     // acm_path preserves state & jobId on verifiedEffects.commands
     const h = createHarness();
@@ -1379,29 +1441,34 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(bgItem!.effects!.commands![0]).toMatchObject({ cmd: "long-server", state: "running", exitCode: null, jobId: "job-77" });
 
     // A4 regression: after grafting back to root whose setup model_change was A while live assistant runs on B,
-    // no-op model_change(B) preserves telemetry baseline/redline, whereas genuine switch back to A starts a fresh segment.
+    // no-op model_change(B) preserves mid-turn baseline/redline scope, whereas genuine switch back to A starts a fresh segment.
     const smCross = createFakeSession("sess-cross-mc");
     smCross.append({ type: "model_change", provider: "local-claude", modelId: "model-a" } as any);
     smCross.append({ type: "branch_summary", fromId: "prev", summary: "grafted", details: { kind: "acm_graft", version: 1, preserveVm: true, target: "root", targetId: null, origin: null, blocks: [] }, fromHook: true } as any);
+    smCross.append({ type: "message", message: { role: "user", content: "continue" } } as any);
     smCross.append({
       type: "message",
-      message: { role: "assistant", provider: "local-openai", model: "model-b", content: [{ type: "text", text: "on B" }], usage: { input: 880_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_100 } },
+      message: { role: "assistant", provider: "local-openai", model: "model-b", content: [{ type: "toolCall", id: "b1", name: "read", arguments: {} }], usage: { input: 880_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_100 } },
     } as any);
-    const bRed = evaluateTelemetryPulse(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000);
-    expect(bRed?.details.redline).toBe(true);
-    smCross.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: bRed!.text, display: false, details: bRed!.details } as any);
+    smCross.append({ type: "message", message: { role: "toolResult", toolCallId: "b1", toolName: "read", content: [{ type: "text", text: "ok" }] } } as any);
+    const baselines = new Map<string, MidTurnBaseline>();
+    const bRed = evaluateMidTurnViewport(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000, baselines);
+    expect(bRed?.reason).toBe("redline");
+    baselines.set(bRed!.staged.scopeKey, bRed!.staged);
     smCross.append({ type: "model_change", provider: "local-openai", modelId: "model-b" } as any);
     smCross.append({
       type: "message",
-      message: { role: "assistant", provider: "local-openai", model: "model-b", content: [{ type: "text", text: "still B" }], usage: { input: 880_200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_300 } },
+      message: { role: "assistant", provider: "local-openai", model: "model-b", content: [{ type: "toolCall", id: "b2", name: "read", arguments: {} }], usage: { input: 880_200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_300 } },
     } as any);
-    expect(evaluateTelemetryPulse(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000)).toBeNull();
+    smCross.append({ type: "message", message: { role: "toolResult", toolCallId: "b2", toolName: "read", content: [{ type: "text", text: "ok" }] } } as any);
+    expect(evaluateMidTurnViewport(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000, baselines)).toBeNull();
     smCross.append({ type: "model_change", provider: "local-claude", modelId: "model-a" } as any);
     smCross.append({
       type: "message",
-      message: { role: "assistant", provider: "local-claude", model: "model-a", content: [{ type: "text", text: "back to A" }], usage: { input: 880_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_100 } },
+      message: { role: "assistant", provider: "local-claude", model: "model-a", content: [{ type: "toolCall", id: "a1", name: "read", arguments: {} }], usage: { input: 880_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_100 } },
     } as any);
-    expect(evaluateTelemetryPulse(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000)?.details.redline).toBe(true);
+    smCross.append({ type: "message", message: { role: "toolResult", toolCallId: "a1", toolName: "read", content: [{ type: "text", text: "ok" }] } } as any);
+    expect(evaluateMidTurnViewport(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000, baselines)?.reason).toBe("redline");
 
     // A7 regression: excludeFromContext bashExecution (!!) before first usage must not reduce inferred overheadTokens in acm_graft
     const smBash = createFakeSession("sess-excl-bash");
@@ -1561,27 +1628,14 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(toolRes).toBeUndefined();
 
-    // 6. R1-A10 & R2-A1: context_with_system strips redacted old pulses while preserving mid-convo system patches (even when telemetry disabled)
-    const smRed = createFakeSession("sess-redact-pulse");
-    const leakUser = smRed.append({ type: "message", message: { role: "user", content: "CONFIDENTIAL-CASE-99" } } as any);
-    smRed.append({ type: "message", message: { role: "toolResult", toolCallId: "r1", toolName: "codemode", content: [{ type: "text", text: "z".repeat(100_000) }] } } as any);
-    const oldPulse = evaluateTelemetryPulse(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 100_000)!;
-    expect(oldPulse.text).toContain("CONFIDENTIAL-CASE-99");
-    expect(oldPulse.details.previewEntryIds).toContain(leakUser.id);
-    const pulseEntry = smRed.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: oldPulse.text, display: false, details: oldPulse.details } as any);
-    smRed.append({ type: "context_edit", targetId: leakUser.id, replacement: null } as any);
+    // 6. disableTelemetry keeps context_with_system a no-op and preserves mid-convo system patches
     const hDisabled = createHarness({ disableTelemetry: true });
-    const redSysMsgs: any[] = [
+    const disabledSysMsgs: any[] = [
       { role: "system", content: "head" },
-      { role: "custom", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: oldPulse.text, timestamp: new Date(pulseEntry.timestamp).getTime() },
       { role: "system", content: "mid-patch" },
       { role: "user", content: "next question" },
     ];
-    expect(await hDisabled.emit("context", { messages: redSysMsgs.filter((m) => m.role !== "system") }, { sessionManager: smRed })).toBeUndefined();
-    const redCtxRes = await hDisabled.emit("context_with_system", { messages: redSysMsgs }, { sessionManager: smRed });
-    expect(redCtxRes?.messages).toBeDefined();
-    expect(JSON.stringify(redCtxRes.messages)).not.toContain("CONFIDENTIAL-CASE-99");
-    expect(redCtxRes.messages.map((m: any) => m.content)).toEqual(["head", "mid-patch", "next question"]);
+    expect(await hDisabled.emit("context_with_system", { messages: disabledSysMsgs }, { sessionManager: sm, model: { contextWindow: 1_000_000 } })).toBeUndefined();
 
     // 7. R1-A12/A17 & R2-A12/A15/A16: mid-turn compaction keeps summary separate across merges, drops superseded compactions, respects assistant context_edit replacement, and sums displayCalls on merge
     const smComp = createFakeSession("sess-comp-calls");
@@ -1625,8 +1679,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(compView!).toContain('-> "ans-5"');
     expect(compView!).not.toMatch(/\(\+\d+ turns\)" -> /);
 
-    // 8. Debt fixes (R1-A11/A27 & R2-A8): prepareGraft skips excludeFromContext bashExecution in target ancestry budget,
-    //    and verbatim graft refs to redacted acm:telemetry pulses project as missing/redacted instead of leaking hidden previews.
+    // 8. prepareGraft skips excludeFromContext bashExecution in target ancestry budget
     const smExcl = createFakeSession("sess-excl-budget");
     smExcl.append({ type: "message", message: { role: "user", content: "keep" } } as any); // L2
     const exclTarget = smExcl.append({
@@ -1640,87 +1693,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
     if (exclPrep.ok) {
       expect(exclPrep.prepared.estimatedResultTokens).toBeLessThan(1_000);
     }
-
-    // Verbatim graft referencing a telemetry pulse whose source user entry was later redacted -> must not leak preview text
-    const smRedGraft = createFakeSession("sess-red-graft-pulse");
-    const secretNode = smRedGraft.append({ type: "message", message: { role: "user", content: "TOP-SECRET-PREVIEW-88" } } as any); // L2
-    smRedGraft.append({ type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "text", text: "z".repeat(100_000) }] } } as any); // L3
-    const pLeak = evaluateTelemetryPulse(smRedGraft.getBranch(), smRedGraft.getEntries(), smRedGraft.getSessionId(), 100_000)!;
-    const pEntry = smRedGraft.append({ type: "custom_message", customType: ACM_TELEMETRY_CUSTOM_TYPE, content: pLeak.text, display: false, details: pLeak.details } as any); // L4
-    const pLine = `L${buildSessionIndex(smRedGraft.getEntries(), smRedGraft.getSessionId(), smRedGraft.getBranch()).lineById.get(pEntry.id)}`;
-    const preIdx = buildSessionIndex(smRedGraft.getEntries(), smRedGraft.getSessionId(), smRedGraft.getBranch());
-    const graftPrep = prepareGraft(preIdx, smRedGraft.getBranch(), "root", [{ ref: pLine }], 200_000);
-    expect(graftPrep.ok).toBe(true);
-    if (graftPrep.ok) {
-      const graftSummary = smRedGraft.append({
-        type: "branch_summary",
-        fromId: pEntry.id,
-        summary: "<!-- ACM-GRAFT:v1 -->\nref",
-        fromHook: true,
-        details: {
-          kind: "acm_graft",
-          version: 1,
-          preserveVm: true,
-          target: "root",
-          targetId: null,
-          origin: null,
-          blocks: graftPrep.prepared.blocks,
-        },
-      } as any);
-      smRedGraft.append({ type: "context_edit", targetId: secretNode.id, replacement: null } as any);
-      const proj = projectAcmContext(
-        [{ role: "branchSummary", summary: graftSummary.summary, fromId: pEntry.id, timestamp: new Date(graftSummary.timestamp).getTime() } as any],
-        smRedGraft.getBranch(),
-        smRedGraft.getEntries(),
-        smRedGraft.getSessionId(),
-      );
-      const rendered = JSON.stringify(proj);
-      expect(rendered).not.toContain("TOP-SECRET-PREVIEW-88");
-      expect(rendered).toContain("missing ref");
-      // Public acm_graft tool rejects fresh verbatim ref to redacted pulse and leaves branch unchanged after turn_end
-      const hPub = createHarness();
-      const graftTool = hPub.tools.get("acm_graft")!;
-      const beforeLeaf = smRedGraft.getLeafId();
-      const beforeBranchSummaries = smRedGraft.getEntries().filter((e) => e.type === "branch_summary").length;
-      const batchEntry = smRedGraft.append({
-        type: "message",
-        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-red-verb", name: "acm_graft", arguments: { to: "root", payload: [{ ref: pLine }] } }] },
-      } as any);
-      const pubVerbatim = await graftTool.execute("tc-red-verb", { to: "root", payload: [{ ref: pLine }] }, undefined, undefined, {
-        sessionManager: smRedGraft,
-        model: { contextWindow: 200_000 },
-      });
-      expect(pubVerbatim.isError).toBe(true);
-      expect((pubVerbatim.details as { code?: string }).code).toBe("REF_NOT_FOUND");
-      await hPub.emit(
-        "turn_end",
-        { outcome: "completed", messageEntryId: batchEntry.id, toolResults: [{ isError: true }] },
-        { sessionManager: smRedGraft, model: { contextWindow: 200_000 } },
-      );
-      expect(smRedGraft.getEntries().filter((e) => e.type === "branch_summary").length).toBe(beforeBranchSummaries);
-      expect(smRedGraft.getBranch().some((e) => e.id === beforeLeaf)).toBe(true);
-
-      // Synthesis provenance ref to the same visible pulse is still staged via public acm_graft
-      const batchSyn = smRedGraft.append({
-        type: "message",
-        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-red-syn", name: "acm_graft", arguments: { to: "root", payload: [{ text: "settled", refs: [pLine] }] } }] },
-      } as any);
-      const pubSynthesis = await graftTool.execute("tc-red-syn", { to: "root", payload: [{ text: "settled", refs: [pLine] }] }, undefined, undefined, {
-        sessionManager: smRedGraft,
-        model: { contextWindow: 200_000 },
-      });
-      expect(pubSynthesis.isError).toBeFalsy();
-      expect((pubSynthesis.details as { status?: string }).status).toBe("staged");
-      await hPub.emit(
-        "turn_end",
-        { outcome: "completed", messageEntryId: batchSyn.id, toolResults: [{ isError: false }] },
-        { sessionManager: smRedGraft, model: { contextWindow: 200_000 } },
-      );
-      expect(smRedGraft.getEntries().filter((e) => e.type === "branch_summary").length).toBe(beforeBranchSummaries + 1);
-    }
   });
 
-  test('16. Causal { range: [start, end] } carries hot tails verbatim with "leaf", skips telemetry/excluded-bash/redacted, spans archive, and enforces validation/redaction/budget', async () => {
+  test('16. Causal { range: [start, end] } carries hot tails verbatim with "leaf", skips excluded-bash/redacted, spans archive, and enforces validation/redaction/budget', async () => {
     const h = createHarness();
     const graftTool = h.tools.get("acm_graft")!;
     const pathTool = h.tools.get("acm_path")!;
@@ -1740,7 +1715,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       message: { role: "toolResult", toolCallId: "tc-old", toolName: "codemode", content: [{ type: "text", text: "OLD-SCOUT-A-100K" }] },
     } as any);
 
-    // Hot tail starts at aTail1, includes metadata + telemetry + excluded bash + redacted middle node + image + aTail2/trTail2
+    // Hot tail starts at aTail1, includes metadata + excluded bash + redacted middle node + image + trTail2
     const aTail1 = sm.append({
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tc-tail-1", name: "codemode", arguments: { description: "read B1" } }] },
@@ -1759,13 +1734,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
       },
     } as any);
     sm.append({ type: "thinking_level_change", thinkingLevel: "high" } as any);
-    const telMid = sm.append({
-      type: "custom_message",
-      customType: "acm:telemetry",
-      content: "[branch: 120k live]",
-      display: false,
-      details: { kind: "acm_telemetry", totalTokens: 120_000, contextWindow: 1_000_000, deltaTokens: 60_000, turnsSinceBaseline: 2, redline: false },
-    } as any);
     const excludedBash = sm.append({
       type: "message",
       message: { role: "bashExecution", command: "echo secret-bang", output: "SECRET-EXCLUDED-BANG", excludeFromContext: true },
@@ -1798,7 +1766,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const lTail1 = `L${idxPre.lineById.get(aTail1.id)!}`;
     const lTrTail1 = `L${idxPre.lineById.get(trTail1.id)!}`;
     const lTrTail2 = `L${idxPre.lineById.get(trTail2.id)!}`;
-    const lTelMid = `L${idxPre.lineById.get(telMid.id)!}`;
     const lExcluded = `L${idxPre.lineById.get(excludedBash.id)!}`;
     const lMidSecret = `L${idxPre.lineById.get(midSecret.id)!}`;
     const lArch1 = `L${idxPre.lineById.get(arch1.id)!}`;
@@ -1860,7 +1827,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(badMetaEnd.ok).toBe(false);
     if (!badMetaEnd.ok) expect(badMetaEnd.code).toBe("REF_NOT_CONTENT");
 
-    const badEmpty = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTelMid, lExcluded] }], 200_000, {
+    const badEmpty = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lExcluded, lExcluded] }], 200_000, {
       activeBatchEntryId: graftBatch.id,
     });
     expect(badEmpty.ok).toBe(false);
@@ -1922,7 +1889,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(summaryEntry.summary).not.toContain("MIDDLE-REDACTED-SECRET");
     expect(summaryEntry.summary).not.toContain("SECRET-EXCLUDED-BANG");
 
-    // Project via projectAcmContext: verifies exact order, interleaved image, exclusion of in-flight graft batch / telemetry / excluded bash / redacted node
+    // Project via projectAcmContext: verifies exact order, interleaved image, exclusion of in-flight graft batch / excluded bash / redacted node
     const projected = projectAcmContext(
       [
         {
@@ -1950,7 +1917,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(joinedText).not.toContain("MIDDLE-REDACTED-SECRET");
     expect(joinedText).not.toContain("SECRET-EXCLUDED-BANG");
     expect(joinedText).not.toContain("tc-graft-range");
-    expect(joinedText).not.toContain("[branch: 120k live]");
 
     // acm_path exposes compact range block metadata and token accounting includes the expanded range
     const pRes = await pathTool.execute("tc-p-range", {}, undefined, undefined, { sessionManager: sm });
@@ -2291,7 +2257,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(retry4?.messages).toBeDefined();
 
-    // Completed turn_end commits baseline (using real post-stage assistant usage when present) & never persists acm:telemetry
+    // Completed turn_end commits baseline (using real post-stage assistant usage when present) & never persists custom messages
     const step5 = appendStep(sm, 5, {
       desc: "post-view step 5",
       resultText: "y".repeat(260_000),

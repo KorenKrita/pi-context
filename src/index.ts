@@ -37,11 +37,9 @@ import {
 } from "./graft.js";
 import { ACM_CORE_MARKER, ACM_DAO_GUIDANCE } from "./guidance.js";
 import {
-  ACM_TELEMETRY_CUSTOM_TYPE,
   buildTurnViewport,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewport,
-  isRedactedTelemetryEntry,
   type MidTurnBaseline,
   type StagedMidTurnView,
   type TelemetryConfig,
@@ -57,11 +55,11 @@ export {
 } from "./coords.js";
 export { prepareGraft, projectAcmContext, type AcmGraftDetails, type GraftBlock, type PrepareGraftOptions } from "./graft.js";
 export {
-  ACM_TELEMETRY_CUSTOM_TYPE,
   buildTurnViewport,
+  computeBranchCalibration,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewport,
-  evaluateTelemetryPulse,
+  type BranchCalibration,
   type MidTurnBaseline,
   type MidTurnViewportResult,
   type StagedMidTurnView,
@@ -70,7 +68,7 @@ export {
 
 export interface AcmExtensionOptions {
   telemetry?: Partial<TelemetryConfig>;
-  /** Disable telemetry pulses (e.g. for short-lived subagents). */
+  /** Disable ephemeral <acm_view> injection (e.g. for short-lived subagents). */
   disableTelemetry?: boolean;
 }
 
@@ -320,7 +318,6 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
     for (const e of effective) {
       if (branchIndex.hiddenIds.has(e.id)) continue;
       if (!isContentBearingEntry(e)) continue;
-      if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
       entriesCount++;
       tokens += estimateEntryTokens(e, branchIndex);
       if (e.type === "message" && e.message.role === "user") turns++;
@@ -343,10 +340,7 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
       }
     }
     const tipLine = index.lineById.get(tip.id)!;
-    const tipIsContent =
-      !branchIndex.hiddenIds.has(tip.id) &&
-      isContentBearingEntry(tip) &&
-      !(tip.type === "custom_message" && tip.customType === ACM_TELEMETRY_CUSTOM_TYPE);
+    const tipIsContent = !branchIndex.hiddenIds.has(tip.id) && isContentBearingEntry(tip);
 
     let tipPreview = "";
     let lastContentRef: string | undefined;
@@ -364,7 +358,6 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
         const cand = effective[i]!;
         if (branchIndex.hiddenIds.has(cand.id)) continue;
         if (!isContentBearingEntry(cand)) continue;
-        if (cand.type === "custom_message" && cand.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
         const candLine = index.lineById.get(cand.id);
         if (candLine !== undefined) lastContentRef = formatLine(candLine);
         lastContentRole = entryRole(cand);
@@ -439,7 +432,6 @@ function buildPathPayload(
   for (const entry of targetPath) {
     if (index.hiddenIds.has(entry.id)) continue;
     if (!isContentBearingEntry(entry)) continue;
-    if (entry.type === "custom_message" && entry.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
 
     const role = entryRole(entry);
     if (roleFilter !== "all") {
@@ -572,7 +564,6 @@ function buildTurnsPathPayload(
   for (const entry of targetPath) {
     if (index.hiddenIds.has(entry.id)) continue;
     if (!isContentBearingEntry(entry)) continue;
-    if (entry.type === "custom_message" && entry.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
 
     const line = index.lineById.get(entry.id)!;
     const ref = formatLine(line);
@@ -779,7 +770,6 @@ function buildSearchPayload(
     const entry = index.entries[i]!;
     if (index.hiddenIds.has(entry.id)) continue;
     if (!isContentBearingEntry(entry)) continue;
-    if (entry.type === "custom_message" && entry.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
 
     const onActive = activeSet.has(entry.id);
     if (scope === "active" && !onActive) continue;
@@ -847,34 +837,6 @@ function findTrailingMidTurnToolResultIndex(messages: readonly AgentMessage[], s
     return role === "toolResult" ? i : -1;
   }
   return -1;
-}
-
-function filterRedactedTelemetryMessages(
-  messages: AgentMessage[],
-  branch: readonly SessionEntry[],
-  allEntries: readonly SessionEntry[],
-  sessionId: string,
-): AgentMessage[] {
-  const index = buildSessionIndex(allEntries, sessionId, branch);
-  if (index.hiddenIds.size === 0) return messages;
-
-  const redactedByTimestamp = new Set<number>();
-  const redactedByContent = new Set<string>();
-  for (const e of branch) {
-    if (e.type !== "custom_message" || !isRedactedTelemetryEntry(e, index)) continue;
-    const ts = new Date(e.timestamp).getTime();
-    if (Number.isFinite(ts)) redactedByTimestamp.add(ts);
-    if (typeof e.content === "string") redactedByContent.add(e.content);
-  }
-  if (redactedByTimestamp.size === 0 && redactedByContent.size === 0) return messages;
-
-  return messages.filter((m) => {
-    const raw = m as { role?: unknown; customType?: unknown; timestamp?: unknown; content?: unknown };
-    if (raw.role !== "custom" || raw.customType !== ACM_TELEMETRY_CUSTOM_TYPE) return true;
-    if (typeof raw.timestamp === "number" && redactedByTimestamp.has(raw.timestamp)) return false;
-    if (typeof raw.content === "string" && redactedByContent.has(raw.content)) return false;
-    return true;
-  });
 }
 
 export function createAcmExtension(opts: AcmExtensionOptions = {}) {
@@ -1082,35 +1044,32 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     });
 
     pi.on("context_with_system", (event, ctx) => {
+      if (disableTelemetry) return undefined;
       const sm = ctx.sessionManager as unknown as HostSessionManager;
       const branch = sm.getBranch();
       const allEntries = sm.getEntries();
       const sessionId = sm.getSessionId();
-      const original = event.messages as AgentMessage[];
-      const filtered = filterRedactedTelemetryMessages(original, branch, allEntries, sessionId);
-      const filteredChanged = filtered.length !== original.length || filtered.some((m, i) => m !== original[i]);
-      const fallbackResult = filteredChanged ? { messages: filtered as typeof event.messages } : undefined;
+      const messages = event.messages as AgentMessage[];
 
-      if (disableTelemetry) return fallbackResult;
-      const lastNonCustomIdx = findLastNonCustomMessageIndex(filtered);
-      if (lastNonCustomIdx < 0) return fallbackResult;
-      const lastRole = (filtered[lastNonCustomIdx] as { role?: unknown }).role;
+      const lastNonCustomIdx = findLastNonCustomMessageIndex(messages);
+      if (lastNonCustomIdx < 0) return undefined;
+      const lastRole = (messages[lastNonCustomIdx] as { role?: unknown }).role;
       const midToolIdx =
         lastRole === "toolResult"
           ? lastNonCustomIdx
-          : isHostToolSetUpdateSystemMessage(filtered[lastNonCustomIdx])
-            ? findTrailingMidTurnToolResultIndex(filtered, lastNonCustomIdx - 1)
+          : isHostToolSetUpdateSystemMessage(messages[lastNonCustomIdx])
+            ? findTrailingMidTurnToolResultIndex(messages, lastNonCustomIdx - 1)
             : -1;
       if (lastRole !== "user" && midToolIdx < 0) {
         stagedMidViews.delete(sm as object);
-        return fallbackResult;
+        return undefined;
       }
       const targetIdx = lastRole === "user" ? lastNonCustomIdx : midToolIdx;
       // Idempotency across routes using an ephemeral marker key preserved across
       // structuredClone in ExtensionRunner.emitContext (never scans literal prose).
-      if (isAcmInjectedMessage(filtered[targetIdx])) return fallbackResult;
-      for (let i = targetIdx + 1; i < filtered.length; i++) {
-        if (isAcmInjectedMessage(filtered[i])) return fallbackResult;
+      if (isAcmInjectedMessage(messages[targetIdx])) return undefined;
+      for (let i = targetIdx + 1; i < messages.length; i++) {
+        if (isAcmInjectedMessage(messages[i])) return undefined;
       }
 
       const model = (ctx as {
@@ -1121,7 +1080,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       if (lastRole === "user") {
         stagedMidViews.delete(sm as object);
         const viewText = buildTurnViewport(branch, allEntries, sessionId, contextWindow, telemetryCfg);
-        if (!viewText) return fallbackResult;
+        if (!viewText) return undefined;
 
         if (model?.compat?.supportsMidConvoSystemMessages === true) {
           const injected = {
@@ -1130,10 +1089,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             timestamp: Date.now(),
             [ACM_VIEW_INJECTED]: true,
           } as unknown as AgentMessage;
-          return { messages: [...filtered, injected] as typeof event.messages };
+          return { messages: [...messages, injected] as typeof event.messages };
         }
 
-        const target = filtered[lastNonCustomIdx] as { role: "user"; content: unknown };
+        const target = messages[lastNonCustomIdx] as { role: "user"; content: unknown };
         const updatedUser =
           typeof target.content === "string"
             ? { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true }
@@ -1144,8 +1103,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                   [ACM_VIEW_INJECTED]: true,
                 }
               : target;
-        if (updatedUser === target) return fallbackResult;
-        const projected = filtered.slice();
+        if (updatedUser === target) return undefined;
+        const projected = messages.slice();
         projected[lastNonCustomIdx] = updatedUser as unknown as AgentMessage;
         return { messages: projected as typeof event.messages };
       }
@@ -1156,10 +1115,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const midView = evaluateMidTurnViewport(branch, allEntries, sessionId, contextWindow, sessionBaselines, telemetryCfg);
       if (!midView) {
         stagedMidViews.delete(sm as object);
-        return fallbackResult;
+        return undefined;
       }
 
-      const targetTool = filtered[midToolIdx] as { role: "toolResult"; content: unknown };
+      const targetTool = messages[midToolIdx] as { role: "toolResult"; content: unknown };
       const updatedTool =
         typeof targetTool.content === "string"
           ? { ...targetTool, content: `${targetTool.content}\n\n${midView.text}`, [ACM_VIEW_INJECTED]: true }
@@ -1172,10 +1131,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             : targetTool;
       if (updatedTool === targetTool) {
         stagedMidViews.delete(sm as object);
-        return fallbackResult;
+        return undefined;
       }
       stagedMidViews.set(sm as object, { staged: midView.staged, leafId: sm.getLeafId() });
-      const projected = filtered.slice();
+      const projected = messages.slice();
       projected[midToolIdx] = updatedTool as unknown as AgentMessage;
       return { messages: projected as typeof event.messages };
     });

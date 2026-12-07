@@ -10,7 +10,6 @@ import {
   extractNodeText,
   findNearestSafeEntry,
   getAssistantToolCallIds,
-  getPathToEntry,
   formatLine,
   isContentBearingEntry,
   previewText,
@@ -45,7 +44,7 @@ function modelIdentityKey(entry: SessionEntry): string | null {
 /**
  * Returns raw branch positions and the index of the latest true context/model boundary.
  * No-op `model_change` entries repeating the already-active `(provider, modelId)` are ignored
- * so host reconnects/wakeups never reset telemetry baselines or live calibration.
+ * so host reconnects/wakeups never reset mid-turn baselines or live calibration.
  */
 function scanBranchBoundaries(branch: readonly SessionEntry[]): {
   rawPos: Map<string, number>;
@@ -106,7 +105,6 @@ export function computeBranchCalibration(
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
     if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
-    if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
     if (isExcludedBashExecution(e)) continue;
 
     const pos = rawPos.get(e.id) ?? -1;
@@ -151,8 +149,6 @@ export function computeBranchCalibration(
   return { liveScale, overheadTokens, hasUsage: firstSegUsage !== null };
 }
 
-export const ACM_TELEMETRY_CUSTOM_TYPE = "acm:telemetry";
-
 export interface TelemetryConfig {
   /** Max token growth before emitting a mid-turn view (actual step = min(maxStepTokens, max(20k, floor(window * stepRatio)))). */
   maxStepTokens: number;
@@ -193,42 +189,6 @@ export interface MidTurnViewportResult {
   text: string;
   reason: "redline" | "fog" | "tokens" | "steps";
   staged: StagedMidTurnView;
-}
-
-/**
- * Returns true when a persisted `acm:telemetry` entry may expose a preview of a node
- * redacted on the active branch via `context_edit(null)`. Entries with `previewEntryIds`
- * check exact source membership; legacy entries without it conservatively check whether
- * any causal ancestor of the pulse is currently hidden.
- */
-export function isRedactedTelemetryEntry(entry: SessionEntry, index: SessionIndex): boolean {
-  if (index.hiddenIds.size === 0) return false;
-  if (entry.type !== "custom_message" || entry.customType !== ACM_TELEMETRY_CUSTOM_TYPE) return false;
-  const det = entry.details as { previewEntryIds?: unknown } | undefined;
-  const ids = Array.isArray(det?.previewEntryIds)
-    ? det.previewEntryIds.filter((x): x is string => typeof x === "string")
-    : null;
-  if (ids !== null) return ids.some((id) => index.hiddenIds.has(id));
-  const ancestors = getPathToEntry(index.byId, entry.id);
-  return ancestors.some((a) => a.id !== entry.id && index.hiddenIds.has(a.id));
-}
-
-export interface TelemetryDetails {
-  kind: "acm_telemetry";
-  totalTokens: number;
-  totalSource?: "actual" | "projected" | "estimated";
-  liveScale?: number;
-  contextWindow: number;
-  deltaTokens: number;
-  turnsSinceBaseline: number;
-  redline: boolean;
-  safeLeaf?: string;
-  previewEntryIds?: string[];
-}
-
-export interface TelemetryPulse {
-  text: string;
-  details: TelemetryDetails;
 }
 
 interface BranchSegment {
@@ -285,9 +245,6 @@ interface BranchMetrics {
   safeLeaf: string | undefined;
   lastNonCustomRole: string | null;
   segments: ScaledSegment[];
-  deltaTokens: number;
-  turnsSinceBaseline: number;
-  redlineEmittedSinceBoundary: boolean;
   currentTurnSteps: ScaledTurnStep[];
   currentTurnFirstUsageInput: number | null;
   currentTurnPreUsageTokensScaled: number;
@@ -601,14 +558,14 @@ function extractAssistantReplyText(entry: SessionEntry, replacements: ReadonlyMa
   return texts.join("\n");
 }
 
-function formatSegmentLine(seg: ScaledSegment, includeReply = false): string {
+function formatSegmentLine(seg: ScaledSegment): string {
   const calls = seg.displayCalls;
   const bits: string[] = [`tool ${fmtK(seg.scaledTool)}`];
   if (calls > 0) bits.push(`${calls} calls`);
   if (seg.writes > 0) bits.push(`${seg.writes} writes`);
   if (seg.commits > 0) bits.push(`${seg.commits} commit`);
   const range = seg.startLine === seg.endLine ? `L${seg.startLine}` : `L${seg.startLine}..L${seg.endLine}`;
-  const reply = includeReply && !seg.isBoundary && seg.turnCount === 1 && seg.replyPreview ? ` -> "${seg.replyPreview}"` : "";
+  const reply = !seg.isBoundary && seg.turnCount === 1 && seg.replyPreview ? ` -> "${seg.replyPreview}"` : "";
   const label = seg.preview ? `  "${seg.preview}"${reply}` : "";
   return `  ${range}  ${fmtK(seg.scaledTokens)} (${bits.join(" · ")})${label}`;
 }
@@ -622,44 +579,16 @@ function collectBranchMetrics(
   const active = sliceEffectiveBranch(branch);
   const { rawPos, boundaryRawIdx } = scanBranchBoundaries(branch);
 
-  let baselineRawIdx = boundaryRawIdx;
-  let baselineTokens = 0;
-  let baselineFromTelemetry = false;
-  let baselineSource: "actual" | "projected" | "estimated" | "legacy" = "legacy";
-  let redlineEmittedSinceBoundary = false;
-
-  for (let i = branch.length - 1; i > boundaryRawIdx; i--) {
-    const e = branch[i]!;
-    if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) {
-      const det = e.details as Partial<TelemetryDetails> | undefined;
-      if (det?.redline === true) redlineEmittedSinceBoundary = true;
-      if (!baselineFromTelemetry) {
-        baselineRawIdx = i;
-        baselineFromTelemetry = true;
-        baselineTokens = typeof det?.totalTokens === "number" ? det.totalTokens : 0;
-        baselineSource =
-          det?.totalSource === "actual" || det?.totalSource === "projected" || det?.totalSource === "estimated"
-            ? det.totalSource
-            : "legacy";
-      }
-    }
-  }
-
   let estimatedTotal = 0;
   let toolTokens = 0;
   let userTokens = 0;
   let assistantTokens = 0;
-  let turnsSinceBaseline = 0;
-  let tokensAtBoundary = 0;
 
   let firstSegUsageIdx = -1;
   let firstSegUsage: AssistantUsageTokens | null = null;
   let lastSegUsageIdx = -1;
   let lastSegUsage: AssistantUsageTokens | null = null;
   let lastSegUsageRawIdx = -1;
-
-  let firstUsageAfterBaselineRawIdx = -1;
-  let firstUsageAfterBaselineInput = 0;
 
   const boundaryId = boundaryRawIdx >= 0 ? branch[boundaryRawIdx]!.id : "root";
   const items: Array<{ pos: number; tok: number }> = [];
@@ -676,7 +605,6 @@ function collectBranchMetrics(
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
     if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
-    if (e.type === "custom_message" && e.customType === ACM_TELEMETRY_CUSTOM_TYPE) continue;
     if (isExcludedBashExecution(e)) continue;
     // Superseded compaction entries inside a later compaction's kept range do not enter model context
     if (e.type === "compaction" && i > 0) continue;
@@ -687,7 +615,6 @@ function collectBranchMetrics(
     const itemIdx = items.length;
     items.push({ pos, tok });
     estimatedTotal += tok;
-    if (pos <= baselineRawIdx) tokensAtBoundary += tok;
 
     const role = entryRole(e);
     if (!role.startsWith("custom:")) lastNonCustomRole = role;
@@ -698,7 +625,6 @@ function collectBranchMetrics(
       userTokens += tok;
     } else if (role === "assistant") {
       assistantTokens += tok;
-      if (pos > baselineRawIdx) turnsSinceBaseline++;
       const u = extractAssistantUsageTokens(e);
       if (u && pos > boundaryRawIdx) {
         if (firstSegUsageIdx < 0) {
@@ -709,10 +635,6 @@ function collectBranchMetrics(
           lastSegUsageIdx = itemIdx;
           lastSegUsage = u;
           lastSegUsageRawIdx = pos;
-        }
-        if (pos > baselineRawIdx && firstUsageAfterBaselineRawIdx < 0) {
-          firstUsageAfterBaselineRawIdx = pos;
-          firstUsageAfterBaselineInput = u.inputTokens;
         }
       }
     }
@@ -894,12 +816,8 @@ function collectBranchMetrics(
     : 0;
 
   let trailingAfterLastUsage = 0;
-  let estimatedUncoveredAfterBaseline = 0;
   for (const { pos, tok } of items) {
     if (lastSegUsageRawIdx >= 0 && pos > lastSegUsageRawIdx) trailingAfterLastUsage += tok;
-    if (pos > baselineRawIdx && (firstUsageAfterBaselineRawIdx < 0 || pos < firstUsageAfterBaselineRawIdx)) {
-      estimatedUncoveredAfterBaseline += tok;
-    }
   }
 
   const hasBranchUsage = lastSegUsage !== null;
@@ -912,22 +830,6 @@ function collectBranchMetrics(
       ? "actual"
       : "projected"
     : "estimated";
-
-  let deltaTokens: number;
-  if (hasBranchUsage) {
-    if (baselineFromTelemetry && baselineSource === "actual" && baselineTokens > 0) {
-      deltaTokens = Math.max(0, totalTokens - baselineTokens);
-    } else {
-      const actualGrowth = firstUsageAfterBaselineInput > 0 ? Math.max(0, totalTokens - firstUsageAfterBaselineInput) : 0;
-      deltaTokens = actualGrowth + Math.round(estimatedUncoveredAfterBaseline * liveScale);
-    }
-  } else {
-    const effectiveBaseline =
-      baselineFromTelemetry && baselineSource === "estimated" && baselineTokens > 0
-        ? baselineTokens
-        : Math.round(tokensAtBoundary * liveScale);
-    deltaTokens = Math.max(0, totalTokens - effectiveBaseline);
-  }
 
   const contentActual =
     hasBranchUsage && totalTokens > overheadTokens
@@ -967,74 +869,10 @@ function collectBranchMetrics(
     safeLeaf,
     lastNonCustomRole,
     segments,
-    deltaTokens,
-    turnsSinceBaseline,
-    redlineEmittedSinceBoundary,
     currentTurnSteps,
     currentTurnFirstUsageInput: curTurnFirstUsageInput,
     currentTurnPreUsageTokensScaled: Math.round(curTurnPreUsageTokens * segScale),
     currentTurnNonUserTokensScaled: Math.round(curTurnNonUserTokens * segScale),
-  };
-}
-
-/**
- * Evaluates whether the active branch should emit a sparse objective topology pulse
- * or a single physical redline warning (84% default). Normal pulses omit the window
- * percentage denominator to avoid 1M-window anesthesia while showing exact L<n> segment weights.
- */
-export function evaluateTelemetryPulse(
-  branch: readonly SessionEntry[],
-  allEntries: readonly SessionEntry[],
-  sessionId: string,
-  contextWindow: number,
-  cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
-): TelemetryPulse | null {
-  if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) return null;
-
-  const m = collectBranchMetrics(branch, allEntries, sessionId);
-  const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
-  const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
-  const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
-
-  const hitRedline = m.totalTokens >= redlineThreshold && !m.redlineEmittedSinceBoundary;
-  const hitPulse = m.deltaTokens >= stepTokens;
-
-  if (!hitRedline && !hitPulse) return null;
-
-  const pct = Math.min(100, Math.round((m.totalTokens / contextWindow) * 100));
-  const fogPct = Math.round(cfg.fogRatio * 100);
-  const redlinePct = Math.round(cfg.redlineRatio * 100);
-  const stepLabel = m.turnsSinceBaseline === 1 ? "1 step" : `${m.turnsSinceBaseline} steps`;
-  const leafSegment = m.safeLeaf ? ` · leaf ${m.safeLeaf}` : "";
-
-  const shown = compactSegments(m.segments, 5, 2);
-  const body = shown.map((s) => formatSegmentLine(s, false)).join("\n");
-  const previewEntryIds = shown.map((s) => s.baseEntryId);
-
-  let header: string;
-  if (hitRedline) {
-    header = `[branch: ${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} (${pct}%) · +${fmtK(m.deltaTokens)} in ${stepLabel} · tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}${leafSegment}] — approaching model context limit (${redlinePct}%); call acm.graft(...) to stay within the model window.`;
-  } else {
-    const fogTag = m.totalTokens >= fogThreshold ? ` · past ${fogPct}% fog line (${fmtK(fogThreshold)})` : "";
-    header = `[branch: ${fmtK(m.totalTokens)} live${fogTag} · +${fmtK(m.deltaTokens)} in ${stepLabel} · tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}${leafSegment}]`;
-  }
-
-  const text = body ? `${header}\n${body}` : header;
-
-  return {
-    text,
-    details: {
-      kind: "acm_telemetry",
-      totalTokens: m.totalTokens,
-      totalSource: m.totalSource,
-      liveScale: Number(m.liveScale.toFixed(2)),
-      contextWindow,
-      deltaTokens: m.deltaTokens,
-      turnsSinceBaseline: m.turnsSinceBaseline,
-      redline: hitRedline,
-      ...(m.safeLeaf ? { safeLeaf: m.safeLeaf } : {}),
-      ...(previewEntryIds.length > 0 ? { previewEntryIds } : {}),
-    },
   };
 }
 
@@ -1082,7 +920,7 @@ export function buildTurnViewport(
     `<acm_view>`,
     `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
     `prior context (~${fmtK(priorTotalTokens)} tokens):`,
-    ...shownPrior.map((s) => formatSegmentLine(s, true)),
+    ...shownPrior.map((s) => formatSegmentLine(s)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
     `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`,
     `</acm_view>`,
@@ -1180,7 +1018,7 @@ export function evaluateMidTurnViewport(
 
   if (shownPrior.length > 0) {
     lines.push(`prior context (~${fmtK(priorTotalTokens)} tokens):`);
-    lines.push(...shownPrior.map((s) => formatSegmentLine(s, true)));
+    lines.push(...shownPrior.map((s) => formatSegmentLine(s)));
   }
 
   lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);
