@@ -353,34 +353,13 @@ function isGitCommitCommand(cmd: string): boolean {
   const bin = tokens[i]!;
   if (bin !== "git" && !bin.endsWith("/git")) return false;
   i++;
-  const COMMIT_OPTS_WITH_VALUE = new Set([
-    "-m",
-    "-F",
-    "-C",
-    "-c",
-    "--message",
-    "--file",
-    "--reuse-message",
-    "--reedit-message",
-    "--fixup",
-    "--squash",
-    "--author",
-    "--date",
-    "--cleanup",
-    "--untracked-files",
-    "--pathspec-from-file",
-  ]);
   while (i < tokens.length) {
     const tok = tokens[i]!;
     if (!tok.startsWith("-")) {
       if (tok !== "commit") return false;
       for (let j = i + 1; j < tokens.length; j++) {
-        const arg = tokens[j]!;
-        if (arg === "--") break;
-        if (arg === "--dry-run") return false;
-        if (COMMIT_OPTS_WITH_VALUE.has(arg)) {
-          j++;
-        }
+        if (tokens[j] === "--") break;
+        if (tokens[j] === "--dry-run") return false;
       }
       return true;
     }
@@ -1021,20 +1000,14 @@ export function evaluateMidTurnViewport(
 
   let deltaTokens: number;
   if (activeBaseline) {
-    if (activeBaseline.checkpointEntryId !== undefined) {
-      const cpIdx =
-        activeBaseline.checkpointEntryId === null
-          ? -1
-          : m.visibleItems.findIndex((it) => it.id === activeBaseline.checkpointEntryId);
-      if (activeBaseline.checkpointEntryId === null || cpIdx >= 0) {
-        let rawSinceCheckpoint = 0;
-        for (let i = cpIdx + 1; i < m.visibleItems.length; i++) {
-          rawSinceCheckpoint += m.visibleItems[i]!.tok;
-        }
-        deltaTokens = Math.round(rawSinceCheckpoint * m.liveScale);
-      } else {
-        deltaTokens = Math.max(0, m.totalTokens - activeBaseline.baselineTokens);
+    const cpId = activeBaseline.checkpointEntryId;
+    const cpIdx = cpId === undefined ? -2 : cpId === null ? -1 : m.visibleItems.findIndex((it) => it.id === cpId);
+    if (cpIdx >= -1) {
+      let rawSinceCheckpoint = 0;
+      for (let i = cpIdx + 1; i < m.visibleItems.length; i++) {
+        rawSinceCheckpoint += m.visibleItems[i]!.tok;
       }
+      deltaTokens = Math.round(rawSinceCheckpoint * m.liveScale);
     } else {
       deltaTokens = Math.max(0, m.totalTokens - activeBaseline.baselineTokens);
     }

@@ -545,38 +545,44 @@ export function estimateEntryTokens(
       const seen = visited ?? new Set<string>();
       if (seen.has(entry.id)) return 0;
       seen.add(entry.id);
-      try {
-        let tokens = 80;
-        for (const b of d.blocks) {
-          if (b.kind === "synthesis" && typeof b.text === "string") {
-            tokens += estimateTextTokens(b.text) + 16;
-          } else if (b.kind === "verbatim" && b.ref) {
-            if (b.ref.sessionId === index.sessionId && !index.hiddenIds.has(b.ref.entryId)) {
-              const src = index.byId.get(b.ref.entryId);
+      let tokens = 80;
+      for (const b of d.blocks) {
+        if (b.kind === "synthesis" && typeof b.text === "string") {
+          tokens += estimateTextTokens(b.text) + 16;
+        } else if (b.kind === "verbatim" && b.ref) {
+          if (b.ref.sessionId === index.sessionId && !index.hiddenIds.has(b.ref.entryId)) {
+            const src = index.byId.get(b.ref.entryId);
+            if (src) tokens += estimateEntryTokens(src, index, seen);
+          }
+          tokens += 24;
+        } else if (b.kind === "verbatim_range" && Array.isArray(b.refs)) {
+          for (const ref of b.refs) {
+            if (ref && ref.sessionId === index.sessionId && !index.hiddenIds.has(ref.entryId)) {
+              const src = index.byId.get(ref.entryId);
               if (src) tokens += estimateEntryTokens(src, index, seen);
             }
             tokens += 24;
-          } else if (b.kind === "verbatim_range" && Array.isArray(b.refs)) {
-            for (const ref of b.refs) {
-              if (ref && ref.sessionId === index.sessionId && !index.hiddenIds.has(ref.entryId)) {
-                const src = index.byId.get(ref.entryId);
-                if (src) tokens += estimateEntryTokens(src, index, seen);
-              }
-              tokens += 24;
-            }
           }
         }
-        return tokens;
-      } finally {
-        seen.delete(entry.id);
       }
+      return tokens;
     }
   }
 
   const text = extractNodeText(entry, replacements);
   const extrasTokens = estimateAssistantExtrasTokens(entry, replacements);
   const images = extractNodeImages(entry, replacements);
-  return estimateTextTokens(text) + extrasTokens + images.length * 1600;
+  return estimateTextTokens(text) + extrasTokens + images.length * IMAGE_TOKEN_WEIGHT;
+}
+
+const IMAGE_TOKEN_WEIGHT = 1600;
+
+export function estimateContentBlocksTokens(parts: readonly (TextContent | ImageContent)[]): number {
+  let tokens = 0;
+  for (const part of parts) {
+    tokens += part.type === "text" ? estimateTextTokens(part.text) : IMAGE_TOKEN_WEIGHT;
+  }
+  return tokens;
 }
 
 export function makeDurableRef(index: SessionIndex, entryId: string): DurableRef | null {

@@ -5,8 +5,8 @@ import {
   buildSessionIndex,
   cleanText,
   entryRole,
+  estimateContentBlocksTokens,
   estimateEntryTokens,
-  estimateTextTokens,
   extractNodeContentBlocks,
   extractNodePageIds,
   formatLine,
@@ -469,7 +469,7 @@ export function prepareGraft(
     },
     targetIndex,
   );
-  const payloadRawTokens = estimateProjectedContentTokens(projectedPayload);
+  const payloadRawTokens = estimateContentBlocksTokens(projectedPayload);
   const cal = computeBranchCalibration(index, activeBranch);
   const targetTokens = Math.round(targetRawTokens * cal.liveScale);
   const payloadTokens = Math.round(payloadRawTokens * cal.liveScale);
@@ -567,18 +567,6 @@ export function formatPlainGraftSummary(
  * that concatenate adjacent text parts without delimiters (e.g. Gemini) never glue
  * logical graft blocks together, while strictly preserving every ImageContent boundary.
  */
-function estimateProjectedContentTokens(parts: readonly (TextContent | ImageContent)[]): number {
-  let total = 0;
-  for (const part of parts) {
-    if (part.type === "text") {
-      total += estimateTextTokens(part.text);
-    } else {
-      total += 1600;
-    }
-  }
-  return total;
-}
-
 function coalesceAdjacentTextBlocks(
   blocks: readonly (TextContent | ImageContent)[],
 ): Array<TextContent | ImageContent> {

@@ -309,7 +309,7 @@ function resolveGraftTargetDisplay(d: Partial<AcmGraftDetails>, index: SessionIn
     const line = index.lineById.get(d.targetId);
     if (line !== undefined) return formatLine(line);
   }
-  return `${d.target} (missing)`;
+  return undefined;
 }
 
 function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEntry[], activeLeafId: string | null) {
@@ -476,8 +476,9 @@ function buildPathPayload(
     if (entry.type === "branch_summary") {
       const d = entry.details as Partial<AcmGraftDetails> | undefined;
       if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+        const resolvedTarget = resolveGraftTargetDisplay(d, index);
         item.graft = {
-          target: resolveGraftTargetDisplay(d, index),
+          ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
           origin: resolveDurableRefLine(d.origin, index),
           blocks: d.blocks.map((b) => {
             if (b.kind === "verbatim") {

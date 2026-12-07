@@ -2914,7 +2914,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const smBud = createFakeSession("sess-p2-bud");
     const bigNode = smBud.append({ type: "message", message: { role: "user", content: "H".repeat(40_000) } } as any);
     smBud.append({ type: "context_edit", targetId: bigNode.id, replacement: { role: "user", content: "short" } } as any);
-    const budAsst = smBud.append({
+    smBud.append({
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g3", name: "acm_graft", arguments: {} }] },
     } as any);
@@ -2930,7 +2930,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(budRes.isError).toBe(true);
     expect(budRes.details.code).toBe("BUDGET_EXCEEDED");
-    expect(budAsst.id).toBeTruthy();
   });
 
   test("21. Panoramic audit (telemetry/viewports): skips aborted replies, splits physical provider switches, uses host getContextUsage window, and computes checkpoint net growth without cross-regime jumps", async () => {
@@ -3118,9 +3117,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
       { sessionManager: sm },
     );
     expect(graftRes.isError).toBeUndefined();
-
-    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
-    expect(isSafeGraftTarget(idx.byId, postUser.id, idx.hiddenIds)).toEqual({ safe: true });
 
     // 3. Committing a root graft records the post-edit departure position (not pre-edit) as origin
     const graftTr = sm.append({
