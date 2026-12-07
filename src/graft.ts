@@ -78,15 +78,60 @@ function isEligibleRangeEntry(entry: SessionEntry, index: SessionIndex): boolean
   return true;
 }
 
+function findLatestCarriedUserInGraft(
+  index: SessionIndex,
+  graftEntry: SessionEntry,
+  visited: Set<string>,
+): { entry: SessionEntry; line: number } | null {
+  if (visited.has(graftEntry.id) || index.hiddenIds.has(graftEntry.id)) return null;
+  visited.add(graftEntry.id);
+  if (graftEntry.type !== "branch_summary") return null;
+  const details = (graftEntry as { details?: unknown }).details as Partial<AcmGraftDetails> | undefined;
+  if (!details || details.kind !== "acm_graft" || !Array.isArray(details.blocks)) return null;
+
+  let best: { entry: SessionEntry; line: number } | null = null;
+  const considerRef = (ref: DurableRef) => {
+    const resolvedLineStr = resolveDurableRefLine(ref, index);
+    const resolvedLine = index.lineById.get(ref.entryId);
+    if (!resolvedLineStr || resolvedLine === undefined || index.hiddenIds.has(ref.entryId)) return;
+    const target = index.byId.get(ref.entryId);
+    if (!target) return;
+    if (target.type === "message" && target.message.role === "user") {
+      if (!best || resolvedLine > best.line) best = { entry: target, line: resolvedLine };
+      return;
+    }
+    if (target.type === "branch_summary") {
+      const nested = findLatestCarriedUserInGraft(index, target, visited);
+      if (nested && (!best || nested.line > best.line)) best = nested;
+    }
+  };
+
+  for (const block of details.blocks) {
+    if (!block || typeof block !== "object") continue;
+    if (block.kind === "verbatim" && block.ref) {
+      considerRef(block.ref);
+    } else if (block.kind === "verbatim_range" && Array.isArray(block.refs)) {
+      for (const r of block.refs) considerRef(r);
+    }
+  }
+  return best;
+}
+
 function findLatestVisibleUserEntry(
   index: SessionIndex,
   effectiveBranch: readonly SessionEntry[],
-): { entry: SessionEntry; idx: number } | null {
+): { entry: SessionEntry; anchorEntry: SessionEntry; idx: number } | null {
   for (let i = effectiveBranch.length - 1; i >= 0; i--) {
     const entry = effectiveBranch[i]!;
     if (index.hiddenIds.has(entry.id)) continue;
     if (entry.type === "message" && entry.message.role === "user") {
-      return { entry, idx: i };
+      return { entry, anchorEntry: entry, idx: i };
+    }
+    if (entry.type === "branch_summary") {
+      const carried = findLatestCarriedUserInGraft(index, entry, new Set<string>());
+      if (carried) {
+        return { entry: carried.entry, anchorEntry: entry, idx: i };
+      }
     }
   }
   return null;
@@ -119,7 +164,7 @@ function resolveBeforeCurrentTurnTarget(
 ): { targetId: string | null; targetDisplay: string } {
   const latestUser = findLatestVisibleUserEntry(index, effectiveBranch);
   if (latestUser) {
-    const activeIdx = activeBranch.findIndex((e) => e.id === latestUser.entry.id);
+    const activeIdx = activeBranch.findIndex((e) => e.id === latestUser.anchorEntry.id);
     const effectiveIds = new Set(effectiveBranch.map((e) => e.id));
     for (let i = activeIdx - 1; i >= 0; i--) {
       const entry = activeBranch[i]!;
@@ -173,10 +218,13 @@ export function prepareGraft(
   } else {
     const line = parseLineRef(trimmedTo);
     if (line === null) {
+      const headerHint = /^L[01]$/i.test(trimmedTo)
+        ? " (L1 is the session header; valid node coordinates start at L2)"
+        : "";
       return {
         ok: false,
         code: "INVALID_TARGET",
-        message: `Invalid target ${JSON.stringify(rawTo)}. Expected "root", "before_current_turn", or a line coordinate like "L14" from acm.path()/acm.tree().`,
+        message: `Invalid target ${JSON.stringify(rawTo)}${headerHint}. Expected "root", "before_current_turn", or a line coordinate like "L14" (L2+) from acm.path()/acm.tree().`,
       };
     }
     const entryId = index.idByLine.get(line);
@@ -223,7 +271,13 @@ export function prepareGraft(
           message: `Payload block #${blockIdx} ${kindLabel} "current_user" could not be resolved: no visible user message on the active branch.`,
         };
       }
-      return { ok: true, entryId: latestUser.entry.id };
+      // For range endpoints, use anchorEntry (the active-branch entry carrying current_user) so
+      // { range: ["current_user", "leaf"] } stays on the active parentId chain after a mid-turn graft.
+      const resolvedId =
+        kindLabel === "range start" || kindLabel === "range end"
+          ? latestUser.anchorEntry.id
+          : latestUser.entry.id;
+      return { ok: true, entryId: resolvedId };
     }
     if (allowLeaf && lower === "leaf") {
       const latest = findLatestVisibleContentEntryBefore(index, activeBranch, effectiveActive, options?.activeBatchEntryId);
@@ -245,10 +299,13 @@ export function prepareGraft(
             ? "INVALID_REFS"
             : "INVALID_RANGE";
       const expected = allowLeaf ? '"L<n>", "current_user", or "leaf"' : '"L<n>" or "current_user"';
+      const headerHint = /^L[01]$/i.test(trimmed)
+        ? " (L1 is the session header; valid node coordinates start at L2 — inspect acm.path() or acm.tree() for exact coordinates)"
+        : "";
       return {
         ok: false,
         code,
-        message: `Payload block #${blockIdx} has invalid ${kindLabel} ${JSON.stringify(rawRef)}; expected ${expected}.`,
+        message: `Payload block #${blockIdx} has invalid ${kindLabel} ${JSON.stringify(rawRef)}${headerHint}; expected ${expected}.`,
       };
     }
     const entryId = index.idByLine.get(refLine);

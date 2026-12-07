@@ -3189,4 +3189,153 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(res.isError).toBeUndefined();
   });
+
+  test("24. repeated mid-turn grafts resolve current_user and before_current_turn through acm_graft branch_summary", () => {
+    // Case A: 2nd mid-turn graft after graft("root", [..., { ref: "current_user" }])
+    const sm = createFakeSession("sess-repeat-graft");
+    const setup = sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
+    const oldUser = sm.append({ type: "message", message: { role: "user", content: "turn 1 standing rule" } } as any);
+    const oldAsst = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "noted" }] } } as any);
+    const curUser = sm.append({ type: "message", message: { role: "user", content: "turn 2 read 10 files" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "batch 1 done" }] } } as any);
+
+    const idx1 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const oldUserLine = idx1.lineById.get(oldUser.id)!;
+    const curUserLine = idx1.lineById.get(curUser.id)!;
+
+    // 1st graft onto root carries curUser first AND oldUser second (reverse order to verify max-line wins)
+    const g1Id = sm.branchWithSummary(
+      setup.id,
+      "graft 1",
+      {
+        kind: "acm_graft",
+        version: 1,
+        preserveVm: true,
+        target: "root",
+        targetId: setup.id,
+        origin: null,
+        blocks: [
+          { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: curUser.id, line: curUserLine } },
+          { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: oldUser.id, line: oldUserLine } },
+          { kind: "synthesis", text: "batch 1 findings" },
+        ],
+      },
+      true,
+    );
+    const midAsst = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "batch 2 done" }] } } as any);
+
+    const idx2 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const prep2 = prepareGraft(idx2, sm.getBranch(), "before_current_turn", [
+      { text: "batch 1+2 findings", refs: ["current_user"] },
+      { ref: "current_user" },
+      { range: ["current_user", "leaf"] },
+    ]);
+    expect(prep2.ok).toBe(true);
+    if (prep2.ok) {
+      expect(prep2.prepared.targetId).toBe(setup.id);
+      expect(prep2.prepared.targetDisplay).toBe("root");
+      const synthBlock = prep2.prepared.blocks[0]!;
+      expect(synthBlock.kind === "synthesis" && synthBlock.refs?.[0]?.entryId).toBe(curUser.id);
+      const verbBlock = prep2.prepared.blocks[1]!;
+      expect(verbBlock.kind === "verbatim" && verbBlock.ref.entryId).toBe(curUser.id);
+      const rangeBlock = prep2.prepared.blocks[2]!;
+      expect(rangeBlock.kind === "verbatim_range" && rangeBlock.start.entryId).toBe(g1Id);
+      expect(rangeBlock.kind === "verbatim_range" && rangeBlock.end.entryId).toBe(midAsst.id);
+    }
+
+    // Case B: 2nd mid-turn graft after grafting onto prior turn's safe node (oldUser sits before oldAsst on active branch)
+    const smB = createFakeSession("sess-repeat-nonroot");
+    smB.append({ type: "message", message: { role: "user", content: "turn 1 prompt" } } as any);
+    const t1Asst = smB.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "turn 1 answer" }] } } as any);
+    const t2User = smB.append({ type: "message", message: { role: "user", content: "turn 2 prompt" } } as any);
+    const idxB1 = buildSessionIndex(smB.getEntries(), smB.getSessionId(), smB.getBranch());
+    const t2UserLine = idxB1.lineById.get(t2User.id)!;
+    const t1AsstLine = idxB1.lineById.get(t1Asst.id)!;
+
+    // 1st graft lands on t1Asst carrying t2User
+    const gB1 = smB.branchWithSummary(
+      t1Asst.id,
+      "graft onto t1Asst",
+      {
+        kind: "acm_graft",
+        version: 1,
+        preserveVm: true,
+        target: `L${t1AsstLine}`,
+        targetId: t1Asst.id,
+        origin: null,
+        blocks: [{ kind: "verbatim", ref: { sessionId: smB.getSessionId(), entryId: t2User.id, line: t2UserLine } }],
+      },
+      true,
+    );
+    smB.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "scouting" }] } } as any);
+
+    // Nested 3rd-level branch_summary referencing gB1 verbatim
+    const idxB2 = buildSessionIndex(smB.getEntries(), smB.getSessionId(), smB.getBranch());
+    const gB1Line = idxB2.lineById.get(gB1)!;
+    smB.branchWithSummary(
+      t1Asst.id,
+      "nested graft",
+      {
+        kind: "acm_graft",
+        version: 1,
+        preserveVm: true,
+        target: `L${t1AsstLine}`,
+        targetId: t1Asst.id,
+        origin: null,
+        blocks: [{ kind: "verbatim", ref: { sessionId: smB.getSessionId(), entryId: gB1, line: gB1Line } }],
+      },
+      true,
+    );
+    smB.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "more scouting" }] } } as any);
+
+    const idxB3 = buildSessionIndex(smB.getEntries(), smB.getSessionId(), smB.getBranch());
+    const prepB = prepareGraft(idxB3, smB.getBranch(), "before_current_turn", [{ ref: "current_user" }]);
+    expect(prepB.ok).toBe(true);
+    if (prepB.ok) {
+      expect(prepB.prepared.targetId).toBe(t1Asst.id);
+      expect(prepB.prepared.targetDisplay).toBe(`L${t1AsstLine}`);
+      expect(prepB.prepared.blocks[0]?.kind === "verbatim" && prepB.prepared.blocks[0].ref.entryId).toBe(t2User.id);
+    }
+
+    // Case C: Redacted carried user must NOT be resurrected via current_user
+    const smC = createFakeSession("sess-redacted-carried-user");
+    const cSetup = smC.append({ type: "model_change", provider: "p", modelId: "m" } as any);
+    const cUser = smC.append({ type: "message", message: { role: "user", content: "secret prompt" } } as any);
+    const idxC1 = buildSessionIndex(smC.getEntries(), smC.getSessionId(), smC.getBranch());
+    smC.branchWithSummary(
+      cSetup.id,
+      "graft carrying secret",
+      {
+        kind: "acm_graft",
+        version: 1,
+        preserveVm: true,
+        target: "root",
+        targetId: cSetup.id,
+        origin: null,
+        blocks: [{ kind: "verbatim", ref: { sessionId: smC.getSessionId(), entryId: cUser.id, line: idxC1.lineById.get(cUser.id)! } }],
+      },
+      true,
+    );
+    smC.append({ type: "context_edit", targetId: cUser.id, replacement: null } as any);
+    const idxC2 = buildSessionIndex(smC.getEntries(), smC.getSessionId(), smC.getBranch());
+    const prepC = prepareGraft(idxC2, smC.getBranch(), "root", [{ ref: "current_user" }]);
+    expect(prepC.ok).toBe(false);
+    if (!prepC.ok) expect(prepC.code).toBe("REF_NOT_FOUND");
+
+    // Case D: L1/L0 invalid ref/target gives clear header hint (L2+)
+    const prepL1Ref = prepareGraft(idx2, sm.getBranch(), "root", [{ text: "x", refs: ["L1"] }]);
+    expect(prepL1Ref.ok).toBe(false);
+    if (!prepL1Ref.ok) {
+      expect(prepL1Ref.code).toBe("INVALID_REFS");
+      expect(prepL1Ref.message).toContain("L1");
+      expect(prepL1Ref.message).toContain("L2");
+      expect(prepL1Ref.message).toContain("acm.path()");
+    }
+    const prepL1Target = prepareGraft(idx2, sm.getBranch(), "L1", "summary");
+    expect(prepL1Target.ok).toBe(false);
+    if (!prepL1Target.ok) {
+      expect(prepL1Target.code).toBe("INVALID_TARGET");
+      expect(prepL1Target.message).toContain("L2");
+    }
+  });
 });
