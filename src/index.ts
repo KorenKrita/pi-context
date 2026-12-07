@@ -52,7 +52,7 @@ export {
   parseLineRef,
   resolveSetupRootId,
 } from "./coords.js";
-export { prepareGraft, projectAcmContext, type AcmGraftDetails, type GraftBlock } from "./graft.js";
+export { prepareGraft, projectAcmContext, type AcmGraftDetails, type GraftBlock, type PrepareGraftOptions } from "./graft.js";
 export {
   ACM_TELEMETRY_CUSTOM_TYPE,
   buildTurnViewport,
@@ -149,6 +149,14 @@ const GraftBlockSchema = Type.Union([
     }),
   }),
   Type.Object({
+    range: Type.Array(Type.String({ minLength: 2 }), {
+      minItems: 2,
+      maxItems: 2,
+      description:
+        'Inclusive causal range [start, end] along parentId ancestry (start: "L<n>" or "current_user"; end: "L<n>", "current_user", or "leaf" for latest visible content before this graft turn).',
+    }),
+  }),
+  Type.Object({
     text: Type.String({
       minLength: 1,
       description: "Self-contained synthesis text summarizing decisions, scope, and open uncertainties.",
@@ -173,7 +181,8 @@ const GraftParams = Type.Object({
       Type.Array(GraftBlockSchema, { minItems: 1 }),
     ],
     {
-      description: 'Summary string or ordered array of verbatim { ref } and synthesis { text, optional refs } blocks.',
+      description:
+        'Summary string or ordered array of verbatim { ref }, causal slice { range: [start, end] }, and synthesis { text, optional refs } blocks.',
     },
   ),
   clearVm: Type.Optional(
@@ -455,23 +464,35 @@ function buildPathPayload(
         item.graft = {
           target: d.target,
           origin: resolveDurableRefLine(d.origin, index),
-          blocks: d.blocks.map((b) =>
-            b.kind === "verbatim"
-              ? {
-                  ref: resolveDurableRefLine(b.ref, index) ?? `${formatLine(b.ref.line)} (missing)`,
-                  ...(resolveDurableRefLine(b.ref, index) ? {} : { missing: true }),
-                }
-              : {
-                  text: b.text,
-                  ...(b.refs?.length
-                    ? {
-                        refs: b.refs.map(
-                          (r) => resolveDurableRefLine(r, index) ?? `${formatLine(r.line)} (missing)`,
-                        ),
-                      }
-                    : {}),
-                },
-          ),
+          blocks: d.blocks.map((b) => {
+            if (b.kind === "verbatim") {
+              const resolved = resolveDurableRefLine(b.ref, index);
+              return {
+                ref: resolved ?? `${formatLine(b.ref.line)} (missing)`,
+                ...(resolved ? {} : { missing: true }),
+              };
+            }
+            if (b.kind === "verbatim_range") {
+              const startLine = resolveDurableRefLine(b.start, index) ?? `${formatLine(b.start.line)} (missing)`;
+              const endLine = resolveDurableRefLine(b.end, index) ?? `${formatLine(b.end.line)} (missing)`;
+              const missingCount = b.refs.filter((r) => !resolveDurableRefLine(r, index)).length;
+              return {
+                range: [startLine, endLine],
+                count: b.refs.length,
+                ...(missingCount > 0 ? { missingCount } : {}),
+              };
+            }
+            return {
+              text: b.text,
+              ...(b.refs?.length
+                ? {
+                    refs: b.refs.map(
+                      (r) => resolveDurableRefLine(r, index) ?? `${formatLine(r.line)} (missing)`,
+                    ),
+                  }
+                : {}),
+            };
+          }),
         };
       }
     }
@@ -950,7 +971,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "root", "before_current_turn", or any safe "L<n>" with a summary string or ordered verbatim/synthesis blocks (supports { ref: "current_user" }). Commits atomically at turn_end if the batch succeeds; keeps codemode VM alive unless clearVm: true.',
+        'Graft onto "root", "before_current_turn", or any safe "L<n>" with a summary string or ordered { ref } / { range: [start, end] } / { text, refs? } blocks (supports "current_user" and range "leaf"). Commits atomically at turn_end if the batch succeeds; keeps codemode VM alive unless clearVm: true.',
       promptSnippet: 'Graft onto "root", "before_current_turn", or safe "L<n>" with ordered payload',
       parameters: GraftParams,
       async execute(toolCallId, params: Static<typeof GraftParams>, _sig, _upd, ctx) {
@@ -966,7 +987,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         }
         const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), activeBranch);
         const contextWindow = (ctx as { model?: { contextWindow?: number } }).model?.contextWindow;
-        const prep = prepareGraft(index, activeBranch, params.to, params.payload as RawGraftPayload, contextWindow);
+        const prep = prepareGraft(index, activeBranch, params.to, params.payload as RawGraftPayload, contextWindow, {
+          activeBatchEntryId: batch.entryId,
+        });
         if (!prep.ok) {
           return {
             content: [{ type: "text" as const, text: `acm_graft refused (${prep.code}): ${prep.message}` }],

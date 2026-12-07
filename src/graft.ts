@@ -32,13 +32,20 @@ import {
 
 export type RawGraftPayloadItem =
   | { ref: string }
+  | { range: [string, string] }
   | { text: string; refs?: string[] };
 
 export type RawGraftPayload = string | RawGraftPayloadItem[];
 
 export type GraftBlock =
   | { kind: "verbatim"; ref: DurableRef }
+  | { kind: "verbatim_range"; start: DurableRef; end: DurableRef; refs: DurableRef[] }
   | { kind: "synthesis"; text: string; refs?: DurableRef[] };
+
+export interface PrepareGraftOptions {
+  /** Enclosing assistant batch entry ID so semantic "leaf" excludes the in-flight graft turn. */
+  activeBatchEntryId?: string;
+}
 
 export interface AcmGraftDetails {
   kind: "acm_graft";
@@ -64,7 +71,17 @@ export type PrepareGraftResult =
   | { ok: false; code: string; message: string };
 
 const MAX_GRAFT_BLOCKS = 64;
+const MAX_RANGE_NODES = 256;
 const BUDGET_GUARD_RATIO = 0.92;
+
+function isEligibleRangeEntry(entry: SessionEntry, index: SessionIndex): boolean {
+  if (index.hiddenIds.has(entry.id)) return false;
+  if (!isContentBearingEntry(entry)) return false;
+  if (entry.type === "custom_message" && entry.customType === ACM_TELEMETRY_CUSTOM_TYPE) return false;
+  if (isExcludedBashExecution(entry)) return false;
+  if (isRedactedTelemetryEntry(entry, index)) return false;
+  return true;
+}
 
 function findLatestVisibleUserEntry(
   index: SessionIndex,
@@ -76,6 +93,26 @@ function findLatestVisibleUserEntry(
     if (entry.type === "message" && entry.message.role === "user") {
       return { entry, idx: i };
     }
+  }
+  return null;
+}
+
+function findLatestVisibleContentEntryBefore(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  effectiveBranch: readonly SessionEntry[],
+  activeBatchEntryId?: string,
+): SessionEntry | null {
+  const effectiveIds = new Set(effectiveBranch.map((e) => e.id));
+  let startIdx = activeBranch.length - 1;
+  if (activeBatchEntryId) {
+    const batchIdx = activeBranch.findIndex((e) => e.id === activeBatchEntryId);
+    if (batchIdx >= 0) startIdx = batchIdx - 1;
+  }
+  for (let i = startIdx; i >= 0; i--) {
+    const entry = activeBranch[i]!;
+    if (!effectiveIds.has(entry.id)) continue;
+    if (isEligibleRangeEntry(entry, index)) return entry;
   }
   return null;
 }
@@ -116,6 +153,7 @@ export function prepareGraft(
   rawTo: string,
   rawPayload: RawGraftPayload,
   contextWindowTokens?: number,
+  options?: PrepareGraftOptions,
 ): PrepareGraftResult {
   const trimmedTo = rawTo.trim();
   if (!trimmedTo) {
@@ -177,10 +215,12 @@ export function prepareGraft(
   const resolveRefEntryId = (
     rawRef: string,
     blockIdx: number,
-    kindLabel: "ref" | "provenance ref",
+    kindLabel: "ref" | "provenance ref" | "range start" | "range end",
+    allowLeaf = false,
   ): { ok: true; entryId: string } | { ok: false; code: string; message: string } => {
     const trimmed = rawRef.trim();
-    if (trimmed.toLowerCase() === "current_user") {
+    const lower = trimmed.toLowerCase();
+    if (lower === "current_user") {
       const latestUser = findLatestVisibleUserEntry(index, effectiveActive);
       if (!latestUser) {
         return {
@@ -191,12 +231,30 @@ export function prepareGraft(
       }
       return { ok: true, entryId: latestUser.entry.id };
     }
+    if (allowLeaf && lower === "leaf") {
+      const latest = findLatestVisibleContentEntryBefore(index, activeBranch, effectiveActive, options?.activeBatchEntryId);
+      if (!latest) {
+        return {
+          ok: false,
+          code: "REF_NOT_FOUND",
+          message: `Payload block #${blockIdx} ${kindLabel} "leaf" could not be resolved: no visible content node precedes the active graft turn.`,
+        };
+      }
+      return { ok: true, entryId: latest.id };
+    }
     const refLine = parseLineRef(trimmed);
     if (refLine === null) {
+      const code =
+        kindLabel === "ref"
+          ? "INVALID_REF"
+          : kindLabel === "provenance ref"
+            ? "INVALID_REFS"
+            : "INVALID_RANGE";
+      const expected = allowLeaf ? '"L<n>", "current_user", or "leaf"' : '"L<n>" or "current_user"';
       return {
         ok: false,
-        code: kindLabel === "ref" ? "INVALID_REF" : "INVALID_REFS",
-        message: `Payload block #${blockIdx} has invalid ${kindLabel} ${JSON.stringify(rawRef)}; expected "L<n>" or "current_user".`,
+        code,
+        message: `Payload block #${blockIdx} has invalid ${kindLabel} ${JSON.stringify(rawRef)}; expected ${expected}.`,
       };
     }
     const entryId = index.idByLine.get(refLine);
@@ -232,19 +290,29 @@ export function prepareGraft(
     for (let i = 0; i < rawPayload.length; i++) {
       const item = rawPayload[i];
       if (!item || typeof item !== "object" || Array.isArray(item)) {
-        return { ok: false, code: "INVALID_BLOCK", message: `Payload block #${i} must be { ref } or { text, refs? }.` };
-      }
-      const hasRef = "ref" in item && typeof item.ref === "string";
-      const hasText = "text" in item && typeof item.text === "string";
-      if (hasRef && hasText) {
         return {
           ok: false,
           code: "INVALID_BLOCK",
-          message: `Payload block #${i} must specify either { ref } (verbatim) OR { text, refs? } (synthesis), not both.`,
+          message: `Payload block #${i} must be { ref }, { range: [start, end] }, or { text, refs? }.`,
+        };
+      }
+      const rec = item as Record<string, unknown>;
+      const hasRef = "ref" in rec && rec.ref !== undefined;
+      const hasRange = "range" in rec && rec.range !== undefined;
+      const hasText = "text" in rec && rec.text !== undefined;
+      const kindCount = (hasRef ? 1 : 0) + (hasRange ? 1 : 0) + (hasText ? 1 : 0);
+      if (kindCount > 1) {
+        return {
+          ok: false,
+          code: "INVALID_BLOCK",
+          message: `Payload block #${i} must specify exactly one of { ref }, { range: [start, end] }, or { text, refs? }.`,
         };
       }
       if (hasRef) {
-        const resolved = resolveRefEntryId((item as { ref: string }).ref, i, "ref");
+        if (typeof rec.ref !== "string") {
+          return { ok: false, code: "INVALID_REF", message: `Payload block #${i} ref must be a string.` };
+        }
+        const resolved = resolveRefEntryId(rec.ref, i, "ref");
         if (!resolved.ok) return resolved;
         const entry = index.byId.get(resolved.entryId)!;
         if (!isContentBearingEntry(entry)) {
@@ -265,7 +333,107 @@ export function prepareGraft(
         }
         const durable = makeDurableRef(index, resolved.entryId)!;
         blocks.push({ kind: "verbatim", ref: durable });
+      } else if (hasRange) {
+        const rawRange = rec.range;
+        if (
+          !Array.isArray(rawRange) ||
+          rawRange.length !== 2 ||
+          typeof rawRange[0] !== "string" ||
+          typeof rawRange[1] !== "string"
+        ) {
+          return {
+            ok: false,
+            code: "INVALID_RANGE",
+            message: `Payload block #${i} range must be a 2-element tuple [start, end] of coordinate strings.`,
+          };
+        }
+        const startRes = resolveRefEntryId(rawRange[0], i, "range start", false);
+        if (!startRes.ok) return startRes;
+        const endRes = resolveRefEntryId(rawRange[1], i, "range end", true);
+        if (!endRes.ok) return endRes;
+
+        const startEntry = index.byId.get(startRes.entryId)!;
+        if (!isContentBearingEntry(startEntry)) {
+          const sLine = index.lineById.get(startRes.entryId);
+          return {
+            ok: false,
+            code: "REF_NOT_CONTENT",
+            message: `Payload block #${i} range start ${sLine ? formatLine(sLine) : startRes.entryId} is metadata (${startEntry.type}), not a content message.`,
+          };
+        }
+        if (isRedactedTelemetryEntry(startEntry, index)) {
+          const sLine = index.lineById.get(startRes.entryId);
+          return {
+            ok: false,
+            code: "REF_NOT_FOUND",
+            message: `Payload block #${i} range start ${sLine ? formatLine(sLine) : startRes.entryId} references a redacted telemetry pulse.`,
+          };
+        }
+
+        const endEntry = index.byId.get(endRes.entryId)!;
+        if (!isContentBearingEntry(endEntry)) {
+          const eLine = index.lineById.get(endRes.entryId);
+          return {
+            ok: false,
+            code: "REF_NOT_CONTENT",
+            message: `Payload block #${i} range end ${eLine ? formatLine(eLine) : endRes.entryId} is metadata (${endEntry.type}), not a content message.`,
+          };
+        }
+        if (isRedactedTelemetryEntry(endEntry, index)) {
+          const eLine = index.lineById.get(endRes.entryId);
+          return {
+            ok: false,
+            code: "REF_NOT_FOUND",
+            message: `Payload block #${i} range end ${eLine ? formatLine(eLine) : endRes.entryId} references a redacted telemetry pulse.`,
+          };
+        }
+
+        const endPath = getPathToEntry(index.byId, endRes.entryId);
+        const startIdx = endPath.findIndex((e) => e.id === startRes.entryId);
+        if (startIdx < 0) {
+          const sLine = index.lineById.get(startRes.entryId);
+          const eLine = index.lineById.get(endRes.entryId);
+          const sLabel = sLine ? formatLine(sLine) : startRes.entryId;
+          const eLabel = eLine ? formatLine(eLine) : endRes.entryId;
+          const startPath = getPathToEntry(index.byId, startRes.entryId);
+          const reversed = startPath.some((e) => e.id === endRes.entryId);
+          return {
+            ok: false,
+            code: "INVALID_RANGE",
+            message: reversed
+              ? `Payload block #${i} range [${sLabel}, ${eLabel}] is reversed (${eLabel} precedes ${sLabel} on the causal path).`
+              : `Payload block #${i} range [${sLabel}, ${eLabel}] spans different branches (${sLabel} is not a causal ancestor of ${eLabel}).`,
+          };
+        }
+
+        const slice = endPath.slice(startIdx).filter((e) => isEligibleRangeEntry(e, index));
+        if (slice.length === 0) {
+          const sLine = index.lineById.get(startRes.entryId);
+          const eLine = index.lineById.get(endRes.entryId);
+          return {
+            ok: false,
+            code: "EMPTY_RANGE",
+            message: `Payload block #${i} range [${sLine ? formatLine(sLine) : startRes.entryId}, ${eLine ? formatLine(eLine) : endRes.entryId}] contains no eligible visible content nodes after filtering telemetry and excluded commands.`,
+          };
+        }
+        if (slice.length > MAX_RANGE_NODES) {
+          return {
+            ok: false,
+            code: "RANGE_TOO_LARGE",
+            message: `Payload block #${i} range expands to ${slice.length} nodes (max ${MAX_RANGE_NODES}). Narrow the range or summarize earlier nodes into a { text, refs } block.`,
+          };
+        }
+        const refs = slice.map((e) => makeDurableRef(index, e.id)!);
+        blocks.push({
+          kind: "verbatim_range",
+          start: refs[0]!,
+          end: refs[refs.length - 1]!,
+          refs,
+        });
       } else if (hasText) {
+        if (typeof rec.text !== "string") {
+          return { ok: false, code: "INVALID_BLOCK", message: `Payload block #${i} text must be a string.` };
+        }
         const text = cleanText((item as { text: string }).text).trim();
         if (!text) {
           return { ok: false, code: "EMPTY_BLOCK", message: `Payload block #${i} synthesis text must be non-empty.` };
@@ -295,7 +463,7 @@ export function prepareGraft(
         return {
           ok: false,
           code: "INVALID_BLOCK",
-          message: `Payload block #${i} must contain either a string "ref" or a string "text".`,
+          message: `Payload block #${i} must contain "ref", "range", or "text".`,
         };
       }
     }
@@ -303,7 +471,7 @@ export function prepareGraft(
     return {
       ok: false,
       code: "INVALID_PAYLOAD",
-      message: "Graft payload must be a non-empty string or an array of { ref } / { text, refs? } blocks.",
+      message: "Graft payload must be a non-empty string or an array of { ref } / { range: [start, end] } / { text, refs? } blocks.",
     };
   }
 
@@ -320,12 +488,20 @@ export function prepareGraft(
   for (const b of blocks) {
     if (b.kind === "synthesis") {
       payloadRawTokens += estimateTextTokens(b.text) + 16;
-    } else {
+    } else if (b.kind === "verbatim") {
       const entry = index.byId.get(b.ref.entryId);
       if (entry) {
         payloadRawTokens += estimateEntryTokens(entry, index);
       }
       payloadRawTokens += 24;
+    } else {
+      for (const ref of b.refs) {
+        const entry = index.byId.get(ref.entryId);
+        if (entry) {
+          payloadRawTokens += estimateEntryTokens(entry, index);
+        }
+        payloadRawTokens += 24;
+      }
     }
   }
   const cal = computeBranchCalibration(index, activeBranch);
@@ -340,8 +516,8 @@ export function prepareGraft(
   if (projectedBudgetLimit !== null && estimatedResultTokens > projectedBudgetLimit) {
     const remedy =
       targetDisplay === "root"
-        ? "Summarize large verbatim { ref } blocks into compact { text, refs } blocks."
-        : 'Trim or summarize verbatim { ref } blocks into { text, refs }, or graft to an earlier node / "root".';
+        ? "Summarize large verbatim { ref } / { range } blocks into compact { text, refs } blocks."
+        : 'Trim or summarize verbatim { ref } / { range } blocks into { text, refs }, or graft to an earlier node / "root".';
     const overheadPart = cal.overheadTokens > 0 ? `system/tools ~${cal.overheadTokens.toLocaleString()} + ` : "";
     return {
       ok: false,
@@ -408,6 +584,11 @@ export function formatPlainGraftSummary(
       const entry = index.byId.get(block.ref.entryId);
       const role = entry ? entryRole(entry) : "unknown";
       lines.push(`[verbatim ${formatLine(block.ref.line)} · ${role}]`);
+    } else if (block.kind === "verbatim_range") {
+      // Never bake static verbatim source text into summary: keeps context_edit(null) enforceable.
+      lines.push(
+        `[verbatim range ${formatLine(block.start.line)}..${formatLine(block.end.line)} · ${block.refs.length} node(s)]`,
+      );
     } else {
       const refTag = block.refs?.length ? ` (refs: ${block.refs.map((r) => formatLine(r.line)).join(", ")})` : "";
       lines.push(`[synthesis${refTag}] ${block.text}`);
@@ -441,6 +622,62 @@ function coalesceAdjacentTextBlocks(
   return out;
 }
 
+function appendProjectedVerbatimRef(
+  ref: DurableRef,
+  index: SessionIndex,
+  content: Array<TextContent | ImageContent>,
+  visited: Set<string>,
+): void {
+  const resolvedLine = resolveDurableRefLine(ref, index);
+  const entry = resolvedLine ? index.byId.get(ref.entryId) : undefined;
+  if (!resolvedLine || !entry || isRedactedTelemetryEntry(entry, index)) {
+    content.push({
+      type: "text",
+      text: `[missing ref · ${formatLine(ref.line)}: source node unavailable in this session or redacted]`,
+    });
+    return;
+  }
+  // If a verbatim ref points to a prior acm_graft branch_summary, expand its structured blocks (matching budget accounting).
+  if (entry.type === "branch_summary") {
+    const nested = entry.details as Partial<AcmGraftDetails> | undefined;
+    if (nested?.kind === "acm_graft" && Array.isArray(nested.blocks)) {
+      if (!visited.has(entry.id)) {
+        visited.add(entry.id);
+        appendProjectedBlocks(nested.blocks, index, content, visited);
+      }
+      return;
+    }
+  }
+  const role = entryRole(entry);
+  const parts = extractNodeContentBlocks(entry, index.replacements);
+  const header = `[historical verbatim · ${resolvedLine} · ${role}]`;
+  if (parts.length === 0) {
+    content.push({ type: "text", text: `${header}\n(empty)` });
+  } else if (parts[0]!.type === "text") {
+    const firstRaw = cleanText(parts[0]!.text);
+    content.push({ type: "text", text: `${header}\n${firstRaw.trim() ? firstRaw : "(empty)"}` });
+    for (let i = 1; i < parts.length; i++) {
+      const p = parts[i]!;
+      if (p.type === "text") {
+        const cleaned = cleanText(p.text);
+        if (cleaned.trim()) content.push({ type: "text", text: cleaned });
+      } else {
+        content.push(p);
+      }
+    }
+  } else {
+    content.push({ type: "text", text: header });
+    for (const p of parts) {
+      if (p.type === "text") {
+        const cleaned = cleanText(p.text);
+        if (cleaned.trim()) content.push({ type: "text", text: cleaned });
+      } else {
+        content.push(p);
+      }
+    }
+  }
+}
+
 function appendProjectedBlocks(
   blocks: readonly GraftBlock[],
   index: SessionIndex,
@@ -449,53 +686,10 @@ function appendProjectedBlocks(
 ): void {
   for (const block of blocks) {
     if (block.kind === "verbatim") {
-      const resolvedLine = resolveDurableRefLine(block.ref, index);
-      const entry = resolvedLine ? index.byId.get(block.ref.entryId) : undefined;
-      if (!resolvedLine || !entry || isRedactedTelemetryEntry(entry, index)) {
-        content.push({
-          type: "text",
-          text: `[missing ref · ${formatLine(block.ref.line)}: source node unavailable in this session or redacted]`,
-        });
-        continue;
-      }
-      // If a verbatim ref points to a prior acm_graft branch_summary, expand its structured blocks (matching budget accounting).
-      if (entry.type === "branch_summary") {
-        const nested = entry.details as Partial<AcmGraftDetails> | undefined;
-        if (nested?.kind === "acm_graft" && Array.isArray(nested.blocks)) {
-          if (!visited.has(entry.id)) {
-            visited.add(entry.id);
-            appendProjectedBlocks(nested.blocks, index, content, visited);
-          }
-          continue;
-        }
-      }
-      const role = entryRole(entry);
-      const parts = extractNodeContentBlocks(entry, index.replacements);
-      const header = `[historical verbatim · ${resolvedLine} · ${role}]`;
-      if (parts.length === 0) {
-        content.push({ type: "text", text: `${header}\n(empty)` });
-      } else if (parts[0]!.type === "text") {
-        const firstRaw = cleanText(parts[0]!.text);
-        content.push({ type: "text", text: `${header}\n${firstRaw.trim() ? firstRaw : "(empty)"}` });
-        for (let i = 1; i < parts.length; i++) {
-          const p = parts[i]!;
-          if (p.type === "text") {
-            const cleaned = cleanText(p.text);
-            if (cleaned.trim()) content.push({ type: "text", text: cleaned });
-          } else {
-            content.push(p);
-          }
-        }
-      } else {
-        content.push({ type: "text", text: header });
-        for (const p of parts) {
-          if (p.type === "text") {
-            const cleaned = cleanText(p.text);
-            if (cleaned.trim()) content.push({ type: "text", text: cleaned });
-          } else {
-            content.push(p);
-          }
-        }
+      appendProjectedVerbatimRef(block.ref, index, content, visited);
+    } else if (block.kind === "verbatim_range") {
+      for (const ref of block.refs) {
+        appendProjectedVerbatimRef(ref, index, content, visited);
       }
     } else {
       const refsLabel = block.refs?.length

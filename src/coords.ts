@@ -530,7 +530,10 @@ export function estimateEntryTokens(
 
   if (index && entry.type === "branch_summary") {
     const d = entry.details as
-      | { kind?: unknown; blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef }> }
+      | {
+          kind?: unknown;
+          blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef; refs?: DurableRef[] }>;
+        }
       | undefined;
     if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
       const seen = visited ?? new Set<string>();
@@ -546,6 +549,14 @@ export function estimateEntryTokens(
             if (src) tokens += estimateEntryTokens(src, index, seen);
           }
           tokens += 24;
+        } else if (b.kind === "verbatim_range" && Array.isArray(b.refs)) {
+          for (const ref of b.refs) {
+            if (ref && ref.sessionId === index.sessionId && !index.hiddenIds.has(ref.entryId)) {
+              const src = index.byId.get(ref.entryId);
+              if (src) tokens += estimateEntryTokens(src, index, seen);
+            }
+            tokens += 24;
+          }
         }
       }
       return tokens;

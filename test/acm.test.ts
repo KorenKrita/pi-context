@@ -1715,4 +1715,441 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       expect(smRedGraft.getEntries().filter((e) => e.type === "branch_summary").length).toBe(beforeBranchSummaries + 1);
     }
   });
+
+  test('16. Causal { range: [start, end] } carries hot tails verbatim with "leaf", skips telemetry/excluded-bash/redacted, spans archive, and enforces validation/redaction/budget', async () => {
+    const h = createHarness();
+    const graftTool = h.tools.get("acm_graft")!;
+    const pathTool = h.tools.get("acm_path")!;
+
+    // Schema compatibility: must not emit Draft 2020-12 prefixItems (rejected by some OpenAI/Gemini validators)
+    expect(JSON.stringify(graftTool.parameters)).not.toContain("prefixItems");
+
+    const sm = createFakeSession("sess-range");
+    sm.append({ type: "model_change", provider: "local-openai", modelId: "gemini-4-neon" } as any);
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "audit repo A then repo B" } } as any);
+    const a1 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-old", name: "codemode", arguments: { description: "scout A" } }] },
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-old", toolName: "codemode", content: [{ type: "text", text: "OLD-SCOUT-A-100K" }] },
+    } as any);
+
+    // Hot tail starts at aTail1, includes metadata + telemetry + excluded bash + redacted middle node + image + aTail2/trTail2
+    const aTail1 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-tail-1", name: "codemode", arguments: { description: "read B1" } }] },
+    } as any);
+    const trTail1 = sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-tail-1",
+        toolName: "codemode",
+        content: [
+          { type: "text", text: "TAIL-RESULT-1-BEFORE-IMG" },
+          { type: "image", data: "ZmFrZS1wbmc=", mimeType: "image/png" },
+          { type: "text", text: "TAIL-RESULT-1-AFTER-IMG" },
+        ],
+      },
+    } as any);
+    sm.append({ type: "thinking_level_change", thinkingLevel: "high" } as any);
+    const telMid = sm.append({
+      type: "custom_message",
+      customType: "acm:telemetry",
+      content: "[branch: 120k live]",
+      display: false,
+      details: { kind: "acm_telemetry", totalTokens: 120_000, contextWindow: 1_000_000, deltaTokens: 60_000, turnsSinceBaseline: 2, redline: false },
+    } as any);
+    const excludedBash = sm.append({
+      type: "message",
+      message: { role: "bashExecution", command: "echo secret-bang", output: "SECRET-EXCLUDED-BANG", excludeFromContext: true },
+    } as any);
+    const midSecret = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "MIDDLE-REDACTED-SECRET" }] },
+    } as any);
+    sm.append({ type: "context_edit", targetId: midSecret.id, replacement: null } as any);
+    const trTail2 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "TAIL-STEP-2-ACTIVE" }] },
+    } as any);
+
+    // Archived sibling branch forked off a1 to verify cross-branch rejection & archived range support
+    sm.leafId = a1.id;
+    const arch1 = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-old", toolName: "codemode", content: [{ type: "text", text: "ARCHIVED-SLICE-1" }] },
+    } as any);
+    const arch2 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "ARCHIVED-SLICE-2" }] },
+    } as any);
+
+    // Return to main branch leaf (trTail2) and issue an active graft batch
+    sm.leafId = trTail2.id;
+    const idxPre = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const lU1 = `L${idxPre.lineById.get(u1.id)!}`;
+    const lTail1 = `L${idxPre.lineById.get(aTail1.id)!}`;
+    const lTrTail1 = `L${idxPre.lineById.get(trTail1.id)!}`;
+    const lTrTail2 = `L${idxPre.lineById.get(trTail2.id)!}`;
+    const lTelMid = `L${idxPre.lineById.get(telMid.id)!}`;
+    const lExcluded = `L${idxPre.lineById.get(excludedBash.id)!}`;
+    const lMidSecret = `L${idxPre.lineById.get(midSecret.id)!}`;
+    const lArch1 = `L${idxPre.lineById.get(arch1.id)!}`;
+    const lArch2 = `L${idxPre.lineById.get(arch2.id)!}`;
+    const lMeta = `L${idxPre.lineById.get(sm.getEntries()[0]!.id)!}`;
+
+    const graftBatch = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "tc-graft-range",
+            name: "acm_graft",
+            arguments: {
+              to: "before_current_turn",
+              payload: [
+                { ref: "current_user" },
+                { text: "Repo A settled: 0 blockers.", refs: [lU1] },
+                { range: [lTail1, "leaf"] },
+              ],
+            },
+          },
+        ],
+      },
+    } as any);
+
+    // Validation errors before committing the valid graft
+    const idxWithBatch = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const badCross = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTail1, lArch2] }], 200_000, {
+      activeBatchEntryId: graftBatch.id,
+    });
+    expect(badCross.ok).toBe(false);
+    if (!badCross.ok) expect(badCross.code).toBe("INVALID_RANGE");
+
+    const badReversed = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTrTail2, lTail1] }], 200_000, {
+      activeBatchEntryId: graftBatch.id,
+    });
+    expect(badReversed.ok).toBe(false);
+    if (!badReversed.ok) expect(badReversed.code).toBe("INVALID_RANGE");
+
+    // "leaf" is strictly an end-position semantic alias (rejected as start, to, ref, or provenance refs)
+    const badLeafStart = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: ["leaf", lTrTail2] }], 200_000, {
+      activeBatchEntryId: graftBatch.id,
+    });
+    expect(badLeafStart.ok).toBe(false);
+    if (!badLeafStart.ok) expect(badLeafStart.code).toBe("INVALID_RANGE");
+
+    const badRedactedEnd = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTail1, lMidSecret] }], 200_000, {
+      activeBatchEntryId: graftBatch.id,
+    });
+    expect(badRedactedEnd.ok).toBe(false);
+    if (!badRedactedEnd.ok) expect(badRedactedEnd.code).toBe("REF_NOT_FOUND");
+
+    const badMetaEnd = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lMeta, lTail1] }], 200_000, {
+      activeBatchEntryId: graftBatch.id,
+    });
+    expect(badMetaEnd.ok).toBe(false);
+    if (!badMetaEnd.ok) expect(badMetaEnd.code).toBe("REF_NOT_CONTENT");
+
+    const badEmpty = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTelMid, lExcluded] }], 200_000, {
+      activeBatchEntryId: graftBatch.id,
+    });
+    expect(badEmpty.ok).toBe(false);
+    if (!badEmpty.ok) expect(badEmpty.code).toBe("EMPTY_RANGE");
+
+    const badMixed = prepareGraft(
+      idxWithBatch,
+      sm.getBranch(),
+      "root",
+      [{ ref: lTail1, range: [lTail1, lTrTail2] } as any],
+      200_000,
+    );
+    expect(badMixed.ok).toBe(false);
+    if (!badMixed.ok) expect(badMixed.code).toBe("INVALID_BLOCK");
+
+    const badShape = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTail1] as any }], 200_000);
+    expect(badShape.ok).toBe(false);
+    if (!badShape.ok) expect(badShape.code).toBe("INVALID_RANGE");
+
+    // Archived branch range works cleanly without pulling active branch nodes
+    const archPrep = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lArch1, lArch2] }], 200_000);
+    expect(archPrep.ok).toBe(true);
+    if (archPrep.ok) {
+      expect(archPrep.prepared.blocks).toHaveLength(1);
+      const blk = archPrep.prepared.blocks[0]!;
+      expect(blk.kind).toBe("verbatim_range");
+      if (blk.kind === "verbatim_range") {
+        expect(blk.refs.map((r) => r.entryId)).toEqual([arch1.id, arch2.id]);
+      }
+    }
+
+    // Execute valid public acm_graft with { range: [lTail1, "leaf"] } and commit on turn_end
+    const stageRes = await graftTool.execute(
+      "tc-graft-range",
+      {
+        to: "before_current_turn",
+        payload: [
+          { ref: "current_user" },
+          { text: "Repo A settled: 0 blockers.", refs: [lU1] },
+          { range: [lTail1, "leaf"] },
+        ],
+      },
+      undefined,
+      undefined,
+      { sessionManager: sm, model: { contextWindow: 200_000 } },
+    );
+    expect(stageRes.isError).toBeFalsy();
+    await h.emit(
+      "turn_end",
+      { outcome: "completed", messageEntryId: graftBatch.id, toolResults: [{ isError: false }] },
+      { sessionManager: sm, model: { contextWindow: 200_000 } },
+    );
+
+    const summaryEntry = sm.getBranch().at(-1) as any;
+    expect(summaryEntry.type).toBe("branch_summary");
+    // Plain summary never bakes verbatim source text
+    expect(summaryEntry.summary).toContain(`[verbatim range ${lTail1}..${lTrTail2} · 3 node(s)]`);
+    expect(summaryEntry.summary).not.toContain("TAIL-RESULT-1-BEFORE-IMG");
+    expect(summaryEntry.summary).not.toContain("MIDDLE-REDACTED-SECRET");
+    expect(summaryEntry.summary).not.toContain("SECRET-EXCLUDED-BANG");
+
+    // Project via projectAcmContext: verifies exact order, interleaved image, exclusion of in-flight graft batch / telemetry / excluded bash / redacted node
+    const projected = projectAcmContext(
+      [
+        {
+          role: "branchSummary",
+          summary: summaryEntry.summary,
+          fromId: summaryEntry.fromId,
+          timestamp: new Date(summaryEntry.timestamp).getTime(),
+        } as any,
+      ],
+      sm.getBranch(),
+      sm.getEntries(),
+      sm.getSessionId(),
+    );
+    expect(projected).toHaveLength(1);
+    const parts = (projected[0] as any).content as Array<{ type: string; text?: string; data?: string }>;
+    expect(parts.some((p) => p.type === "image" && p.data === "ZmFrZS1wbmc=")).toBe(true);
+    const joinedText = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n\n");
+    expect(joinedText).toContain("audit repo A then repo B");
+    expect(joinedText).toContain("Repo A settled: 0 blockers.");
+    expect(joinedText).toContain(`[historical verbatim · ${lTail1} · assistant]`);
+    expect(joinedText).toContain("TAIL-RESULT-1-BEFORE-IMG");
+    expect(joinedText).toContain("TAIL-RESULT-1-AFTER-IMG");
+    expect(joinedText).toContain("TAIL-STEP-2-ACTIVE");
+    expect(joinedText).not.toContain("OLD-SCOUT-A-100K");
+    expect(joinedText).not.toContain("MIDDLE-REDACTED-SECRET");
+    expect(joinedText).not.toContain("SECRET-EXCLUDED-BANG");
+    expect(joinedText).not.toContain("tc-graft-range");
+    expect(joinedText).not.toContain("[branch: 120k live]");
+
+    // acm_path exposes compact range block metadata and token accounting includes the expanded range
+    const pRes = await pathTool.execute("tc-p-range", {}, undefined, undefined, { sessionManager: sm });
+    const pData = pRes.structuredContent as any;
+    const sumItem = pData.items.find((it: any) => it.role === "summary");
+    expect(sumItem.graft.blocks[2]).toEqual({ range: [lTail1, lTrTail2], count: 3 });
+    expect(sumItem.tokens).toBeGreaterThan(500); // includes image (1600) + text tokens
+
+    // Post-graft context_edit(null) redacting one node inside the range immediately blocks it on next projection and reports missingCount
+    sm.append({ type: "context_edit", targetId: trTail1.id, replacement: null } as any);
+    const projAfterRedact = projectAcmContext(
+      [
+        {
+          role: "branchSummary",
+          summary: summaryEntry.summary,
+          fromId: summaryEntry.fromId,
+          timestamp: new Date(summaryEntry.timestamp).getTime(),
+        } as any,
+      ],
+      sm.getBranch(),
+      sm.getEntries(),
+      sm.getSessionId(),
+    );
+    const redactedText = JSON.stringify(projAfterRedact);
+    expect(redactedText).not.toContain("TAIL-RESULT-1-BEFORE-IMG");
+    expect(redactedText).not.toContain("ZmFrZS1wbmc=");
+    expect(redactedText).toContain(`missing ref · ${lTrTail1}`);
+    expect(redactedText).toContain("TAIL-STEP-2-ACTIVE");
+
+    const pResRed = await pathTool.execute("tc-p-range-red", {}, undefined, undefined, { sessionManager: sm });
+    const sumItemRed = (pResRed.structuredContent as any).items.find((it: any) => it.role === "summary");
+    expect(sumItemRed.graft.blocks[2]).toEqual({ range: [lTail1, lTrTail2], count: 3, missingCount: 1 });
+
+    // Cross-session /fork renders every node in verbatim_range as missing ref (never mis-indexes by line number)
+    const projForked = projectAcmContext(
+      [
+        {
+          role: "branchSummary",
+          summary: summaryEntry.summary,
+          fromId: summaryEntry.fromId,
+          timestamp: new Date(summaryEntry.timestamp).getTime(),
+        } as any,
+      ],
+      sm.getBranch(),
+      sm.getEntries(),
+      "different-forked-session",
+    );
+    const forkedText = JSON.stringify(projForked);
+    expect(forkedText).not.toContain("TAIL-STEP-2-ACTIVE");
+    expect(forkedText).toContain(`missing ref · ${lTrTail2}`);
+
+    // 92% budget guard accounts for verbatim_range expansion (and nested graft containing verbatim_range)
+    const smBig = createFakeSession("sess-range-budget");
+    const big1 = smBig.append({ type: "message", message: { role: "user", content: "X".repeat(12_000) } } as any);
+    const big2 = smBig.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Y".repeat(12_000) }] } } as any);
+    const idxBig = buildSessionIndex(smBig.getEntries(), smBig.getSessionId(), smBig.getBranch());
+    const lBig1 = `L${idxBig.lineById.get(big1.id)!}`;
+    const lBig2 = `L${idxBig.lineById.get(big2.id)!}`;
+    const overBudget = prepareGraft(idxBig, smBig.getBranch(), "root", [{ range: [lBig1, lBig2] }], 5_000);
+    expect(overBudget.ok).toBe(false);
+    if (!overBudget.ok) expect(overBudget.code).toBe("BUDGET_EXCEEDED");
+
+    // RANGE_TOO_LARGE rejects >256 eligible nodes in one range
+    const smHuge = createFakeSession("sess-range-cap");
+    const firstHuge = smHuge.append({ type: "message", message: { role: "user", content: "n0" } } as any);
+    let lastHuge = firstHuge;
+    for (let k = 1; k <= 260; k++) {
+      lastHuge = smHuge.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `n${k}` }] } } as any);
+    }
+    const idxHuge = buildSessionIndex(smHuge.getEntries(), smHuge.getSessionId(), smHuge.getBranch());
+    const tooLarge = prepareGraft(
+      idxHuge,
+      smHuge.getBranch(),
+      "root",
+      [{ range: [`L${idxHuge.lineById.get(firstHuge.id)!}`, `L${idxHuge.lineById.get(lastHuge.id)!}`] }],
+      1_000_000,
+    );
+    expect(tooLarge.ok).toBe(false);
+    if (!tooLarge.ok) expect(tooLarge.code).toBe("RANGE_TOO_LARGE");
+  });
+
+  test("17. End-to-end pi-codemode execution of acm.graft with { range: [start, 'leaf'] } keeps VM alive and projects hot tail", async () => {
+    const { createPiCodemodeExtension } = await import("../../pi-codemode/src/index.js");
+    const dir = mkdtempSync(join(tmpdir(), "acm-cm-range-e2e-"));
+    const sm = createFakeSession("sess-cm-range");
+    const tools = new Map<string, any>();
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+
+    const pi: any = {
+      registerTool: (def: any) => tools.set(def.name, def),
+      on: (ev: string, fn: any) => {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+      appendEntry: (customType: string, data: unknown) => sm.append({ type: "custom", customType, data } as any),
+      sendMessage: () => {},
+      getActiveTools: () => [...tools.keys()],
+      setActiveTools: () => {},
+    };
+
+    const { controller } = createPiCodemodeExtension({
+      settings: {
+        codemode: {
+          baseDir: join(dir, "cm"),
+          jobRunDir: join(dir, "run"),
+          toolAdapters: [...ACM_CODEMODE_TOOL_ADAPTERS],
+        },
+      },
+    })(pi);
+    createAcmExtension({ disableTelemetry: true })(pi);
+
+    let currentToolCallId = "";
+    const makeCtx = (): any => ({
+      cwd: dir,
+      model: { contextWindow: 1_000_000 },
+      tools: [...tools.values()].map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })),
+      sessionManager: sm,
+      executeTool: async (name: string, args: unknown) => {
+        const t = tools.get(name);
+        if (!t) throw new Error(`Missing tool ${name}`);
+        const res = await t.execute(currentToolCallId, args, undefined, undefined, makeCtx());
+        return { result: res, isError: Boolean(res.isError) };
+      },
+    });
+
+    const runCodemodeTurn = async (callId: string, code: string) => {
+      currentToolCallId = callId;
+      const asst = sm.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: callId, name: "codemode", arguments: { code } }] },
+      } as any);
+      const res = await tools.get("codemode").execute(callId, { code }, undefined, undefined, makeCtx());
+      const tr = sm.append({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: callId,
+          toolName: "codemode",
+          content: res.content,
+          details: res.details,
+          isError: Boolean(res.isError),
+        },
+      } as any);
+      for (const fn of handlers.get("turn_end") ?? []) {
+        await fn(
+          { type: "turn_end", messageEntryId: asst.id, toolResultEntryIds: [tr.id], toolResults: [{ isError: Boolean(res.isError) }], outcome: "completed" },
+          makeCtx(),
+        );
+      }
+      return res;
+    };
+
+    try {
+      sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+      sm.append({ type: "message", message: { role: "user", content: "audit part 1 then part 2" } } as any);
+      sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "OLD-PART1-NOISE" }] } } as any);
+      const hotStart = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "HOT-PART2-START" }] } } as any);
+      sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "HOT-PART2-TAIL" }] } } as any);
+
+      const idxBefore = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+      const lHotStart = `L${idxBefore.lineById.get(hotStart.id)!}`;
+
+      const res = await runCodemodeTurn(
+        "cm-range-1",
+        `const kept = 42;
+         await acm.graft("before_current_turn", [
+           { ref: "current_user" },
+           { text: "Part 1 done." },
+           { range: [${JSON.stringify(lHotStart)}, "leaf"] }
+         ]);`,
+      );
+      expect(res.isError).toBe(false);
+
+      const summary = sm.getBranch().at(-1) as any;
+      expect(summary.type).toBe("branch_summary");
+      const projected = projectAcmContext(
+        [
+          {
+            role: "branchSummary",
+            summary: summary.summary,
+            fromId: summary.fromId,
+            timestamp: new Date(summary.timestamp).getTime(),
+          } as any,
+        ],
+        sm.getBranch(),
+        sm.getEntries(),
+        sm.getSessionId(),
+      );
+      const rendered = JSON.stringify(projected);
+      expect(rendered).toContain("audit part 1 then part 2");
+      expect(rendered).toContain("Part 1 done.");
+      expect(rendered).toContain("HOT-PART2-START");
+      expect(rendered).toContain("HOT-PART2-TAIL");
+      expect(rendered).not.toContain("OLD-PART1-NOISE");
+
+      // Verify VM heap stayed alive after the range graft
+      const res2 = await runCodemodeTurn("cm-range-2", `return kept;`);
+      expect(res2.isError).toBe(false);
+      expect(res2.content[0].text).toContain("42");
+    } finally {
+      await controller.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

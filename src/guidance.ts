@@ -15,7 +15,7 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
 - **Leap forward:** after a side excursion pays off, jump forward onto a suspended main line's \`L<n>\` (\`acm.tree()\`) carrying only the insight.
 - **Synthesize:** harvest evidence across archived branches into \`"root"\`.
 
-**Carry the hinge.** Crossing yields \`ancestry(to) + payload\`. Always remember: \`to\` is the ancestor to **KEEP** — \`"root"\` sheds all prior segments; \`"before_current_turn"\` keeps earlier turns while shedding this turn's raw scouting; \`"L<n>"\` keeps everything through \`L<n>\` and sheds only what follows \`L<n>\`. Ask what you could misjudge from \`to\`'s ancestry alone, and carry only what turns the next decision: decisions bound to exact subject, scope, and authorization (bind \`"yes"\` to its proposition), causal evidence (\`{ text, refs }\`), falsified paths and why, active external effects, and open uncertainties. Carry \`{ ref: "L<n>" }\` verbatim whenever exact form is itself evidence (wording, data, or images). Include \`{ ref: "current_user" }\` whenever \`ancestry(to)\` would otherwise lack an open ask or its images.
+**Carry the hinge.** Crossing yields \`ancestry(to) + payload\`. Always remember: \`to\` is the ancestor to **KEEP** — \`"root"\` sheds all prior segments; \`"before_current_turn"\` keeps earlier turns while shedding this turn's raw scouting; \`"L<n>"\` keeps everything through \`L<n>\` and sheds only what follows \`L<n>\`. Ask what you could misjudge from \`to\`'s ancestry alone, and carry only what turns the next decision: decisions bound to exact subject, scope, and authorization (bind \`"yes"\` to its proposition), causal evidence (\`{ text, refs }\`), falsified paths and why, active external effects, and open uncertainties. Carry \`{ ref: "L<n>" }\` verbatim whenever exact form is itself evidence (wording, data, or images), or \`{ range: ["L<start>", "L<end>" | "leaf"] }\` to carry an inclusive causal slice verbatim (e.g. a hot tail of recent tool results while shedding earlier scouting). Include \`{ ref: "current_user" }\` whenever \`ancestry(to)\` would otherwise lack an open ask or its images.
 
 **Two ways to close a \`codemode\` step — ordinary \`return\` vs. \`acm.graft\` as a return form:**
 - Still need to read or interpret raw output before deciding? Use ordinary \`return\` so the trail stays intact:
@@ -39,7 +39,7 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
 - \`acm.tree()\` — branches, \`L<n>\` tips/forks, tokens, \`lastGraftOrigin\`
 - \`acm.path(opts?)\` — ancestry (\`{ from? }\`, compact \`{ view: "turns" }\` with \`effects\`, \`@pN\`)
 - \`acm.search(query, opts?)\` / \`acm.read("L<n>", opts?)\` — search active & archived branches; verbatim text/images
-- \`await acm.graft(to, payload, { clearVm? }?)\` — terminal (seals cell; commits atomically at \`turn_end\` if batch succeeds): string or ordered \`[{ ref }, { text, refs? }]\``;
+- \`await acm.graft(to, payload, { clearVm? }?)\` — terminal (seals cell; commits atomically at \`turn_end\` if batch succeeds): string or ordered \`[{ ref }, { range: [start, end] }, { text, refs? }]\``;
 
 /** Thin declarative codemode.toolAdapters configuration for exposing acm_* as `acm.*`. */
 export const ACM_CODEMODE_TOOL_ADAPTERS = [

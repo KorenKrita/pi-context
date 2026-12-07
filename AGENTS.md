@@ -25,7 +25,7 @@
 | `acm_path` | `acm.path(opts?)` | 沿 `root -> activeLeaf`（或 `from: "L<n>"`）遍历因果路径；默认 `view: "nodes"` 逐节点展示 `effects`、`@pN` 页与历史 graft 块，`view: "turns"` 按回合紧凑聚合起止 `L<n>`、token、工具次数、效果/页与首尾预览 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点的原文与附带图片（支持 `offset/limit`、`charOffset/maxChars`，默认 16000 字符，`0` 为不限） |
 | `acm_search` | `acm.search(query, opts?)` | 跨活跃与归档分支执行子串/正则搜索（默认忽略大小写），返回 `L<n>` 坐标、是否在线与片段 |
-| `acm_graft` | `await acm.graft(to, payload, { clearVm? }?)` | 终态控件（封格并在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`payload` 支持字符串或有序 `[{ ref }, { text, refs? }]`（支持 `{ ref: "current_user" }`）；默认保活 VM，传 `{ clearVm: true }` 重置 VM |
+| `acm_graft` | `await acm.graft(to, payload, { clearVm? }?)` | 终态控件（封格并在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`payload` 支持字符串或有序 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认保活 VM，传 `{ clearVm: true }` 重置 VM |
 
 ## 核心不变量
 
