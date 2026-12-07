@@ -1236,7 +1236,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         baselineTokens: calibratedTokens,
         baselineSource: calibratedSource,
         fogEmitted: stagedMid.fogEmitted,
-        redlineEmitted: stagedMid.redlineEmitted,
       });
       return undefined;
     });

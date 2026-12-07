@@ -24,7 +24,7 @@ await acm.graft("before_current_turn", [
 ]);
 \`\`\`
 
-**The mirror (\`<acm_view>\`).** An ephemeral \`<acm_view>\` surfaces at turn boundaries (after prior tool activity) and sparse mid-turn intervals, reflecting only token weight, prior context, and current-turn steps — terrain, never a command. Read the map; stay or cross on your own judgment.
+**The mirror (\`<acm_view>\`).** An ephemeral \`<acm_view>\` surfaces at turn boundaries (after prior tool activity) and sparse mid-turn intervals, reflecting token weight, prior context, and current-turn steps. Until redline (including in the fog zone), it is terrain, never a command — read the map; stay or cross on your own judgment. Once it flags \`HARD REDLINE\`, the window ceiling is reached: cross immediately via \`acm.graft\` before any further tool calls or work so host compaction never triggers.
 
 **Reality & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. The \`codemode\` VM heap follows by default and \`@pN\` pages stay readable, letting you shed verbose traces while keeping computed state alive; pass \`{ clearVm: true }\` when VM bindings rest on broken premises or would bias an independent trial — a stale variable is a confident lie.
 

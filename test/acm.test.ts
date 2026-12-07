@@ -1370,7 +1370,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(vRed!.reason).toBe("redline");
     expect(vRed!.staged.baselineTokens).toBeGreaterThanOrEqual(881_500);
     expect(vRed!.text).toContain("882k / 1049k tokens");
-    expect(vRed!.text).toContain("nearing window limit");
+    expect(vRed!.text).toContain("HARD REDLINE — window ceiling reached");
 
     // Compaction keeping pre-compaction entries must not leak stale 985k usage; context_edit(null) resets boundary & excludes target
     sm.append({ type: "compaction", summary: "compacted summary", firstKeptEntryId: bigToolEntry.id, tokensBefore: 985_500 } as any);
@@ -1526,7 +1526,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(bgItem!.effects!.commands![0]).toMatchObject({ cmd: "long-server", state: "running", exitCode: null, jobId: "job-77" });
 
     // A4 regression: after grafting back to root whose setup model_change was A while live assistant runs on B,
-    // no-op model_change(B) preserves mid-turn baseline/redline scope, whereas genuine switch back to A starts a fresh segment.
+    // no-op model_change(B) preserves mid-turn baseline scope (including persistent redline scopeKey), whereas genuine switch back to A starts a fresh segment.
     const smCross = createFakeSession("sess-cross-mc");
     smCross.append({ type: "model_change", provider: "local-claude", modelId: "model-a" } as any);
     smCross.append({ type: "branch_summary", fromId: "prev", summary: "grafted", details: { kind: "acm_graft", version: 1, preserveVm: true, target: "root", targetId: null, origin: null, blocks: [] }, fromHook: true } as any);
@@ -1546,14 +1546,18 @@ describe("pi-context (ACM time-tree primitives)", () => {
       message: { role: "assistant", provider: "local-openai", model: "model-b", content: [{ type: "toolCall", id: "b2", name: "read", arguments: {} }], usage: { input: 880_200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_300 } },
     } as any);
     smCross.append({ type: "message", message: { role: "toolResult", toolCallId: "b2", toolName: "read", content: [{ type: "text", text: "ok" }] } } as any);
-    expect(evaluateMidTurnViewport(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000, baselines)).toBeNull();
+    const bRed2 = evaluateMidTurnViewport(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000, baselines);
+    expect(bRed2?.reason).toBe("redline");
+    expect(bRed2!.staged.scopeKey).toBe(bRed!.staged.scopeKey);
     smCross.append({ type: "model_change", provider: "local-claude", modelId: "model-a" } as any);
     smCross.append({
       type: "message",
       message: { role: "assistant", provider: "local-claude", model: "model-a", content: [{ type: "toolCall", id: "a1", name: "read", arguments: {} }], usage: { input: 880_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 880_100 } },
     } as any);
     smCross.append({ type: "message", message: { role: "toolResult", toolCallId: "a1", toolName: "read", content: [{ type: "text", text: "ok" }] } } as any);
-    expect(evaluateMidTurnViewport(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000, baselines)?.reason).toBe("redline");
+    const aRed = evaluateMidTurnViewport(smCross.getBranch(), smCross.getEntries(), smCross.getSessionId(), 1_000_000, baselines);
+    expect(aRed?.reason).toBe("redline");
+    expect(aRed!.staged.scopeKey).not.toBe(bRed!.staged.scopeKey);
 
     // A7 regression: excludeFromContext bashExecution (!!) before first usage must not reduce inferred overheadTokens in acm_graft
     const smBash = createFakeSession("sess-excl-bash");
@@ -1622,7 +1626,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(view200k!).not.toContain("grafts:");
     expect(view200k!).toContain("Fog carries no felt signal; judge by the trail");
     expect(view200k!).not.toContain("in fog zone");
-    expect(view200k!).not.toContain("nearing window limit");
+    expect(view200k!).not.toContain("HARD REDLINE");
     expect(view200k!).not.toContain("48%");
     expect(view200k!).not.toContain("84%");
     expect(view200k!).toContain('current ask: L8 "now work on repo B"');
@@ -1632,12 +1636,15 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(viewFog).not.toBeNull();
     expect(viewFog!).toContain("(in fog zone)");
     expect(viewFog!).not.toContain("48%");
-    expect(viewFog!).not.toContain("nearing window limit");
+    expect(viewFog!).not.toContain("HARD REDLINE");
+    expect(viewFog!).toContain("Fog carries no felt signal; judge by the trail");
 
-    // 4. Past 84% physical redline (200k on 230k window = 87% >= 84%) -> objective remaining room only, no threshold leak
+    // 4. Past 84% physical redline (200k on 230k window = 87% >= 84%) -> hard redline ceiling, no threshold or spare-room leak
     const viewRed = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 230_000);
     expect(viewRed).not.toBeNull();
-    expect(viewRed!).toContain("left, nearing window limit)");
+    expect(viewRed!).toContain("(HARD REDLINE — window ceiling reached)");
+    expect(viewRed!).toContain("HARD REDLINE: cross via acm.graft before any further tool calls or work — do not defer into host compaction.");
+    expect(viewRed!).not.toContain("left, nearing window limit");
     expect(viewRed!).not.toContain("84%");
 
     // 5. context_with_system hook routing (A7: keeps context hook untouched so host never folds mid-convo system patches into head)
@@ -2623,7 +2630,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     }
     expect(flightHits).toEqual([10]);
 
-    // C. 48% fog line waits for 4-step floor, fires once per scope; 84% redline bypasses 4-step floor immediately & fires once per scope
+    // C. 48% fog line waits for 4-step floor, fires once per scope; 84% redline bypasses 4-step floor immediately & persists on every step until below redline
     const smFog = createFakeSession("sess-mid-fog");
     smFog.append({ type: "message", message: { role: "user", content: "fog check" } } as any);
     // Prior context already at 49% of 200k (= 98k) via usage
@@ -2647,19 +2654,42 @@ describe("pi-context (ACM time-tree primitives)", () => {
     }
     expect(evaluateMidTurnViewport(smFog.getBranch(), smFog.getEntries(), smFog.getSessionId(), 200_000, fogBaseline)).toBeNull();
 
-    // 84% redline bypasses 4-step floor immediately (even at step 1 after turn start!)
+    // 84% redline bypasses 4-step floor immediately (even at step 1 after turn start!) and persists on consecutive steps until context drops below redline
     const smRed = createFakeSession("sess-mid-red");
     smRed.append({ type: "message", message: { role: "user", content: "redline check" } } as any);
     appendStep(smRed, 1, { desc: "huge dump", resultText: "ok", usage: { input: 168_000, output: 1_000, totalTokens: 169_000 } });
     const redHit = evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, undefined);
     expect(redHit).not.toBeNull();
     expect(redHit!.reason).toBe("redline");
-    expect(redHit!.text).toContain("left, nearing window limit)");
+    expect(redHit!.text).toContain("(HARD REDLINE — window ceiling reached)");
+    expect(redHit!.text).toContain("HARD REDLINE: cross via acm.graft before any further tool calls or work (codemode VM heap stays alive; work resumes immediately on the lighter branch) — do not defer into host compaction.");
+    expect(redHit!.text).not.toContain("left, nearing window limit");
     expect(redHit!.text).not.toContain("84%");
 
-    // Step 2 right after committed redline does NOT spam again
-    appendStep(smRed, 2, { desc: "after redline", resultText: "ok", usage: { input: 170_000, output: 500, totalTokens: 170_500 } });
-    expect(evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, redHit!.staged)).toBeNull();
+    // Consecutive steps still at >=84% keep firing HARD REDLINE (anti-amnesia)
+    appendStep(smRed, 2, { desc: "after redline 1", resultText: "ok", usage: { input: 170_000, output: 500, totalTokens: 170_500 } });
+    const redHit2 = evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, redHit!.staged);
+    expect(redHit2).not.toBeNull();
+    expect(redHit2!.reason).toBe("redline");
+    expect(redHit2!.text).toContain("HARD REDLINE");
+
+    appendStep(smRed, 3, { desc: "after redline 2", resultText: "ok", usage: { input: 171_000, output: 500, totalTokens: 171_500 } });
+    const redHit3 = evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, redHit2!.staged);
+    expect(redHit3).not.toBeNull();
+    expect(redHit3!.reason).toBe("redline");
+
+    // Once a graft drops context below redline, normal 4-step floor resumes
+    smRed.branchWithSummary(null, "<!-- ACM-GRAFT -->\ncompacted", {
+      kind: "acm_graft",
+      version: 1,
+      preserveVm: true,
+      target: "root",
+      targetId: null,
+      origin: null,
+      blocks: [{ kind: "synthesis", text: "compacted" }],
+    }, true);
+    appendStep(smRed, 4, { desc: "post graft 1", resultText: "ok", usage: { input: 20_000, output: 300, totalTokens: 20_300 } });
+    expect(evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, redHit3!.staged)).toBeNull();
 
     // D. Post-graft branch without an active user entry still emits the neutral terrain mirror cleanly
     const smPostGraft = createFakeSession("sess-mid-postgraft");

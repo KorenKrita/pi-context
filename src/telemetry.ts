@@ -178,7 +178,6 @@ export interface MidTurnBaseline {
   baselineTokens: number;
   baselineSource: "actual" | "projected" | "estimated";
   fogEmitted: boolean;
-  redlineEmitted: boolean;
 }
 
 export interface StagedMidTurnView extends MidTurnBaseline {
@@ -879,7 +878,7 @@ function collectBranchMetrics(
 /**
  * Builds an ephemeral `<acm_view>` snapshot for new user-turn boundaries once prior
  * tool activity exists on the active branch. Never persisted to `.jsonl`; stays
- * denominator-free below the 48% fog line and flags fog (48%) / physical limit (84%).
+ * denominator-free below redline and flags fog (48%) / hard redline (84%).
  */
 export function buildTurnViewport(
   branch: readonly SessionEntry[],
@@ -908,13 +907,16 @@ export function buildTurnViewport(
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
   const shownPrior = compactSegments(priorSegments, 5, 2);
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
-  const leftTokens = Math.max(0, contextWindow - m.totalTokens);
 
   const branchHead = pastRedline
-    ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (${fmtK(leftTokens)} left, nearing window limit)`
+    ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (HARD REDLINE — window ceiling reached)`
     : pastFog
       ? `branch: ~${fmtK(m.totalTokens)} tokens (in fog zone)`
       : `branch: ~${fmtK(m.totalTokens)} tokens`;
+
+  const footer = pastRedline
+    ? `HARD REDLINE: cross via acm.graft before any further tool calls or work — do not defer into host compaction.`
+    : `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`;
 
   const lines = [
     `<acm_view>`,
@@ -922,7 +924,7 @@ export function buildTurnViewport(
     `prior context (~${fmtK(priorTotalTokens)} tokens):`,
     ...shownPrior.map((s) => formatSegmentLine(s)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
-    `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`,
+    footer,
     `</acm_view>`,
   ];
   return lines.join("\n");
@@ -936,7 +938,8 @@ export function buildTurnViewport(
  * - Regular floor: at least `minMidTurnSteps` (default 4) tool-loop steps since turn start / previous view.
  * - Regular trigger (once floor met): token growth >= `min(maxStepTokens, max(20k, floor(window * stepRatio)))`,
  *   OR accumulated steps >= `maxMidTurnSteps` (default 10), OR first crossing of the 48% fog line.
- * - Physical safety exemption: first crossing of the 84% redline bypasses the step floor immediately.
+ * - Hard redline enforcement: while totalTokens >= 84% redline, bypasses the step floor and
+ *   surfaces on every step until context drops below redline.
  */
 export function evaluateMidTurnViewport(
   branch: readonly SessionEntry[],
@@ -978,7 +981,7 @@ export function evaluateMidTurnViewport(
   const pastRedline = m.totalTokens >= redlineThreshold;
   const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
 
-  const hitRedline = pastRedline && !(activeBaseline?.redlineEmitted ?? false);
+  const hitRedline = pastRedline;
   if (!hitRedline && stepsSinceLastView < minSteps) return null;
 
   const hitFog = pastFog && !(activeBaseline?.fogEmitted ?? false);
@@ -993,10 +996,9 @@ export function evaluateMidTurnViewport(
   if (!reason) return null;
 
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
-  const leftTokens = Math.max(0, contextWindow - m.totalTokens);
 
   const branchHead = pastRedline
-    ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (${fmtK(leftTokens)} left, nearing window limit)`
+    ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (HARD REDLINE — window ceiling reached)`
     : pastFog
       ? `branch: ~${fmtK(m.totalTokens)} tokens (in fog zone)`
       : `branch: ~${fmtK(m.totalTokens)} tokens`;
@@ -1023,7 +1025,11 @@ export function evaluateMidTurnViewport(
 
   lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);
   lines.push(...formatMidTurnStepLines(m.currentTurnSteps, 3, 3));
-  lines.push(`Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`);
+  lines.push(
+    pastRedline
+      ? `HARD REDLINE: cross via acm.graft before any further tool calls or work (codemode VM heap stays alive; work resumes immediately on the lighter branch) — do not defer into host compaction.`
+      : `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`,
+  );
   lines.push(`</acm_view>`);
   const text = lines.join("\n");
 
@@ -1036,7 +1042,6 @@ export function evaluateMidTurnViewport(
       baselineTokens: m.totalTokens,
       baselineSource: m.totalSource,
       fogEmitted: (activeBaseline?.fogEmitted ?? false) || pastFog || pastRedline,
-      redlineEmitted: (activeBaseline?.redlineEmitted ?? false) || pastRedline,
       viewTokens: estimateTextTokens(text),
     },
   };
