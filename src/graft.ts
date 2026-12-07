@@ -22,7 +22,6 @@ import {
   type DurableRef,
   type SessionIndex,
 } from "./coords.js";
-import { ACM_GRAFT_MARKER } from "./guidance.js";
 import {
   ACM_TELEMETRY_CUSTOM_TYPE,
   computeBranchCalibration,
@@ -575,7 +574,6 @@ export function formatPlainGraftSummary(
 ): string {
   const originTag = origin ? formatLine(origin.line) : "none";
   const lines: string[] = [
-    ACM_GRAFT_MARKER,
     `target: ${prepared.targetDisplay} | origin: ${originTag}`,
   ];
   for (const block of prepared.blocks) {
@@ -747,10 +745,7 @@ export function projectAcmContext(
   const index = buildSessionIndex(allEntries, sessionId, branch);
   const out: AgentMessage[] = [];
   for (const msg of messages) {
-    if (
-      msg.role === "branchSummary" &&
-      (msg.summary.startsWith(ACM_GRAFT_MARKER) || msg.summary.startsWith("<!-- ACM-GRAFT:v1 -->"))
-    ) {
+    if (msg.role === "branchSummary") {
       const details = graftByKey.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
       if (details) {
         out.push({

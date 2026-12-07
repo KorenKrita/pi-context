@@ -1,8 +1,6 @@
-export const ACM_CORE_MARKER = "<!-- PI-CONTEXT:ACM-CORE -->";
-export const ACM_GRAFT_MARKER = "<!-- ACM-GRAFT -->";
+export const ACM_CORE_MARKER = "## The Tree of Time";
 
 export const ACM_DAO_GUIDANCE = `${ACM_CORE_MARKER}
-## The Tree of Time
 
 **Silence over noise. Impermanence over clinging. Lucidity over fog.**
 **Release spent form to keep the essence.**
@@ -15,23 +13,18 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
 - **Leap forward:** after a side excursion pays off, jump forward onto a suspended main line's \`L<n>\` (\`acm.tree()\`) carrying only the insight.
 - **Synthesize:** harvest evidence across archived branches into \`"root"\`.
 
-**Carry the hinge.** Crossing yields \`ancestry(to) + payload\`. Always remember: \`to\` is the ancestor to **KEEP** — \`"root"\` sheds all prior segments; \`"before_current_turn"\` keeps earlier turns while shedding this turn's raw scouting; \`"L<n>"\` keeps everything through \`L<n>\` and sheds only what follows \`L<n>\`. Ask what you could misjudge from \`to\`'s ancestry alone, and carry only what turns the next decision: decisions bound to exact subject, scope, and authorization (bind \`"yes"\` to its proposition), causal evidence (\`{ text, refs }\`), falsified paths and why, active external effects, and open uncertainties. Carry \`{ ref: "L<n>" }\` verbatim whenever exact form is itself evidence (wording, data, or images), or \`{ range: ["L<start>", "L<end>" | "leaf"] }\` to carry an inclusive causal slice verbatim (e.g. a hot tail of recent tool results while shedding earlier scouting). Include \`{ ref: "current_user" }\` whenever \`ancestry(to)\` would otherwise lack an open ask or its images.
+**Carry the hinge.** Crossing yields \`ancestry(to) + payload\` — \`to\` is the ancestor kept (\`"root"\` sheds all prior turns; \`"before_current_turn"\` keeps earlier turns and sheds this turn's scouting; \`"L<n>"\` keeps through \`L<n>\` and sheds what follows). Ask what you could misjudge from \`to\`'s ancestry alone, and carry only what turns the next decision: decisions bound to exact subject, scope, and authorization (bind \`"yes"\` to its proposition), causal evidence (\`{ text, refs }\`), falsified paths and why, active external effects, and open uncertainties. Carry \`{ ref: "L<n>" }\` verbatim whenever exact form is itself evidence (wording, data, or images), or \`{ range: ["L<start>", "L<end>" | "leaf"] }\` for an inclusive causal slice (such as a live working tail). Include \`{ ref: "current_user" }\` whenever \`ancestry(to)\` would otherwise lack an open ask or its images.
 
-**Two ways to close a \`codemode\` step — ordinary \`return\` vs. \`acm.graft\` as a return form:**
-- Still need to read or interpret raw output before deciding? Use ordinary \`return\` so the trail stays intact:
-  \`\`\`js
-  const logSlice = await read("/var/log/app.log", { offset: 1, limit: 120 });
-  return { logSlice };
-  \`\`\`
-- A sub-phase or prior task has already produced clear conclusions that the next phase builds on? Close the step by returning those conclusions directly onto a clean anchor via \`acm.graft\` (freely composing \`acm.tree()\`, \`acm.path()\`, \`acm.search()\`, \`acm.read()\`, and JS logic beforehand):
-  \`\`\`js
-  await acm.graft("before_current_turn", [
-    { text: "Phase 1 settled: bottleneck is regex backtracking in src/lexer.ts:88; tests green. Next: inspect src/optimizer/.", refs: ["L14", "L27"] },
-    { ref: "current_user" },
-  ]);
-  \`\`\`
+**Return vs. cross.** Use ordinary \`return\` while raw output still needs reading in place; when a phase has settled into clear conclusions, close the \`codemode\` cell with \`acm.graft\` instead (freely composing \`acm.*\` and JS beforehand):
+\`\`\`js
+await acm.graft("before_current_turn", [
+  { text: "Phase 1 settled: bottleneck is regex backtracking in src/lexer.ts:88; tests green.", refs: ["L14", "L27"] },
+  { ref: "current_user" },
+  { range: ["L28", "leaf"] },
+]);
+\`\`\`
 
-**The mirror (\`<acm_view>\`).** An ephemeral \`<acm_view>\` surfaces at turn boundaries (after prior tool activity) and sparse mid-turn intervals, reflecting only live weight, ancestry, and current-turn steps — terrain, never a command. Read the map; stay or cross on your own judgment.
+**The mirror (\`<acm_view>\`).** An ephemeral \`<acm_view>\` surfaces at turn boundaries (after prior tool activity) and sparse mid-turn intervals, reflecting only token weight, prior context, and current-turn steps — terrain, never a command. Read the map; stay or cross on your own judgment.
 
 **Reality & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. The \`codemode\` VM heap follows by default and \`@pN\` pages stay readable, letting you shed verbose traces while keeping computed state alive; pass \`{ clearVm: true }\` when VM bindings rest on broken premises or would bias an independent trial — a stale variable is a confident lie.
 
