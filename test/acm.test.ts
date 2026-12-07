@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   ACM_CODEMODE_TOOL_ADAPTERS,
   ACM_CORE_MARKER,
+  ACM_DAO_GUIDANCE,
   buildSessionIndex,
   buildTurnViewport,
   computeBranchCalibration,
@@ -467,12 +468,34 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(v1m!.text).not.toContain("/ 1000k");
     expect(v1m!.text).toContain("· leaf L12");
 
-    // Verify before_agent_start injects English <acm_core> Dao once
+    // Verify before_agent_start injects full Dao once across plain & forced routes even when prose quotes the heading
     const h = createHarness();
-    const ev = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } };
-    await h.emit("before_agent_start", ev, { sessionManager: sm });
-    expect(ev.systemPromptOptions.sections.acm_core).toContain(ACM_CORE_MARKER);
-    expect(ev.systemPromptOptions.sections.acm_core).toContain("acm.graft");
+    const evQuoted = {
+      systemPrompt: `Project AGENTS.md: refer to ${ACM_CORE_MARKER} when discussing ACM.`,
+      systemPromptOptions: { sections: {} as Record<string, string> },
+    };
+    await h.emit("before_agent_start", evQuoted, { sessionManager: sm });
+    expect(evQuoted.systemPromptOptions.sections.acm_core).toBe(ACM_DAO_GUIDANCE);
+
+    const evAlready = {
+      systemPrompt: `base\n\n${ACM_DAO_GUIDANCE}`,
+      systemPromptOptions: { sections: {} as Record<string, string> },
+    };
+    await h.emit("before_agent_start", evAlready, { sessionManager: sm });
+    expect(evAlready.systemPromptOptions.sections.acm_core).toBeUndefined();
+
+    const evForcedQuoted = {
+      systemPrompt: `base\n\n${ACM_DAO_GUIDANCE}`,
+      systemPromptOptions: { forceSystemPrompt: `Forced prompt citing ${ACM_CORE_MARKER}`, sections: {} as Record<string, string> },
+    };
+    const forcedRes = await h.emit("before_agent_start", evForcedQuoted, { sessionManager: sm });
+    expect(forcedRes?.systemPrompt).toContain(ACM_DAO_GUIDANCE);
+
+    const evForcedAlready = {
+      systemPrompt: "base",
+      systemPromptOptions: { forceSystemPrompt: `Forced\n\n${ACM_DAO_GUIDANCE}`, sections: {} as Record<string, string> },
+    };
+    expect(await h.emit("before_agent_start", evForcedAlready, { sessionManager: sm })).toBeUndefined();
   });
 
   test("6. End-to-end integration with pi-codemode thin toolAdapters: same-cell acm.path()+acm.graft(), VM heap stays alive, @pN stays readable, /tree still resets VM", async () => {
@@ -706,6 +729,25 @@ describe("pi-context (ACM time-tree primitives)", () => {
       "IMG:IMG_B",
     ]);
     expect(blocks[0]!.text).toContain("\n\n[historical verbatim · L2 · user]\nSECRET_CAPTION_A");
+
+    // Structured branch_summary with details.kind === "acm_graft" + valid blocks projects via context hook
+    // even when optional fromHook/version are omitted, while marker-only summaries remain plain branchSummary.
+    const smKind = SessionManager.inMemory("/tmp");
+    const rootU = smKind.appendMessage({ role: "user", content: "ORIG_PAYLOAD_A25", timestamp: 10 });
+    const leafU = smKind.appendMessage({ role: "user", content: "departed", timestamp: 11 });
+    const kindBlocks = [{ kind: "verbatim", ref: { sessionId: smKind.getSessionId(), entryId: rootU, line: 2 } }];
+    smKind.branchWithSummary(null, "target: root | origin: L3", { kind: "acm_graft", target: "root", targetId: null, origin: null, blocks: kindBlocks });
+    const ctxNoHook = buildSessionContext(smKind.getEntries(), smKind.getLeafId()).messages;
+    const projNoHook = await pi.emit("context", { messages: ctxNoHook }, { sessionManager: smKind });
+    expect((projNoHook?.messages?.[0] as { role?: string; customType?: string })?.customType).toBe("acm:graft");
+    expect(JSON.stringify(projNoHook?.messages?.[0])).toContain("ORIG_PAYLOAD_A25");
+
+    smKind.branch(leafU);
+    smKind.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\nlegacy text only", undefined, true);
+    const ctxMarkerOnly = buildSessionContext(smKind.getEntries(), smKind.getLeafId()).messages;
+    const projMarkerOnly = await pi.emit("context", { messages: ctxMarkerOnly }, { sessionManager: smKind });
+    expect(projMarkerOnly).toBeUndefined();
+    expect((ctxMarkerOnly[0] as { role?: string })?.role).toBe("branchSummary");
 
     // Hide source multiId on its branch via context_edit(null): summary must NOT leak SECRET_CAPTION_A via acm_search
     sm.branch(multiId);

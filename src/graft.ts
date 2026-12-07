@@ -704,9 +704,9 @@ export function projectAcmContext(
 ): AgentMessage[] {
   const graftByKey = new Map<string, AcmGraftDetails>();
   for (const entry of branch) {
-    if (entry.type !== "branch_summary" || entry.fromHook !== true) continue;
+    if (entry.type !== "branch_summary") continue;
     const d = entry.details as Partial<AcmGraftDetails> | undefined;
-    if (d?.kind !== "acm_graft" || d.version !== 1 || !Array.isArray(d.blocks)) continue;
+    if (d?.kind !== "acm_graft" || !Array.isArray(d.blocks)) continue;
     graftByKey.set(JSON.stringify([entry.summary, entry.fromId, new Date(entry.timestamp).getTime()]), d as AcmGraftDetails);
   }
   if (graftByKey.size === 0) return [...messages];

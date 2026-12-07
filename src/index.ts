@@ -35,7 +35,7 @@ import {
   type PreparedGraft,
   type RawGraftPayload,
 } from "./graft.js";
-import { ACM_CORE_MARKER, ACM_DAO_GUIDANCE } from "./guidance.js";
+import { ACM_DAO_GUIDANCE } from "./guidance.js";
 import {
   buildTurnViewport,
   DEFAULT_TELEMETRY_CONFIG,
@@ -1023,10 +1023,11 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     });
 
     pi.on("before_agent_start", (event) => {
-      if (event.systemPrompt.includes(ACM_CORE_MARKER)) return undefined;
       if (event.systemPromptOptions.forceSystemPrompt !== undefined) {
+        if (event.systemPromptOptions.forceSystemPrompt.includes(ACM_DAO_GUIDANCE)) return undefined;
         return { systemPrompt: `${event.systemPromptOptions.forceSystemPrompt}\n\n${ACM_DAO_GUIDANCE}` };
       }
+      if (event.systemPrompt.includes(ACM_DAO_GUIDANCE)) return undefined;
       event.systemPromptOptions.sections = {
         ...event.systemPromptOptions.sections,
         acm_core: ACM_DAO_GUIDANCE,
