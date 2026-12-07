@@ -46,13 +46,20 @@ function modelIdentityKey(entry: SessionEntry): string | null {
  * No-op `model_change` entries repeating the already-active `(provider, modelId)` are ignored
  * so host reconnects/wakeups never reset mid-turn baselines or live calibration.
  */
+function isUnreplayedAssistant(entry: SessionEntry): boolean {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return false;
+  const stopReason = (entry.message as { stopReason?: unknown }).stopReason;
+  return stopReason === "error" || stopReason === "aborted";
+}
+
 function scanBranchBoundaries(branch: readonly SessionEntry[]): {
   rawPos: Map<string, number>;
   boundaryRawIdx: number;
 } {
   const rawPos = new Map<string, number>();
   let boundaryRawIdx = -1;
-  let activeModelKey: string | null = null;
+  let selectedModelKey: string | null = null;
+  let physicalModelKey: string | null = null;
   for (let i = 0; i < branch.length; i++) {
     const e = branch[i]!;
     rawPos.set(e.id, i);
@@ -60,16 +67,29 @@ function scanBranchBoundaries(branch: readonly SessionEntry[]): {
       boundaryRawIdx = i;
     } else if (e.type === "model_change") {
       const key = modelIdentityKey(e);
+      const matchesCurrent =
+        (selectedModelKey !== null && key === selectedModelKey) ||
+        (physicalModelKey !== null && key === physicalModelKey);
       if (key === "") {
         boundaryRawIdx = i;
-        activeModelKey = null;
-      } else if (activeModelKey === null || key !== activeModelKey) {
-        activeModelKey = key;
+        selectedModelKey = null;
+        physicalModelKey = null;
+      } else if (!matchesCurrent) {
+        selectedModelKey = key;
+        physicalModelKey = null;
         boundaryRawIdx = i;
+      } else {
+        selectedModelKey = key;
       }
-    } else if (e.type === "message" && e.message.role === "assistant") {
+    } else if (e.type === "message" && e.message.role === "assistant" && !isUnreplayedAssistant(e)) {
       const key = modelIdentityKey(e);
-      if (key) activeModelKey = key;
+      if (key) {
+        if (physicalModelKey !== null && key !== physicalModelKey) {
+          // Physical provider/model switched under an unchanged virtual selection: start new segment at this reply.
+          boundaryRawIdx = i - 1;
+        }
+        physicalModelKey = key;
+      }
     }
   }
   return { rawPos, boundaryRawIdx };
@@ -105,7 +125,7 @@ export function computeBranchCalibration(
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
     if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
-    if (isExcludedBashExecution(e)) continue;
+    if (isExcludedBashExecution(e) || isUnreplayedAssistant(e)) continue;
 
     const pos = rawPos.get(e.id) ?? -1;
     const tok = estimateEntryTokens(e, index);
@@ -178,6 +198,7 @@ export interface MidTurnBaseline {
   baselineTokens: number;
   baselineSource: "actual" | "projected" | "estimated";
   fogEmitted: boolean;
+  checkpointEntryId?: string | null;
 }
 
 export interface StagedMidTurnView extends MidTurnBaseline {
@@ -248,6 +269,8 @@ interface BranchMetrics {
   currentTurnFirstUsageInput: number | null;
   currentTurnPreUsageTokensScaled: number;
   currentTurnNonUserTokensScaled: number;
+  visibleItems: Array<{ id: string; pos: number; tok: number }>;
+  lastVisibleEntryId: string | null;
 }
 
 function fmtK(tokens: number): string {
@@ -330,9 +353,37 @@ function isGitCommitCommand(cmd: string): boolean {
   const bin = tokens[i]!;
   if (bin !== "git" && !bin.endsWith("/git")) return false;
   i++;
+  const COMMIT_OPTS_WITH_VALUE = new Set([
+    "-m",
+    "-F",
+    "-C",
+    "-c",
+    "--message",
+    "--file",
+    "--reuse-message",
+    "--reedit-message",
+    "--fixup",
+    "--squash",
+    "--author",
+    "--date",
+    "--cleanup",
+    "--untracked-files",
+    "--pathspec-from-file",
+  ]);
   while (i < tokens.length) {
     const tok = tokens[i]!;
-    if (!tok.startsWith("-")) return tok === "commit";
+    if (!tok.startsWith("-")) {
+      if (tok !== "commit") return false;
+      for (let j = i + 1; j < tokens.length; j++) {
+        const arg = tokens[j]!;
+        if (arg === "--") break;
+        if (arg === "--dry-run") return false;
+        if (COMMIT_OPTS_WITH_VALUE.has(arg)) {
+          j++;
+        }
+      }
+      return true;
+    }
     if (GIT_OPTS_WITH_VALUE.has(tok)) {
       i += 2;
       continue;
@@ -590,7 +641,7 @@ function collectBranchMetrics(
   let lastSegUsageRawIdx = -1;
 
   const boundaryId = boundaryRawIdx >= 0 ? branch[boundaryRawIdx]!.id : "root";
-  const items: Array<{ pos: number; tok: number }> = [];
+  const items: Array<{ id: string; pos: number; tok: number }> = [];
   const rawSegments: BranchSegment[] = [];
   let curSeg: BranchSegment | null = null;
   let lastNonCustomRole: string | null = null;
@@ -604,7 +655,7 @@ function collectBranchMetrics(
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
     if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
-    if (isExcludedBashExecution(e)) continue;
+    if (isExcludedBashExecution(e) || isUnreplayedAssistant(e)) continue;
     // Superseded compaction entries inside a later compaction's kept range do not enter model context
     if (e.type === "compaction" && i > 0) continue;
 
@@ -612,7 +663,7 @@ function collectBranchMetrics(
     const tok = estimateEntryTokens(e, index);
     const line = index.lineById.get(e.id) ?? 0;
     const itemIdx = items.length;
-    items.push({ pos, tok });
+    items.push({ id: e.id, pos, tok });
     estimatedTotal += tok;
 
     const role = entryRole(e);
@@ -872,6 +923,8 @@ function collectBranchMetrics(
     currentTurnFirstUsageInput: curTurnFirstUsageInput,
     currentTurnPreUsageTokensScaled: Math.round(curTurnPreUsageTokens * segScale),
     currentTurnNonUserTokensScaled: Math.round(curTurnNonUserTokens * segScale),
+    visibleItems: items,
+    lastVisibleEntryId: items.at(-1)?.id ?? null,
   };
 }
 
@@ -966,11 +1019,31 @@ export function evaluateMidTurnViewport(
     ? Math.max(0, stepCount - activeBaseline.lastViewStepCount)
     : stepCount;
 
-  const deltaTokens = activeBaseline
-    ? Math.max(0, m.totalTokens - activeBaseline.baselineTokens)
-    : m.currentTurnFirstUsageInput !== null
-      ? Math.max(0, m.totalTokens - m.currentTurnFirstUsageInput) + m.currentTurnPreUsageTokensScaled
-      : m.currentTurnNonUserTokensScaled;
+  let deltaTokens: number;
+  if (activeBaseline) {
+    if (activeBaseline.checkpointEntryId !== undefined) {
+      const cpIdx =
+        activeBaseline.checkpointEntryId === null
+          ? -1
+          : m.visibleItems.findIndex((it) => it.id === activeBaseline.checkpointEntryId);
+      if (activeBaseline.checkpointEntryId === null || cpIdx >= 0) {
+        let rawSinceCheckpoint = 0;
+        for (let i = cpIdx + 1; i < m.visibleItems.length; i++) {
+          rawSinceCheckpoint += m.visibleItems[i]!.tok;
+        }
+        deltaTokens = Math.round(rawSinceCheckpoint * m.liveScale);
+      } else {
+        deltaTokens = Math.max(0, m.totalTokens - activeBaseline.baselineTokens);
+      }
+    } else {
+      deltaTokens = Math.max(0, m.totalTokens - activeBaseline.baselineTokens);
+    }
+  } else {
+    deltaTokens =
+      m.currentTurnFirstUsageInput !== null
+        ? Math.max(0, m.totalTokens - m.currentTurnFirstUsageInput) + m.currentTurnPreUsageTokensScaled
+        : m.currentTurnNonUserTokensScaled;
+  }
 
   const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
   const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
@@ -1042,6 +1115,7 @@ export function evaluateMidTurnViewport(
       baselineTokens: m.totalTokens,
       baselineSource: m.totalSource,
       fogEmitted: (activeBaseline?.fogEmitted ?? false) || pastFog || pastRedline,
+      checkpointEntryId: m.lastVisibleEntryId,
       viewTokens: estimateTextTokens(text),
     },
   };

@@ -1741,15 +1741,26 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect((forcedRes.messages[1] as { role: string }).role).toBe("user");
     expect(JSON.stringify(forcedRes.messages[1])).toContain("<acm_view>");
     expect(JSON.stringify(forcedRes.messages[1])).toContain("IMG");
-    // Clearing on agent_end restores mid-convo system route on subsequent non-forced runs
+    // agent_end alone (e.g. queued follow-up continuation in the same forced run) must keep forced-prompt routing
     await hForced.emit("agent_end", { messages: [] }, { sessionManager: sm });
-    const afterEndRes = await hForced.emit(
+    const contRes = await hForced.emit(
+      "context_with_system",
+      { messages: [{ role: "system", content: "base" }, { role: "user", content: "queued follow-up" }] },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
+    );
+    expect(contRes?.messages).toHaveLength(2);
+    expect((contRes.messages[1] as { role: string }).role).toBe("user");
+    expect(JSON.stringify(contRes.messages[1])).toContain("<acm_view>");
+
+    // Clearing on agent_settled restores mid-convo system route on subsequent non-forced runs
+    await hForced.emit("agent_settled", { aborted: false }, { sessionManager: sm });
+    const afterSettledRes = await hForced.emit(
       "context_with_system",
       { messages: [{ role: "system", content: "base" }, { role: "user", content: "next" }] },
       { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
     );
-    expect(afterEndRes?.messages).toHaveLength(3);
-    expect((afterEndRes.messages[2] as { role: string }).role).toBe("system");
+    expect(afterSettledRes?.messages).toHaveLength(3);
+    expect((afterSettledRes.messages[2] as { role: string }).role).toBe("system");
 
     // 6. disableTelemetry keeps context_with_system a no-op and preserves mid-convo system patches
     const hDisabled = createHarness({ disableTelemetry: true });
@@ -2914,5 +2925,143 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(budRes.isError).toBe(true);
     expect(budRes.details.code).toBe("BUDGET_EXCEEDED");
     expect(budAsst.id).toBeTruthy();
+  });
+
+  test("21. Panoramic audit (telemetry/viewports): skips aborted replies, splits physical provider switches, uses host getContextUsage window, and computes checkpoint net growth without cross-regime jumps", async () => {
+    const h = createHarness();
+
+    // A. Aborted assistant partial text is not replayed by Pi and must not inflate viewport trailing tokens
+    const smAbort = createFakeSession("sess-p3-abort");
+    smAbort.append({ type: "message", message: { role: "user", content: "start work" } } as any);
+    smAbort.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-a1", name: "codemode", arguments: { description: "check" } }],
+        usage: { input: 1_500, output: 200, totalTokens: 1_700 },
+      },
+    } as any);
+    smAbort.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-a1", toolName: "codemode", content: [{ type: "text", text: "ok" }] } } as any);
+    smAbort.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "aborted",
+        content: [{ type: "text", text: "P".repeat(16_000) }],
+        usage: { input: 0, output: 0, totalTokens: 0 },
+      },
+    } as any);
+    smAbort.append({ type: "message", message: { role: "user", content: "try again" } } as any);
+    const abortView = buildTurnViewport(smAbort.getBranch(), smAbort.getEntries(), smAbort.getSessionId(), 100_000);
+    expect(abortView).toContain("branch: ~2k tokens");
+
+    // B. Virtual model stable selection switching physical provider starts a fresh calibration & step segment
+    const smPhys = createFakeSession("sess-p3-phys");
+    smPhys.append({ type: "model_change", provider: "virtual", modelId: "router-1" } as any);
+    smPhys.append({ type: "message", message: { role: "user", content: "loop" } } as any);
+    for (let s = 1; s <= 9; s++) {
+      smPhys.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "provA",
+          model: "modA",
+          content: [{ type: "toolCall", id: `pa-${s}`, name: "codemode", arguments: { description: `s${s}` } }],
+          usage: { input: 10_000 + s * 2_000, output: 500, totalTokens: 10_500 + s * 2_000 },
+        },
+      } as any);
+      smPhys.append({
+        type: "message",
+        message: { role: "toolResult", toolCallId: `pa-${s}`, toolName: "codemode", content: [{ type: "text", text: "x".repeat(4_000) }] },
+      } as any);
+    }
+    // 10th step switches physical provider to provB -> resets step count to 1 and liveScale to 1 (no 10-step trigger)
+    smPhys.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        provider: "provB",
+        model: "modB",
+        content: [{ type: "toolCall", id: "pb-1", name: "codemode", arguments: { description: "after switch" } }],
+        usage: { input: 30_000, output: 200, totalTokens: 30_200 },
+      },
+    } as any);
+    smPhys.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "pb-1", toolName: "codemode", content: [{ type: "text", text: "ok" }] },
+    } as any);
+    const calPhys = computeBranchCalibration(
+      buildSessionIndex(smPhys.getEntries(), smPhys.getSessionId(), smPhys.getBranch()),
+      smPhys.getBranch(),
+    );
+    expect(calPhys.liveScale).toBe(1);
+    expect(evaluateMidTurnViewport(smPhys.getBranch(), smPhys.getEntries(), smPhys.getSessionId(), 1_000_000, undefined)).toBeNull();
+
+    // C. context_with_system uses ctx.getContextUsage().contextWindow so virtual 1M selection routed to 10k model flags HARD REDLINE
+    const smVirt = createFakeSession("sess-p3-virt");
+    smVirt.append({ type: "message", message: { role: "user", content: "small physical window" } } as any);
+    smVirt.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tv-1", name: "codemode", arguments: { description: "work" } }],
+        usage: { input: 8_700, output: 200, totalTokens: 8_900 },
+      },
+    } as any);
+    smVirt.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tv-1", toolName: "codemode", content: [{ type: "text", text: "done" }] },
+    } as any);
+    const virtRes = await h.emit(
+      "context_with_system",
+      {
+        messages: [
+          { role: "user", content: "small physical window" },
+          { role: "toolResult", toolCallId: "tv-1", toolName: "codemode", content: [{ type: "text", text: "done" }] },
+        ],
+      },
+      {
+        sessionManager: smVirt,
+        model: { contextWindow: 1_000_000 },
+        getContextUsage: () => ({ tokens: 8_900, contextWindow: 10_000, percent: 89 }),
+      },
+    );
+    expect(virtRes?.messages).toBeDefined();
+    expect(JSON.stringify(virtRes.messages[1])).toContain("HARD REDLINE");
+
+    // D. Mid-turn checkpoint delta ignores newly recovered static overhead when usage resumes after an estimated-only view
+    const smJump = createFakeSession("sess-p3-jump");
+    smJump.append({ type: "message", message: { role: "user", content: "resume usage" } } as any);
+    for (let s = 1; s <= 4; s++) {
+      smJump.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: `tj-${s}`, name: "codemode", arguments: { description: `s${s}` } }] },
+      } as any);
+      smJump.append({
+        type: "message",
+        message: { role: "toolResult", toolCallId: `tj-${s}`, toolName: "codemode", content: [{ type: "text", text: "a".repeat(25_000) }] },
+      } as any);
+    }
+    // Step 4 fires with estimated tokens (~25k >= 20k step on 100k window)
+    const firstHit = evaluateMidTurnViewport(smJump.getBranch(), smJump.getEntries(), smJump.getSessionId(), 100_000, undefined);
+    expect(firstHit).not.toBeNull();
+    // Steps 5..8 add tiny content (~400 tokens total) while provider starts reporting 30k static system/tools overhead
+    for (let s = 5; s <= 8; s++) {
+      smJump.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: `tj-${s}`, name: "codemode", arguments: { description: `s${s}` } }],
+          usage: { input: 55_000 + s * 100, output: 50, totalTokens: 55_050 + s * 100 },
+        },
+      } as any);
+      smJump.append({
+        type: "message",
+        message: { role: "toolResult", toolCallId: `tj-${s}`, toolName: "codemode", content: [{ type: "text", text: "tiny" }] },
+      } as any);
+    }
+    // Total is ~56k (> 48% fog only if fogEmitted false, so keep window 200k so fog=96k, step=24k)
+    const secondHit = evaluateMidTurnViewport(smJump.getBranch(), smJump.getEntries(), smJump.getSessionId(), 200_000, firstHit!.staged);
+    expect(secondHit).toBeNull();
   });
 });

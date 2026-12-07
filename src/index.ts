@@ -7,7 +7,6 @@ import {
   cleanText,
   entryRole,
   estimateEntryTokens,
-  extractAssistantUsageTokens,
   extractNodeEffects,
   extractNodeImages,
   extractNodePageIds,
@@ -1144,7 +1143,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const model = (ctx as {
         model?: { contextWindow?: number; compat?: { supportsMidConvoSystemMessages?: boolean } };
       }).model;
-      const contextWindow = model?.contextWindow ?? 0;
+      const contextWindow = resolveContextWindow(ctx) ?? 0;
 
       if (lastRole === "user") {
         stagedMidViews.delete(sm as object);
@@ -1285,42 +1284,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
       if (disableTelemetry || !stagedRecord || event.outcome !== "completed" || aborted) return undefined;
 
-      // Calibrate baselineTokens using the actual provider inputTokens of the assistant entry
-      // appended strictly after the staged leaf (minus the ephemeral view itself) when available.
       const stagedMid = stagedRecord.staged;
-      let calibratedTokens = stagedMid.baselineTokens;
-      let calibratedSource = stagedMid.baselineSource;
-      const activeBranch = sm.getBranch();
-      const stagedLeafIdx = stagedRecord.leafId
-        ? activeBranch.findIndex((e) => e.id === stagedRecord.leafId)
-        : -1;
-      const searchStartIdx = stagedLeafIdx >= 0 ? stagedLeafIdx + 1 : activeBranch.length;
-      let responseEntry: SessionEntry | undefined;
-      if (typeof event.messageEntryId === "string" && event.messageEntryId.length > 0) {
-        for (let i = activeBranch.length - 1; i >= searchStartIdx; i--) {
-          if (activeBranch[i]!.id === event.messageEntryId) {
-            responseEntry = activeBranch[i];
-            break;
-          }
-        }
-      }
-      if (!responseEntry) {
-        for (let i = activeBranch.length - 1; i >= searchStartIdx; i--) {
-          const cand = activeBranch[i]!;
-          if (cand.type === "message" && cand.message.role === "assistant") {
-            responseEntry = cand;
-            break;
-          }
-        }
-      }
-      if (responseEntry) {
-        const usage = extractAssistantUsageTokens(responseEntry);
-        if (usage && usage.inputTokens > 0) {
-          calibratedTokens = Math.max(0, usage.inputTokens - stagedMid.viewTokens);
-          calibratedSource = "actual";
-        }
-      }
-
       let map = midTurnBaselines.get(sm as object);
       if (!map) {
         map = new Map<string, MidTurnBaseline>();
@@ -1333,13 +1297,19 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       map.set(stagedMid.scopeKey, {
         scopeKey: stagedMid.scopeKey,
         lastViewStepCount: stagedMid.lastViewStepCount,
-        baselineTokens: calibratedTokens,
-        baselineSource: calibratedSource,
+        baselineTokens: stagedMid.baselineTokens,
+        baselineSource: stagedMid.baselineSource,
         fogEmitted: stagedMid.fogEmitted,
+        ...(stagedMid.checkpointEntryId !== undefined ? { checkpointEntryId: stagedMid.checkpointEntryId } : {}),
       });
       return undefined;
     });
 
+    const clearStaging = (_e: unknown, ctx: ExtensionContext) => {
+      const key = ctx.sessionManager as object;
+      pendingGrafts.delete(key);
+      stagedMidViews.delete(key);
+    };
     const clearPending = (_e: unknown, ctx: ExtensionContext) => {
       const key = ctx.sessionManager as object;
       pendingGrafts.delete(key);
@@ -1347,7 +1317,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       midTurnBaselines.delete(key);
       runPromptOptions.delete(key);
     };
-    pi.on("agent_end", clearPending);
+    pi.on("agent_end", clearStaging);
+    pi.on("agent_settled", clearPending);
     pi.on("session_start", clearPending);
     pi.on("session_tree", clearPending);
     pi.on("session_shutdown", clearPending);
