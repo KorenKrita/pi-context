@@ -2781,14 +2781,18 @@ describe("pi-context (ACM time-tree primitives)", () => {
     smEdit.append({
       type: "context_edit",
       targetId: asstEdit.id,
-      replacement: [
-        { type: "text", text: "Short" },
-        { type: "toolCall", id: "tc-edit", name: "codemode", arguments: { description: "Public export", code: longCode } },
-      ],
+      replacement: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Short" },
+          { type: "toolCall", id: "tc-edit", name: "codemode", arguments: { description: "Public export", code: longCode } },
+        ],
+      },
     } as any);
-    const afterTok = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smEdit })).structuredContent.items[1].tokens;
-    expect(afterTok).toBeGreaterThan(1000);
-    expect(Math.abs(beforeTok - afterTok)).toBeLessThan(50);
+    const afterNode = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smEdit })).structuredContent.items[1];
+    expect(afterNode.preview).toContain("Short");
+    expect(afterNode.tokens).toBeGreaterThan(1000);
+    expect(Math.abs(beforeTok - afterNode.tokens)).toBeLessThan(50);
 
     // D. /fork renumbered lines: numeric graft.target resolves via targetId across tree/path; missing anchor marked "(missing)"
     const smFork = createFakeSession("sess-p1-fork");
@@ -2909,18 +2913,20 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // C. Payload budget evaluates under targetIndex: node shortened by departure-branch edit restores full size at earlier target
     const smBud = createFakeSession("sess-p2-bud");
     const bigNode = smBud.append({ type: "message", message: { role: "user", content: "H".repeat(40_000) } } as any);
-    smBud.append({ type: "context_edit", targetId: bigNode.id, replacement: "short" } as any);
+    smBud.append({ type: "context_edit", targetId: bigNode.id, replacement: { role: "user", content: "short" } } as any);
     const budAsst = smBud.append({
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g3", name: "acm_graft", arguments: {} }] },
     } as any);
     const bigLine = `L${smBud.getEntries().findIndex((e) => e.id === bigNode.id) + 2}`;
+    // Graft to bigNode itself (before the departure-branch edit): ancestry alone (~10k) fits 92% of 16k (14.7k),
+    // so only evaluating payload under targetIndex (~10k restored, total ~20k) triggers BUDGET_EXCEEDED.
     const budRes = await h.tools.get("acm_graft")!.execute(
       "tc-g3",
-      { to: "root", payload: [{ ref: bigLine }] },
+      { to: bigLine, payload: [{ ref: bigLine }] },
       undefined,
       undefined,
-      { sessionManager: smBud, model: { contextWindow: 8_000 } },
+      { sessionManager: smBud, model: { contextWindow: 16_000 } },
     );
     expect(budRes.isError).toBe(true);
     expect(budRes.details.code).toBe("BUDGET_EXCEEDED");
@@ -3063,5 +3069,72 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // Total is ~56k (> 48% fog only if fogEmitted false, so keep window 200k so fog=96k, step=24k)
     const secondHit = evaluateMidTurnViewport(smJump.getBranch(), smJump.getEntries(), smJump.getSessionId(), 200_000, firstHit!.staged);
     expect(secondHit).toBeNull();
+  });
+
+  test("22. Panoramic audit (blind-spot INC1/A20): edited assistant removing toolCalls updates turns.toolCalls, allows post-edit graft targets, and records accurate origin", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-inc1");
+    sm.append({ type: "message", message: { role: "user", content: "run two tools" } } as any);
+    const asst = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "tc-rm-1", name: "read", arguments: { path: "a" } },
+          { type: "toolCall", id: "tc-rm-2", name: "read", arguments: { path: "b" } },
+        ],
+      },
+    } as any);
+    const r1 = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-rm-1", toolName: "read", content: [{ type: "text", text: "r1" }] },
+    } as any);
+    const r2 = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-rm-2", toolName: "read", content: [{ type: "text", text: "r2" }] },
+    } as any);
+    // Replace assistant with plain text and hide its toolResults (valid Pi context_edit pair)
+    sm.append({ type: "context_edit", targetId: asst.id, replacement: { role: "assistant", content: [{ type: "text", text: "Summarized away" }] } } as any);
+    sm.append({ type: "context_edit", targetId: r1.id, replacement: null } as any);
+    sm.append({ type: "context_edit", targetId: r2.id, replacement: null } as any);
+    const postUser = sm.append({ type: "message", message: { role: "user", content: "post-edit question" } } as any);
+
+    // 1. turns view reports 0 effective toolCalls on the edited turn
+    const turnsRes = (await h.tools.get("acm_path")!.execute("tc-turns", { view: "turns" }, undefined, undefined, { sessionManager: sm }))
+      .structuredContent;
+    expect(turnsRes.turns[0].toolCalls).toBe(0);
+
+    // 2. Post-edit user node is a safe numeric graft target and nearest safe origin stays after the edit
+    const postLine = `L${sm.getEntries().findIndex((e) => e.id === postUser.id) + 2}`;
+    const graftAsst = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g-inc1", name: "acm_graft", arguments: {} }] },
+    } as any);
+    const graftRes = await h.tools.get("acm_graft")!.execute(
+      "tc-g-inc1",
+      { to: postLine, payload: "resume here" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(graftRes.isError).toBeUndefined();
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    expect(isSafeGraftTarget(idx.byId, postUser.id, idx.hiddenIds)).toEqual({ safe: true });
+
+    // 3. Committing a root graft records the post-edit departure position (not pre-edit) as origin
+    const graftTr = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-g-inc1", toolName: "acm_graft", content: [{ type: "text", text: "staged" }] },
+    } as any);
+    await h.emit(
+      "turn_end",
+      { outcome: "completed", messageEntryId: graftAsst.id, toolResults: [{ isError: false }], entries: [] },
+      { sessionManager: sm },
+    );
+    const treeRes = (await h.tools.get("acm_tree")!.execute("tc-tree", {}, undefined, undefined, { sessionManager: sm })).structuredContent;
+    const activeBranchInfo = treeRes.branches.find((b: any) => b.active);
+    const trLine = `L${sm.getEntries().findIndex((e) => e.id === graftTr.id) + 2}`;
+    expect(activeBranchInfo.lastGraftOrigin).toBe(trLine);
   });
 });

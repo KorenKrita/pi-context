@@ -638,7 +638,7 @@ function buildTurnsPathPayload(
     current.images += extractNodeImages(entry, index.replacements).length;
 
     if (entry.type === "message" && entry.message.role === "assistant") {
-      current.toolCalls += getAssistantToolCallIds(entry).length;
+      current.toolCalls += getAssistantToolCallIds(entry, index.replacements).length;
       const reply = extractAssistantPlainText(entry, index.replacements);
       if (reply) current.replyPreview = previewText(reply, 140);
     } else if (role === "bashExecution") {

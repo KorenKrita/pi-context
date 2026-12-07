@@ -156,12 +156,19 @@ export function resolveSetupRootId(branch: readonly SessionEntry[]): string | nu
   return lastSetupId;
 }
 
-export function getAssistantToolCallIds(entry: SessionEntry): string[] {
-  if (entry.type !== "message" || entry.message.role !== "assistant" || !Array.isArray(entry.message.content)) {
+export function getAssistantToolCallIds(
+  entry: SessionEntry,
+  replacements?: ReadonlyMap<string, unknown>,
+): string[] {
+  if (entry.type !== "message" || entry.message.role !== "assistant") {
+    return [];
+  }
+  const raw = replacements?.has(entry.id) ? replacements.get(entry.id) : entry.message.content;
+  if (!Array.isArray(raw)) {
     return [];
   }
   const ids: string[] = [];
-  for (const part of entry.message.content) {
+  for (const part of raw) {
     if (part && typeof part === "object" && (part as { type?: unknown }).type === "toolCall") {
       const id = (part as ToolCall).id;
       if (typeof id === "string" && id.length > 0) ids.push(id);
@@ -224,13 +231,13 @@ export function isSafeGraftTarget(
 ): { safe: true } | { safe: false; unresolvedToolCalls: string[] } {
   if (targetId === null) return { safe: true };
   const rawPath = getPathToEntry(byId, targetId);
-  const localHidden = collectBranchEdits(rawPath).hiddenIds;
+  const { hiddenIds: localHidden, replacements: localReplacements } = collectBranchEdits(rawPath);
   const path = sliceEffectiveBranch(rawPath);
   const emitted = new Set<string>();
   const resolved = new Set<string>();
   for (const entry of path) {
     if (localHidden.has(entry.id)) continue;
-    for (const id of getAssistantToolCallIds(entry)) emitted.add(id);
+    for (const id of getAssistantToolCallIds(entry, localReplacements)) emitted.add(id);
     if (entry.type === "message" && entry.message.role === "toolResult") {
       const callId = (entry.message as { toolCallId?: unknown }).toolCallId;
       if (typeof callId === "string" && callId.length > 0) resolved.add(callId);
