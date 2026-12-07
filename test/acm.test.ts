@@ -1465,22 +1465,25 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(view200k!).not.toContain("SECRET_SHOULD_NOT_APPEAR");
     expect(view200k!).toContain("1 writes");
     expect(view200k!).toContain("1 commit");
-    expect(view200k!).toContain('to = ancestor to KEEP');
+    expect(view200k!).toContain("Fog carries no felt signal; judge by the trail");
+    expect(view200k!).not.toContain("in fog zone");
+    expect(view200k!).not.toContain("nearing window limit");
+    expect(view200k!).not.toContain("48%");
+    expect(view200k!).not.toContain("84%");
     expect(view200k!).toContain('current ask: L8 "now work on repo B"');
 
-    // 3. Past 48% fog line (200k on 400k window = 50% >= 48% -> 192k fog line, < 84% = 336k)
+    // 3. Past 48% fog line (200k on 400k window = 50% >= 48%, < 84%) -> objective fog-zone indicator only, no threshold leak
     const viewFog = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 400_000);
     expect(viewFog).not.toBeNull();
-    expect(viewFog!).toContain("past 48% fog line");
-    expect(viewFog!).toContain("192k");
-    expect(viewFog!).toContain("fog: Branch has crossed the 48% fog line");
-    expect(viewFog!).not.toContain("limit: Branch is past the 84%");
+    expect(viewFog!).toContain("(in fog zone)");
+    expect(viewFog!).not.toContain("48%");
+    expect(viewFog!).not.toContain("nearing window limit");
 
-    // 4. Past 84% physical redline (200k on 230k window = 87% >= 84% -> 193k limit)
+    // 4. Past 84% physical redline (200k on 230k window = 87% >= 84%) -> objective remaining room only, no threshold leak
     const viewRed = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 230_000);
     expect(viewRed).not.toBeNull();
-    expect(viewRed!).toContain("past 84% limit");
-    expect(viewRed!).toContain("limit: Branch is past the 84% physical context limit");
+    expect(viewRed!).toContain("left, nearing window limit)");
+    expect(viewRed!).not.toContain("84%");
 
     // 5. context_with_system hook routing (A7: keeps context hook untouched so host never folds mid-convo system patches into head)
     const h = createHarness();
@@ -2253,7 +2256,9 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     expect(view4).toContain("current turn:");
     expect(view4).toContain("4 steps");
     expect(view4).toContain("codemode (edit target file)  [write]");
-    expect(view4).toContain('{ range: ["L<start>", "leaf"] }');
+    expect(view4).toContain("Fog carries no felt signal; judge by the trail");
+    expect(view4).not.toContain("48%");
+    expect(view4).not.toContain("84%");
     // Original messages array and content must NOT be mutated; re-entry is idempotent
     expect(msgs4[msgs4.length - 1].content).toBe(origLastContent);
     expect(msgs4[msgs4.length - 1].content).toHaveLength(1);
@@ -2542,8 +2547,8 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const fogHit = evaluateMidTurnViewport(smFog.getBranch(), smFog.getEntries(), smFog.getSessionId(), 200_000, undefined);
     expect(fogHit).not.toBeNull();
     expect(fogHit!.reason).toBe("fog");
-    expect(fogHit!.text).toContain("past 48% fog line");
-    expect(fogHit!.text).toContain("fog: Branch has crossed the 48% fog line");
+    expect(fogHit!.text).toContain("(in fog zone)");
+    expect(fogHit!.text).not.toContain("48%");
 
     // Next 4 steps still in fog with tiny growth must NOT re-trigger on fog alone
     const fogBaseline = fogHit!.staged;
@@ -2559,14 +2564,14 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     const redHit = evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, undefined);
     expect(redHit).not.toBeNull();
     expect(redHit!.reason).toBe("redline");
-    expect(redHit!.text).toContain("past 84% limit");
-    expect(redHit!.text).toContain("limit: Branch is past the 84% physical context limit");
+    expect(redHit!.text).toContain("left, nearing window limit)");
+    expect(redHit!.text).not.toContain("84%");
 
     // Step 2 right after committed redline does NOT spam again
     appendStep(smRed, 2, { desc: "after redline", resultText: "ok", usage: { input: 170_000, output: 500, totalTokens: 170_500 } });
     expect(evaluateMidTurnViewport(smRed.getBranch(), smRed.getEntries(), smRed.getSessionId(), 200_000, redHit!.staged)).toBeNull();
 
-    // D. Post-graft branch without an active user entry omits { ref: "current_user" } from mid-turn hint
+    // D. Post-graft branch without an active user entry still emits the neutral terrain mirror cleanly
     const smPostGraft = createFakeSession("sess-mid-postgraft");
     smPostGraft.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\nsettled", {
       kind: "acm_graft",
@@ -2582,7 +2587,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
     }
     const pgHit = evaluateMidTurnViewport(smPostGraft.getBranch(), smPostGraft.getEntries(), smPostGraft.getSessionId(), 1_000_000, undefined);
     expect(pgHit).not.toBeNull();
-    expect(pgHit!.text).not.toContain('{ ref: "current_user" }');
-    expect(pgHit!.text).toContain('{ range: ["L<start>", "leaf"] }');
+    expect(pgHit!.text).toContain("Fog carries no felt signal; judge by the trail");
+    expect(pgHit!.text).not.toContain("current_user");
   });
 });

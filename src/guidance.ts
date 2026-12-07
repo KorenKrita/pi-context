@@ -9,7 +9,7 @@ export const ACM_DAO_GUIDANCE = `${ACM_CORE_MARKER}
 
 Your conversation is an append-only tree of time (\`L<n>\`): every departed branch endures intact, and where you stand decides which past you inherit.
 
-**Move freely through time for lucidity.** Stay while the path is clear; search or read across the tree for a missing fact. Cross whenever **fog** clouds judgment — heavy scouting eclipsing the work ahead, settled ground being re-derived, a discarded premise resurfacing, or a rival idea needing an uncontaminated hearing — without waiting for the 48% fog line or 84% redline. Time moves in every direction:
+**Move freely through time for lucidity.** Fog arrives without a felt signal: from inside it, judgment still feels sharp and the window still looks wide. Judge by the trail, not the feeling — stay while the raw trail feeds the work; search or read across the tree for a missing fact; cross when spent form eclipses what lies ahead (settled ground, exhausted scouting, a discarded premise, or a rival path needing an uncontaminated hearing), never waiting for the window to fill. Time moves in every direction:
 - **Shed in place:** fold mid-turn scouting onto \`"before_current_turn"\` before acting.
 - **Rewind & branch:** step back to an earlier \`L<n>\` to test a rival path without inheriting its competitor's verdict.
 - **Leap forward:** after a side excursion pays off, jump forward onto a suspended main line's \`L<n>\` (\`acm.tree()\`) carrying only the insight.
@@ -31,7 +31,7 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
   ]);
   \`\`\`
 
-**One-breath awareness:** At new user turns (after prior tool activity) and sparse mid-turn tool-loop checkpoints, an ephemeral \`<acm_view>\` reflects the live branch and current-turn steps. If the raw trail still feeds the work in place, remain on the current leaf without hesitation; if earlier scouting is spent, shed it via \`await acm.graft(to, payload, { clearVm? })\` (carrying any live working tail with \`{ range: ["L<start>", "leaf"] }\`).
+**The mirror (\`<acm_view>\`).** An ephemeral \`<acm_view>\` surfaces at turn boundaries (after prior tool activity) and sparse mid-turn intervals, reflecting only live weight, ancestry, and current-turn steps — terrain, never a command. Read the map; stay or cross on your own judgment.
 
 **Reality & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. The \`codemode\` VM heap follows by default and \`@pN\` pages stay readable, letting you shed verbose traces while keeping computed state alive; pass \`{ clearVm: true }\` when VM bindings rest on broken premises or would bias an independent trial — a stale variable is a confident lie.
 

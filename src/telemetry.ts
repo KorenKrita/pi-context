@@ -289,7 +289,6 @@ interface BranchMetrics {
   deltaTokens: number;
   turnsSinceBaseline: number;
   redlineEmittedSinceBoundary: boolean;
-  hasActiveUser: boolean;
   currentTurnSteps: ScaledTurnStep[];
   currentTurnFirstUsageInput: number | null;
   currentTurnPreUsageTokensScaled: number;
@@ -655,7 +654,6 @@ function collectBranchMetrics(
   const rawSegments: BranchSegment[] = [];
   let curSeg: BranchSegment | null = null;
   let lastNonCustomRole: string | null = null;
-  let hasActiveUser = false;
   let curTurnSteps: RawTurnStep[] = [];
   let openStep: RawTurnStep | null = null;
   let curTurnFirstUsageInput: number | null = null;
@@ -727,8 +725,6 @@ function collectBranchMetrics(
       curSeg === null ||
       curSeg.isBoundary ||
       line < curSeg.endLine;
-
-    if (role === "user") hasActiveUser = true;
 
     if (startsNewSegment || curSeg === null) {
       const rawText = cleanText(extractNodeText(e, index.replacements));
@@ -956,7 +952,6 @@ function collectBranchMetrics(
     deltaTokens,
     turnsSinceBaseline,
     redlineEmittedSinceBoundary,
-    hasActiveUser,
     currentTurnSteps,
     currentTurnFirstUsageInput: curTurnFirstUsageInput,
     currentTurnPreUsageTokensScaled: Math.round(curTurnPreUsageTokens * segScale),
@@ -1051,44 +1046,28 @@ export function buildTurnViewport(
 
   const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
   const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
-  const fogPct = Math.round(cfg.fogRatio * 100);
-  const redlinePct = Math.round(cfg.redlineRatio * 100);
-  const pct = Math.min(100, Math.round((m.totalTokens / contextWindow) * 100));
-
   const pastRedline = m.totalTokens >= redlineThreshold;
   const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
 
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
   const shownPrior = compactSegments(priorSegments, 5, 2);
+  const leftTokens = Math.max(0, contextWindow - m.totalTokens);
 
-  const statusTag = pastRedline
-    ? ` / ${fmtK(contextWindow)} (${pct}%, past ${redlinePct}% limit)`
+  const branchHead = pastRedline
+    ? `branch: ${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} (${fmtK(leftTokens)} left, nearing window limit)`
     : pastFog
-      ? ` (past ${fogPct}% fog line · ${fmtK(fogThreshold)})`
-      : "";
+      ? `branch: ${fmtK(m.totalTokens)} live (in fog zone)`
+      : `branch: ${fmtK(m.totalTokens)} live`;
 
   const lines = [
     `<acm_view>`,
-    `branch: ${fmtK(m.totalTokens)} live${statusTag} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef} · grafts: ${m.graftCount}`,
-    `prior ancestry:`,
+    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef} · grafts: ${m.graftCount}`,
+    `prior turns:`,
     ...shownPrior.map(formatSegmentLine),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
-    `Before acting, ask silently: which prior segments above still feed the live ask, and which are already settled form?`,
-    `- If prior trail feeds this ask (or this is a direct Q&A answerable in place) -> remain on ${leafRef}.`,
-    `- If prior segments are settled ground or spent scouting -> cross first via: await acm.graft(to, [{ text, refs? }, { ref: "current_user" }], { clearVm? }) (to = ancestor to KEEP — "root" sheds all prior segments; "L<n>" keeps through L<n> and sheds after it; use { range: ["L<start>", "leaf"] } to carry a causal slice verbatim).`,
+    `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`,
+    `</acm_view>`,
   ];
-
-  if (pastRedline) {
-    lines.push(
-      `limit: Branch is past the ${redlinePct}% physical context limit (${fmtK(redlineThreshold)}); graft settled segments now to stay within the model window.`,
-    );
-  } else if (pastFog) {
-    lines.push(
-      `fog: Branch has crossed the ${fogPct}% fog line (${fmtK(fogThreshold)}) where long-range attention degrades; unless the full raw trail is actively needed right now, graft settled segments before continuing.`,
-    );
-  }
-
-  lines.push(`</acm_view>`);
   return lines.join("\n");
 }
 
@@ -1156,16 +1135,14 @@ export function evaluateMidTurnViewport(
   else if (hitSteps) reason = "steps";
   if (!reason) return null;
 
-  const fogPct = Math.round(cfg.fogRatio * 100);
-  const redlinePct = Math.round(cfg.redlineRatio * 100);
-  const pct = Math.min(100, Math.round((m.totalTokens / contextWindow) * 100));
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
+  const leftTokens = Math.max(0, contextWindow - m.totalTokens);
 
-  const statusTag = pastRedline
-    ? ` / ${fmtK(contextWindow)} (${pct}%, past ${redlinePct}% limit)`
+  const branchHead = pastRedline
+    ? `branch: ${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} (${fmtK(leftTokens)} left, nearing window limit)`
     : pastFog
-      ? ` (past ${fogPct}% fog line · ${fmtK(fogThreshold)})`
-      : "";
+      ? `branch: ${fmtK(m.totalTokens)} live (in fog zone)`
+      : `branch: ${fmtK(m.totalTokens)} live`;
 
   const priorSegments = m.segments.slice(0, -1);
   const shownPrior = priorSegments.length > 0 ? compactSegments(priorSegments, 4, 2) : [];
@@ -1176,13 +1153,9 @@ export function evaluateMidTurnViewport(
   if (lastSeg.commits > 0) curBits.push(lastSeg.commits === 1 ? "1 commit" : `${lastSeg.commits} commits`);
   const curLabel = lastSeg.preview ? `  "${lastSeg.preview}"` : "";
 
-  const payloadExample = m.hasActiveUser
-    ? `[{ text, refs? }, { ref: "current_user" }, { range: ["L<start>", "leaf"] }]`
-    : `[{ text, refs? }, { range: ["L<start>", "leaf"] }]`;
-
   const lines = [
     `<acm_view>`,
-    `branch: ${fmtK(m.totalTokens)} live${statusTag} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef} · grafts: ${m.graftCount}`,
+    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef} · grafts: ${m.graftCount}`,
   ];
 
   if (shownPrior.length > 0) {
@@ -1192,22 +1165,7 @@ export function evaluateMidTurnViewport(
 
   lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);
   lines.push(...formatMidTurnStepLines(m.currentTurnSteps, 3, 3));
-  lines.push(`Before continuing, ask silently: has earlier scouting in this turn or prior turns already served its purpose?`);
-  lines.push(`- If the full raw trail is still needed right now -> continue on ${leafRef}.`);
-  lines.push(
-    `- If earlier scouting is spent -> shed it via: await acm.graft(to, ${payloadExample}, { clearVm? }) (use "before_current_turn" to keep prior turns, "root" to shed all, and { range: ["L<start>", "leaf"] } to carry the live working tail verbatim).`,
-  );
-
-  if (pastRedline) {
-    lines.push(
-      `limit: Branch is past the ${redlinePct}% physical context limit (${fmtK(redlineThreshold)}); graft settled segments now to stay within the model window.`,
-    );
-  } else if (pastFog) {
-    lines.push(
-      `fog: Branch has crossed the ${fogPct}% fog line (${fmtK(fogThreshold)}) where long-range attention degrades; unless the full raw trail is actively needed right now, graft settled segments before continuing.`,
-    );
-  }
-
+  lines.push(`Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`);
   lines.push(`</acm_view>`);
   const text = lines.join("\n");
 

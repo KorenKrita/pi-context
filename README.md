@@ -19,7 +19,7 @@ Exposed as standard Pi tools and mapped to `acm.*` when paired with `pi-codemode
 ## Key Properties
 
 - **Unified `L<n>` coordinates**: 1-indexed `.jsonl` line numbers for display/input, backed by durable `(sessionId, entryId, line)` persistence on disk with strict `/fork` and branch-local `context_edit(null)` enforcement.
-- **No auto-folding**: Projects ephemeral, never-persisted `<acm_view>` mirrors at new user turns (after prior tool activity) and sparse mid-turn tool-loop checkpoints (at least 4 steps apart; triggered by `min(60k, max(20k, 12% window))` net growth, 10-step fallback, or first 48% fog-line crossing, with 84% physical redline exempt from the step floor) featuring step-level current-turn breakdown.
+- **No auto-folding**: Projects ephemeral, never-persisted `<acm_view>` terrain mirrors at new user turns (after prior tool activity) and sparse mid-turn tool-loop checkpoints (at least 4 steps apart; triggered by `min(60k, max(20k, 12% window))` net growth, 10-step fallback, or first fog-zone crossing, with physical-limit proximity exempt from the step floor) featuring step-level current-turn breakdown.
 - **Thin `pi-codemode` integration**: `branch_summary.details` writes `preserveVm: !clearVm` and `handedOffPageIds`; no private event buses.
 
 ## Verification
