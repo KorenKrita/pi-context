@@ -32,6 +32,7 @@ import {
   prepareGraft,
   projectAcmContext,
   type AcmGraftDetails,
+  type GraftBlock,
   type PreparedGraft,
   type RawGraftPayload,
 } from "./graft.js";
@@ -84,6 +85,9 @@ interface HostSessionManager {
     details?: Record<string, unknown>,
     fromHook?: boolean,
   ): string;
+  appendContextEdit?(targetId: string, replacement: unknown): string;
+  appendCustomEntry?(customType: string, data?: unknown): string;
+  appendCustomMessageEntry?(customType: string, content: unknown, display?: boolean, details?: unknown): string;
 }
 
 interface PendingGraft {
@@ -842,6 +846,53 @@ function findLastNonCustomMessageIndex(messages: readonly AgentMessage[]): numbe
   return -1;
 }
 
+function resolveContextWindow(ctx: ExtensionContext): number | undefined {
+  const usageWindow = (ctx as { getContextUsage?: () => { contextWindow?: number } | undefined })
+    .getContextUsage?.()?.contextWindow;
+  if (typeof usageWindow === "number" && Number.isFinite(usageWindow) && usageWindow > 0) {
+    return usageWindow;
+  }
+  const modelWindow = (ctx as { model?: { contextWindow?: number } }).model?.contextWindow;
+  if (typeof modelWindow === "number" && Number.isFinite(modelWindow) && modelWindow > 0) {
+    return modelWindow;
+  }
+  return undefined;
+}
+
+function collectGraftExposedIds(
+  index: SessionIndex,
+  targetId: string | null,
+  blocks: readonly GraftBlock[],
+): Set<string> {
+  const exposed = new Set<string>();
+  if (targetId) {
+    exposed.add(targetId);
+    for (const entry of getPathToEntry(index.byId, targetId)) {
+      exposed.add(entry.id);
+    }
+  }
+  const visited = new Set<string>();
+  const walk = (list: readonly GraftBlock[]) => {
+    for (const block of list) {
+      const refs = block.kind === "verbatim" ? [block.ref] : block.kind === "verbatim_range" ? block.refs : [];
+      for (const ref of refs) {
+        if (ref.sessionId !== index.sessionId) continue;
+        exposed.add(ref.entryId);
+        const src = index.byId.get(ref.entryId);
+        if (src?.type === "branch_summary" && !visited.has(src.id)) {
+          const nested = src.details as Partial<AcmGraftDetails> | undefined;
+          if (nested?.kind === "acm_graft" && Array.isArray(nested.blocks)) {
+            visited.add(src.id);
+            walk(nested.blocks);
+          }
+        }
+      }
+    }
+  };
+  walk(blocks);
+  return exposed;
+}
+
 function findTrailingMidTurnToolResultIndex(messages: readonly AgentMessage[], startIdx: number): number {
   for (let i = startIdx; i >= 0; i--) {
     const msg = messages[i];
@@ -992,7 +1043,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           };
         }
         const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), activeBranch);
-        const contextWindow = (ctx as { model?: { contextWindow?: number } }).model?.contextWindow;
+        const contextWindow = resolveContextWindow(ctx);
         const prep = prepareGraft(index, activeBranch, params.to, params.payload as RawGraftPayload, contextWindow, {
           activeBatchEntryId: batch.entryId,
         });
@@ -1166,14 +1217,46 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
       const pending = pendingGrafts.get(sm as object);
       let graftCommitted = false;
+      let consumedBoundaryDrafts = false;
       if (pending) {
         pendingGrafts.delete(sm as object);
         const anyError = event.toolResults.some((r) => r.isError);
         if (event.outcome === "completed" && !aborted && !anyError && event.messageEntryId === pending.batchEntryId) {
-          const entries = sm.getEntries();
-          const activeBranch = sm.getBranch();
-          const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
-          if (!pending.prepared.targetId || !index.hiddenIds.has(pending.prepared.targetId)) {
+          let entries = sm.getEntries();
+          let activeBranch = sm.getBranch();
+          let index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+          const boundaryDrafts = Array.isArray(event.entries) ? event.entries : [];
+          let boundaryBlocksGraft = false;
+          if (boundaryDrafts.length > 0) {
+            const exposedIds = collectGraftExposedIds(index, pending.prepared.targetId, pending.prepared.blocks);
+            const canFlushAll = boundaryDrafts.every((d) => {
+              if (d.type === "context_edit") {
+                if (typeof d.targetId === "string" && exposedIds.has(d.targetId)) return false;
+                return typeof sm.appendContextEdit === "function";
+              }
+              if (d.type === "custom") return typeof sm.appendCustomEntry === "function";
+              if (d.type === "custom_message") return typeof sm.appendCustomMessageEntry === "function";
+              return false;
+            });
+            if (!canFlushAll) {
+              boundaryBlocksGraft = true;
+            } else {
+              for (const d of boundaryDrafts) {
+                if (d.type === "context_edit") {
+                  sm.appendContextEdit!(d.targetId, d.replacement ?? null);
+                } else if (d.type === "custom") {
+                  sm.appendCustomEntry!(d.customType, d.data);
+                } else if (d.type === "custom_message") {
+                  sm.appendCustomMessageEntry!(d.customType, d.content, Boolean(d.display), d.details);
+                }
+              }
+              consumedBoundaryDrafts = true;
+              entries = sm.getEntries();
+              activeBranch = sm.getBranch();
+              index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+            }
+          }
+          if (!boundaryBlocksGraft && (!pending.prepared.targetId || !index.hiddenIds.has(pending.prepared.targetId))) {
             const safeOriginEntry = findNearestSafeEntry(index.byId, sm.getLeafId(), index.hiddenIds);
             const origin = safeOriginEntry ? makeDurableRef(index, safeOriginEntry.id) : null;
             const handedOffPageIds = collectDepartedPageIds(index, activeBranch, pending.prepared.targetId);
@@ -1198,7 +1281,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           }
         }
       }
-      if (graftCommitted) return undefined;
+      if (graftCommitted) return consumedBoundaryDrafts ? { entries: [] } : undefined;
 
       if (disableTelemetry || !stagedRecord || event.outcome !== "completed" || aborted) return undefined;
 

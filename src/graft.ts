@@ -375,7 +375,10 @@ export function prepareGraft(
           };
         }
 
-        const slice = endPath.slice(startIdx).filter((e) => isEligibleRangeEntry(e, index));
+        const endIndex = buildSessionIndex(index.entries, index.sessionId, endPath);
+        const slice = endPath
+          .slice(startIdx)
+          .filter((e) => isEligibleRangeEntry(e, index) && !endIndex.hiddenIds.has(e.id));
         if (slice.length === 0) {
           const sLine = index.lineById.get(startRes.entryId);
           const eLine = index.lineById.get(endRes.entryId);
@@ -446,7 +449,7 @@ export function prepareGraft(
 
   // Budget pre-check: ensure system/tools overhead + calibrated target ancestry + expanded graft payload fits safe input budget
   const targetPath = getPathToEntry(index.byId, targetId);
-  const targetIndex = targetPath.length > 0 ? buildSessionIndex(index.entries, index.sessionId, targetPath) : index;
+  const targetIndex = buildSessionIndex(index.entries, index.sessionId, targetPath);
   const targetAncestry = sliceEffectiveBranch(targetPath);
   let targetRawTokens = 0;
   for (const e of targetAncestry) {
@@ -454,26 +457,19 @@ export function prepareGraft(
     if (isExcludedBashExecution(e)) continue;
     targetRawTokens += estimateEntryTokens(e, targetIndex);
   }
-  let payloadRawTokens = 80; // framing overhead
-  for (const b of blocks) {
-    if (b.kind === "synthesis") {
-      payloadRawTokens += estimateTextTokens(b.text) + 16;
-    } else if (b.kind === "verbatim") {
-      const entry = index.byId.get(b.ref.entryId);
-      if (entry) {
-        payloadRawTokens += estimateEntryTokens(entry, index);
-      }
-      payloadRawTokens += 24;
-    } else {
-      for (const ref of b.refs) {
-        const entry = index.byId.get(ref.entryId);
-        if (entry) {
-          payloadRawTokens += estimateEntryTokens(entry, index);
-        }
-        payloadRawTokens += 24;
-      }
-    }
-  }
+  const projectedPayload = buildProjectedContent(
+    {
+      kind: "acm_graft",
+      version: 1,
+      preserveVm: true,
+      target: targetDisplay,
+      targetId,
+      origin: null,
+      blocks,
+    },
+    targetIndex,
+  );
+  const payloadRawTokens = estimateProjectedContentTokens(projectedPayload);
   const cal = computeBranchCalibration(index, activeBranch);
   const targetTokens = Math.round(targetRawTokens * cal.liveScale);
   const payloadTokens = Math.round(payloadRawTokens * cal.liveScale);
@@ -571,6 +567,18 @@ export function formatPlainGraftSummary(
  * that concatenate adjacent text parts without delimiters (e.g. Gemini) never glue
  * logical graft blocks together, while strictly preserving every ImageContent boundary.
  */
+function estimateProjectedContentTokens(parts: readonly (TextContent | ImageContent)[]): number {
+  let total = 0;
+  for (const part of parts) {
+    if (part.type === "text") {
+      total += estimateTextTokens(part.text);
+    } else {
+      total += 1600;
+    }
+  }
+  return total;
+}
+
 function coalesceAdjacentTextBlocks(
   blocks: readonly (TextContent | ImageContent)[],
 ): Array<TextContent | ImageContent> {
@@ -612,7 +620,11 @@ function appendProjectedVerbatimRef(
     if (nested?.kind === "acm_graft" && Array.isArray(nested.blocks)) {
       if (!visited.has(entry.id)) {
         visited.add(entry.id);
-        appendProjectedBlocks(nested.blocks, index, content, visited);
+        try {
+          appendProjectedBlocks(nested.blocks, index, content, visited);
+        } finally {
+          visited.delete(entry.id);
+        }
       }
       return;
     }

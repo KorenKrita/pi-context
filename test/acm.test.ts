@@ -2830,4 +2830,89 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const origTree = (await callTool("acm_tree", {}, { sessionManager: smOrig })).structuredContent;
     expect(origTree.branches.find((b: any) => b.active).lastGraftOrigin).toBe(`L${origLine}`);
   });
+
+  test("20. Panoramic audit (graft/projection/turn_end): preserves turn_end redaction drafts, enforces source-path range redaction, and budgets payload under target view", async () => {
+    const h = createHarness();
+    const callTool = (name: string, params: Record<string, unknown>, ctx: any) =>
+      h.tools.get(name)!.execute(`tc-${name}`, params, undefined, undefined, ctx);
+
+    // A. Same-turn context_edit(null) hiding an exposed graft ref cancels graft so host keeps redaction
+    const smTurn = createFakeSession("sess-p2-turn");
+    const uSecret = smTurn.append({ type: "message", message: { role: "user", content: "SECRET_TOKEN_XYZ" } } as any);
+    const aCall = smTurn.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g1", name: "acm_graft", arguments: {} }] },
+    } as any);
+    const rCall = await h.tools.get("acm_graft")!.execute(
+      "tc-g1",
+      { to: "root", payload: [{ ref: "current_user" }] },
+      undefined,
+      undefined,
+      { sessionManager: smTurn },
+    );
+    expect(rCall.isError).toBeUndefined();
+    const entriesBefore = smTurn.getEntries().length;
+    const turnRes = await h.emit(
+      "turn_end",
+      {
+        outcome: "completed",
+        messageEntryId: aCall.id,
+        toolResults: [{ isError: false }],
+        entries: [{ type: "context_edit", targetId: uSecret.id, replacement: null }],
+      },
+      { sessionManager: smTurn },
+    );
+    expect(turnRes).toBeUndefined();
+    expect(smTurn.getEntries().length).toBe(entriesBefore);
+
+    // B. Cross-sibling verbatim_range filters out entries redacted on the source (end) branch
+    const smArch = createFakeSession("sess-p2-arch");
+    const shared1 = smArch.append({ type: "message", message: { role: "user", content: "shared start" } } as any);
+    const shared2 = smArch.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "shared secret" }] } } as any);
+    smArch.append({ type: "context_edit", targetId: shared2.id, replacement: null } as any);
+    const branchAEnd = smArch.append({ type: "message", message: { role: "user", content: "branch A end" } } as any);
+    // Switch to sibling branch B forked from shared2 (does NOT inherit branch A's context_edit)
+    smArch.leafId = shared2.id;
+    smArch.append({ type: "message", message: { role: "user", content: "branch B ask" } } as any);
+    const bAsst = smArch.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g2", name: "acm_graft", arguments: {} }] },
+    } as any);
+    const sLine = `L${smArch.getEntries().findIndex((e) => e.id === shared1.id) + 2}`;
+    const eLine = `L${smArch.getEntries().findIndex((e) => e.id === branchAEnd.id) + 2}`;
+    const idxB = buildSessionIndex(smArch.getEntries(), smArch.getSessionId(), smArch.getBranch());
+    const prepArch = prepareGraft(idxB, smArch.getBranch(), "root", [{ range: [sLine, eLine] }], undefined, {
+      activeBatchEntryId: bAsst.id,
+    });
+    expect(prepArch.ok).toBe(true);
+    if (prepArch.ok) {
+      const blk = prepArch.prepared.blocks[0];
+      expect(blk?.kind).toBe("verbatim_range");
+      if (blk?.kind === "verbatim_range") {
+        expect(blk.refs.some((r) => r.entryId === shared2.id)).toBe(false);
+        expect(blk.refs.some((r) => r.entryId === shared1.id)).toBe(true);
+        expect(blk.refs.some((r) => r.entryId === branchAEnd.id)).toBe(true);
+      }
+    }
+
+    // C. Payload budget evaluates under targetIndex: node shortened by departure-branch edit restores full size at earlier target
+    const smBud = createFakeSession("sess-p2-bud");
+    const bigNode = smBud.append({ type: "message", message: { role: "user", content: "H".repeat(40_000) } } as any);
+    smBud.append({ type: "context_edit", targetId: bigNode.id, replacement: "short" } as any);
+    const budAsst = smBud.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g3", name: "acm_graft", arguments: {} }] },
+    } as any);
+    const bigLine = `L${smBud.getEntries().findIndex((e) => e.id === bigNode.id) + 2}`;
+    const budRes = await h.tools.get("acm_graft")!.execute(
+      "tc-g3",
+      { to: "root", payload: [{ ref: bigLine }] },
+      undefined,
+      undefined,
+      { sessionManager: smBud, model: { contextWindow: 8_000 } },
+    );
+    expect(budRes.isError).toBe(true);
+    expect(budRes.details.code).toBe("BUDGET_EXCEEDED");
+    expect(budAsst.id).toBeTruthy();
+  });
 });
