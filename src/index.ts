@@ -401,7 +401,6 @@ function buildPathPayload(
   params: Static<typeof PathParams>,
 ) {
   let rawPath: readonly SessionEntry[] = activeBranch;
-  let pathIndex: SessionIndex = index;
   if (params.from) {
     const fromLine = parseLineRef(params.from);
     if (fromLine === null) {
@@ -412,7 +411,6 @@ function buildPathPayload(
       return { error: `Node ${formatLine(fromLine)} not found or redacted.` };
     }
     rawPath = getPathToEntry(index.byId, fromId);
-    pathIndex = buildSessionIndex(index.entries, index.sessionId, rawPath);
   }
 
   const targetPath = sliceEffectiveBranch(rawPath);
@@ -422,9 +420,8 @@ function buildPathPayload(
     if (params.role && params.role !== "all") {
       return { error: 'Parameter "role" is only supported with view="nodes" (omit role or use view="nodes").' };
     }
-    return buildTurnsPathPayload(pathIndex, targetPath, leafEntry, params, includeText);
+    return buildTurnsPathPayload(index, targetPath, leafEntry, params, includeText);
   }
-  index = pathIndex;
 
   const roleFilter = params.role ?? "all";
   const allItems: Array<Record<string, unknown>> = [];
@@ -848,8 +845,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
   return function registerAcmExtension(pi: ExtensionAPI): void {
     const pendingGrafts = new WeakMap<object, PendingGraft>();
-  const midTurnBaselines = new WeakMap<object, Map<string, MidTurnBaseline>>();
-  const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
+    const midTurnBaselines = new WeakMap<object, Map<string, MidTurnBaseline>>();
+    const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
+    const runPromptOptions = new WeakMap<object, { forceSystemPrompt?: string }>();
 
     pi.registerTool({
       name: "acm_tree",
@@ -1022,7 +1020,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       },
     });
 
-    pi.on("before_agent_start", (event) => {
+    pi.on("before_agent_start", (event, ctx) => {
+      const sm = (ctx as { sessionManager?: object } | undefined)?.sessionManager;
+      if (sm) runPromptOptions.set(sm, event.systemPromptOptions);
       if (event.systemPromptOptions.forceSystemPrompt !== undefined) {
         if (event.systemPromptOptions.forceSystemPrompt.includes(ACM_DAO_GUIDANCE)) return undefined;
         return { systemPrompt: `${event.systemPromptOptions.forceSystemPrompt}\n\n${ACM_DAO_GUIDANCE}` };
@@ -1083,7 +1083,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const viewText = buildTurnViewport(branch, allEntries, sessionId, contextWindow, telemetryCfg);
         if (!viewText) return undefined;
 
-        if (model?.compat?.supportsMidConvoSystemMessages === true) {
+        const isForcedSystemPrompt = runPromptOptions.get(sm as object)?.forceSystemPrompt !== undefined;
+        if (model?.compat?.supportsMidConvoSystemMessages === true && !isForcedSystemPrompt) {
           const injected = {
             role: "system",
             content: viewText,
@@ -1245,6 +1246,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       pendingGrafts.delete(key);
       stagedMidViews.delete(key);
       midTurnBaselines.delete(key);
+      runPromptOptions.delete(key);
     };
     pi.on("agent_end", clearPending);
     pi.on("session_start", clearPending);

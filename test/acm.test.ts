@@ -1244,6 +1244,49 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // acm_path({ from }) refuses redacted node; turns + non-all role errors clearly
     const badFrom = await pi.tools.get("acm_path")!.execute("tc-bf", { from: "L2", includeText: true }, undefined, undefined, ctx);
     expect(badFrom.isError).toBe(true);
+
+    // A27 regression: acm_path({ from }) pointing to a visible archived ancestor before a later context_edit(null)
+    // must still hide redacted nodes (both nodes and turns views).
+    const smHist = SessionManager.inMemory("/tmp");
+    const secretU = smHist.appendMessage({ role: "user", content: "SECRET_HISTORICAL_A27", timestamp: 1 });
+    const midA = smHist.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "mid reply" }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop",
+      timestamp: 2,
+    });
+    const histTipLine = `L${buildSessionIndex(smHist.getEntries(), smHist.getSessionId(), smHist.getBranch()).lineById.get(midA)}`;
+    smHist.appendContextEdit(secretU, null);
+    const pHistNodes = await pi.tools.get("acm_path")!.execute("tc-a27n", { from: histTipLine, includeText: true }, undefined, undefined, { sessionManager: smHist });
+    expect(JSON.stringify(pHistNodes.structuredContent)).not.toContain("SECRET_HISTORICAL_A27");
+    const pHistTurns = await pi.tools.get("acm_path")!.execute("tc-a27t", { from: histTipLine, view: "turns", includeText: true }, undefined, undefined, { sessionManager: smHist });
+    expect(JSON.stringify(pHistTurns.structuredContent)).not.toContain("SECRET_HISTORICAL_A27");
+
+    // A31 regression: prepareGraft targeting an anchor prior to a branch-local context_edit(null)
+    // must account for the restored ancestor tokens under the target branch's effective visibility.
+    const smBud = SessionManager.inMemory("/tmp");
+    const hugeU = smBud.appendMessage({ role: "user", content: "H".repeat(160_000), timestamp: 1 }); // ~40k tokens
+    const beforeEditLeaf = smBud.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "ack" }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 45_000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 45_050, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop",
+      timestamp: 2,
+    });
+    smBud.appendContextEdit(hugeU, null); // hides hugeU only after beforeEditLeaf
+    smBud.appendMessage({ role: "user", content: "P".repeat(40_000), timestamp: 3 }); // ~10k payload
+    const budIdx = buildSessionIndex(smBud.getEntries(), smBud.getSessionId(), smBud.getBranch());
+    const anchorRef = `L${budIdx.lineById.get(beforeEditLeaf)}`;
+    const budPrep = prepareGraft(budIdx, smBud.getBranch(), anchorRef, [{ ref: "current_user" }], 50_000);
+    expect(budPrep.ok).toBe(false);
+    if (!budPrep.ok) expect(budPrep.code).toBe("BUDGET_EXCEEDED");
     const badRole = await pi.tools.get("acm_path")!.execute("tc-br", { view: "turns", role: "user" }, undefined, undefined, ctx);
     expect(badRole.isError).toBe(true);
 
@@ -1669,6 +1712,37 @@ describe("pi-context (ACM time-tree primitives)", () => {
       { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
     );
     expect(toolRes).toBeUndefined();
+
+    // 5b. A9 regression: under forced system prompt (set before or after ACM's before_agent_start),
+    //     user-turn <acm_view> falls back to cloning the user message so forced prompt projection never drops it.
+    const hForced = createHarness();
+    const forcedOpts: { forceSystemPrompt?: string; sections: Record<string, string> } = { sections: {} };
+    await hForced.emit("before_agent_start", { systemPrompt: "base", systemPromptOptions: forcedOpts }, { sessionManager: sm });
+    // Even if a later before_agent_start extension sets forceSystemPrompt on the shared options object:
+    forcedOpts.forceSystemPrompt = "Forced system prompt.";
+    const forcedRes = await hForced.emit(
+      "context_with_system",
+      {
+        messages: [
+          { role: "system", content: "base" },
+          { role: "user", content: [{ type: "text", text: "follow up" }, { type: "image", data: "IMG", mimeType: "image/png" }] },
+        ],
+      },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
+    );
+    expect(forcedRes?.messages).toHaveLength(2);
+    expect((forcedRes.messages[1] as { role: string }).role).toBe("user");
+    expect(JSON.stringify(forcedRes.messages[1])).toContain("<acm_view>");
+    expect(JSON.stringify(forcedRes.messages[1])).toContain("IMG");
+    // Clearing on agent_end restores mid-convo system route on subsequent non-forced runs
+    await hForced.emit("agent_end", { messages: [] }, { sessionManager: sm });
+    const afterEndRes = await hForced.emit(
+      "context_with_system",
+      { messages: [{ role: "system", content: "base" }, { role: "user", content: "next" }] },
+      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
+    );
+    expect(afterEndRes?.messages).toHaveLength(3);
+    expect((afterEndRes.messages[2] as { role: string }).role).toBe("system");
 
     // 6. disableTelemetry keeps context_with_system a no-op and preserves mid-convo system patches
     const hDisabled = createHarness({ disableTelemetry: true });

@@ -445,12 +445,14 @@ export function prepareGraft(
   }
 
   // Budget pre-check: ensure system/tools overhead + calibrated target ancestry + expanded graft payload fits safe input budget
-  const targetAncestry = sliceEffectiveBranch(getPathToEntry(index.byId, targetId));
+  const targetPath = getPathToEntry(index.byId, targetId);
+  const targetIndex = targetPath.length > 0 ? buildSessionIndex(index.entries, index.sessionId, targetPath) : index;
+  const targetAncestry = sliceEffectiveBranch(targetPath);
   let targetRawTokens = 0;
   for (const e of targetAncestry) {
-    if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
+    if (targetIndex.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
     if (isExcludedBashExecution(e)) continue;
-    targetRawTokens += estimateEntryTokens(e, index);
+    targetRawTokens += estimateEntryTokens(e, targetIndex);
   }
   let payloadRawTokens = 80; // framing overhead
   for (const b of blocks) {
