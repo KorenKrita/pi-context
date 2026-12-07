@@ -125,7 +125,7 @@ function createHarness(opts?: Parameters<typeof createAcmExtension>[0]) {
   };
 }
 
-describe("pi-context (ACM v2 time-tree primitives)", () => {
+describe("pi-context (ACM time-tree primitives)", () => {
   test("1. L<n> coordinates map 1-indexed JSONL lines, root preserves setup entries, and unsafe toolCall targets are rejected", () => {
     const sm = createFakeSession("sess-coords");
     const setupModel = sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
@@ -1041,7 +1041,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       origin: null,
       blocks: [{ kind: "verbatim" as const, ref: { sessionId: smInd.getSessionId(), entryId: indUser, line: 2 } }],
     };
-    const sumId = smInd.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\n...", sumDetails as unknown as Record<string, unknown>, true);
+    const sumId = smInd.branchWithSummary(null, "<!-- ACM-GRAFT -->\n...", sumDetails as unknown as Record<string, unknown>, true);
     const sumEntry = smInd.getEntry(sumId)!;
     const projected = projectAcmContext(
       [{ role: "branchSummary", summary: (sumEntry as { summary: string }).summary, fromId: (sumEntry as { fromId: string }).fromId, timestamp: new Date(sumEntry.timestamp).getTime() }],
@@ -1136,7 +1136,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       origin: { sessionId: sm.getSessionId(), entryId: a1, line: 3 },
       blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: u1, line: 2 } }],
     };
-    const g1Id = sm.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\n[verbatim L2 · user]", g1Details as unknown as Record<string, unknown>, true);
+    const g1Id = sm.branchWithSummary(null, "<!-- ACM-GRAFT -->\n[verbatim L2 · user]", g1Details as unknown as Record<string, unknown>, true);
 
     // Graft 2 referencing Graft 1 verbatim should expand underlying u1 text (not stub)
     const g2Details: AcmGraftDetails = {
@@ -1148,7 +1148,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
       origin: null,
       blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: g1Id, line: 4 } }],
     };
-    const g2Id = sm.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\n[verbatim L4 · summary]", g2Details as unknown as Record<string, unknown>, true);
+    const g2Id = sm.branchWithSummary(null, "<!-- ACM-GRAFT -->\n[verbatim L4 · summary]", g2Details as unknown as Record<string, unknown>, true);
     const g2Entry = sm.getEntry(g2Id)!;
     const nestedProj = projectAcmContext(
       [{ role: "branchSummary", summary: (g2Entry as { summary: string }).summary, fromId: (g2Entry as { fromId: string }).fromId, timestamp: new Date(g2Entry.timestamp).getTime() }],
@@ -2581,7 +2581,7 @@ describe("pi-context (ACM v2 time-tree primitives)", () => {
 
     // D. Post-graft branch without an active user entry still emits the neutral terrain mirror cleanly
     const smPostGraft = createFakeSession("sess-mid-postgraft");
-    smPostGraft.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\nsettled", {
+    smPostGraft.branchWithSummary(null, "<!-- ACM-GRAFT -->\nsettled", {
       kind: "acm_graft",
       version: 1,
       preserveVm: true,

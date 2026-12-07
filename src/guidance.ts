@@ -1,5 +1,5 @@
-export const ACM_CORE_MARKER = "<!-- PI-CONTEXT:ACM-CORE:v2 -->";
-export const ACM_GRAFT_MARKER = "<!-- ACM-GRAFT:v1 -->";
+export const ACM_CORE_MARKER = "<!-- PI-CONTEXT:ACM-CORE -->";
+export const ACM_GRAFT_MARKER = "<!-- ACM-GRAFT -->";
 
 export const ACM_DAO_GUIDANCE = `${ACM_CORE_MARKER}
 ## The Tree of Time

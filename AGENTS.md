@@ -1,8 +1,8 @@
-# AGENTS.md — pi-context (ACM v2)
+# AGENTS.md — pi-context (ACM)
 
 ## 概述
 
-**pi-context** 是 Pi 的 Agentic Context Management（ACM v2）时间树扩展。会话被建模为只追加的因果树，每次穿越（graft）仅重构对话上下文，不回滚文件、进程或外部状态。
+**pi-context** 是 Pi 的 Agentic Context Management（ACM）时间树扩展。会话被建模为只追加的因果树，每次穿越（graft）仅重构对话上下文，不回滚文件、进程或外部状态。
 
 - TypeScript ESM，source-first：Pi 直接加载 `src/*.ts`。
 - 暴露 5 个底层原语工具，经 `pi-codemode` 的薄声明式 `toolAdapters` 映射为 `acm.*` 命名空间。

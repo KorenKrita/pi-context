@@ -1,6 +1,6 @@
-# pi-context (ACM v2)
+# pi-context (ACM)
 
-Agentic Context Management (ACM v2) time-tree extension for [Pi](https://github.com/badlogic/pi-mono).
+Agentic Context Management (ACM) time-tree extension for [Pi](https://github.com/badlogic/pi-mono).
 
 Treats a conversation as an append-only tree of time rather than a linear log. Every departed trail remains intact in the session `.jsonl` file; crossing reshapes conversation memory only and never rolls back files, processes, or external state.
 

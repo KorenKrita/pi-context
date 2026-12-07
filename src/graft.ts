@@ -747,7 +747,10 @@ export function projectAcmContext(
   const index = buildSessionIndex(allEntries, sessionId, branch);
   const out: AgentMessage[] = [];
   for (const msg of messages) {
-    if (msg.role === "branchSummary" && msg.summary.startsWith(ACM_GRAFT_MARKER)) {
+    if (
+      msg.role === "branchSummary" &&
+      (msg.summary.startsWith(ACM_GRAFT_MARKER) || msg.summary.startsWith("<!-- ACM-GRAFT:v1 -->"))
+    ) {
       const details = graftByKey.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
       if (details) {
         out.push({
