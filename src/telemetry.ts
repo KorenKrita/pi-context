@@ -359,6 +359,10 @@ function isGitCommitCommand(cmd: string): boolean {
       if (tok !== "commit") return false;
       for (let j = i + 1; j < tokens.length; j++) {
         if (tokens[j] === "--") break;
+        if (tokens[j] === "-m" || tokens[j] === "--message") {
+          j++;
+          continue;
+        }
         if (tokens[j] === "--dry-run") return false;
       }
       return true;

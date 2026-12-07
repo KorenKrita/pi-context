@@ -455,6 +455,13 @@ export function prepareGraft(
   for (const e of targetAncestry) {
     if (targetIndex.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
     if (isExcludedBashExecution(e)) continue;
+    if (e.type === "branch_summary") {
+      const d = e.details as Partial<AcmGraftDetails> | undefined;
+      if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+        targetRawTokens += estimateContentBlocksTokens(buildProjectedContent(d as AcmGraftDetails, targetIndex));
+        continue;
+      }
+    }
     targetRawTokens += estimateEntryTokens(e, targetIndex);
   }
   const projectedPayload = buildProjectedContent(

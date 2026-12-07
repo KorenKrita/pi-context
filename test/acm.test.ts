@@ -3133,4 +3133,60 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const trLine = `L${sm.getEntries().findIndex((e) => e.id === graftTr.id) + 2}`;
     expect(activeBranchInfo.lastGraftOrigin).toBe(trLine);
   });
+
+  test("23. Round-2 A12: ancestor acm_graft summary is priced by projected content (not raw unprojected toolCall args)", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-r2-a12");
+    sm.append({ type: "message", message: { role: "user", content: "write long file" } } as any);
+    const writeAsst = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "tc-w1",
+            name: "codemode",
+            arguments: { description: "write spec", code: "x".repeat(40_000) },
+          },
+        ],
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-w1", toolName: "codemode", content: [{ type: "text", text: "wrote file" }] },
+    } as any);
+    // Graft carrying writeAsst into a new branch: projection only includes "[toolCall: codemode (write spec)]", NOT the 40k code arg.
+    const priorGraftId = sm.branchWithSummary(
+      null,
+      "prior graft",
+      {
+        kind: "acm_graft",
+        version: 1,
+        preserveVm: true,
+        target: "root",
+        targetId: null,
+        origin: null,
+        blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: writeAsst.id, line: 3 } }],
+      },
+      true,
+    );
+    const followSpec = sm.append({ type: "message", message: { role: "user", content: "follow-on spec" } } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g-a12", name: "acm_graft", arguments: {} }] },
+    } as any);
+    const priorGraftLine = `L${sm.getEntries().findIndex((e) => e.id === priorGraftId) + 2}`;
+    const specLine = `L${sm.getEntries().findIndex((e) => e.id === followSpec.id) + 2}`;
+    // Under a 6k window (92% = 5520), charging the unprojected 40k (~10k tokens) toolCall arg would reject with BUDGET_EXCEEDED;
+    // pricing by projected content (~100 tokens) allows the follow-on graft cleanly.
+    const res = await h.tools.get("acm_graft")!.execute(
+      "tc-g-a12",
+      { to: priorGraftLine, payload: [{ ref: specLine }] },
+      undefined,
+      undefined,
+      { sessionManager: sm, model: { contextWindow: 6_000 } },
+    );
+    expect(res.isError).toBeUndefined();
+  });
 });
