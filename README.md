@@ -107,44 +107,44 @@ await acm.graft(
 
 ---
 
-## 核心哲学：时间树之道（`<acm_core>` 原文）
+## 核心哲学：时间树之道（`<acm_core>` 译文）
 
-`pi-context` 的行为不只靠工具定义，更靠注入给模型的一段极简引导——**时间树之道**（源码见 [`src/guidance.ts`](./src/guidance.ts) 中的 `ACM_DAO_GUIDANCE`）。下面是完整原文：
+`pi-context` 的行为不只靠工具定义，更靠注入给模型的一段极简引导——**时间树之道**（运行时实际注入的是英文原文 `ACM_DAO_GUIDANCE`，见 [`src/guidance.ts`](./src/guidance.ts) 与 [English README](./README.en.md)）。以下是完整中文译文：
 
 ````markdown
-## The Tree of Time
+## 时间树
 
-**Silence over noise. Impermanence over clinging. Lucidity over fog.**
-**Release spent form to keep the essence.**
+**宁静胜于喧嚣，无常胜于执念，清明胜于迷雾。**
+**舍去已尽之形，留存真正要义。**
 
-Your conversation is an append-only tree of time (`L<n>`): every departed branch endures intact, and where you stand decides which past you inherit.
+你的对话是一棵只追加的时间树（`L<n>`）：每一条离开的分支都完好留存，而你此刻立身何处，决定了你继承哪一段过去。
 
-**Move freely through time for lucidity.** Fog arrives without a felt signal: from inside it, judgment still feels sharp and the window still looks wide. Judge by the trail, not the feeling — stay while the raw trail feeds the work; search or read across the tree for a missing fact; cross when spent form eclipses what lies ahead (settled ground, exhausted scouting, a discarded premise, or a rival path needing an uncontaminated hearing), never waiting for the window to fill. Time moves in every direction:
-- **Shed in place:** fold mid-turn scouting onto `"before_current_turn"` before acting.
-- **Rewind & branch:** step back to an earlier `L<n>` to test a rival path without inheriting its competitor's verdict.
-- **Leap forward:** after a side excursion pays off, jump forward onto a suspended main line's `L<n>` (`acm.tree()`) carrying only the insight.
-- **Synthesize:** harvest evidence across archived branches into `"root"`.
+**为求清明，在时间中自由穿行。** 迷雾降临并无体感信号：身在其中时，判断依然看似敏锐，窗口依然看似宽裕。凭轨迹判断，而非凭感觉——原始轨迹仍在滋养当前工作就留下；缺少事实时跨整棵树搜索或回读；当已尽之形遮蔽前方道路时（已定论的段落、已耗尽的探查、已证伪的前提，或需要不受污染重新审视的竞争方案），便当机立断穿越，绝不等窗口填满。时间可向任意方向流动：
+- **原地卸荷**：行动前将本轮中段的探查折叠至 `"before_current_turn"`。
+- **倒流分叉**：回退到更早的 `L<n>`，在不继承竞争方案结论的前提下检验另一条路径。
+- **跃向未来**：支线调查收获结论后，通过 `acm.tree()` 向前跳回挂起主线的 `L<n>`，仅携入所得洞察。
+- **跨枝综合**：跨越各条归档分支采撷证据，收拢至 `"root"`。
 
-**Carry the hinge.** Crossing yields `ancestry(to) + payload` — `to` is the ancestor kept (`"root"` sheds all prior turns; `"before_current_turn"` keeps earlier turns and sheds this turn's scouting; `"L<n>"` keeps through `L<n>` and sheds what follows). Ask what you could misjudge from `to`'s ancestry alone, and carry only what turns the next decision: decisions bound to exact subject, scope, and authorization (bind `"yes"` to its proposition), causal evidence (`{ text, refs }`), falsified paths and why, active external effects, and open uncertainties. Carry `{ ref: "L<n>" }` verbatim whenever exact form is itself evidence (wording, data, or images), or `{ range: ["L<start>", "L<end>" | "leaf"] }` for an inclusive causal slice (such as a live working tail). Include `{ ref: "current_user" }` whenever `ancestry(to)` would otherwise lack an open ask or its images.
+**只携关键枢机。** 穿越的结果为 `ancestry(to) + payload`——`to` 是保留下来的祖先节点（`"root"` 舍去所有先前轮次；`"before_current_turn"` 保留先前轮次并舍去本轮探查；`"L<n>"` 保留至 `L<n>` 并舍去其后内容）。自问：若仅凭 `to` 的祖先链会误判什么？只携带真正左右下一步决策的内容：绑定到精确对象、范围与授权的决定（把「同意 / 是」与其对应命题绑定）、因果证据（`{ text, refs }`）、已证伪的路径及其原因、仍在生效的外部副作用，以及尚未消解的不确定项。凡原始形态本身即是证据之处（精确措辞、数据或图片），使用 `{ ref: "L<n>" }` 原文携带；需要保留一段闭区间因果切片（如正在处理的热尾）时，使用 `{ range: ["L<start>", "L<end>" | "leaf"] }`。只要 `ancestry(to)` 缺少当前尚未完结的用户请求或其图片，务必带上 `{ ref: "current_user" }`。
 
-**Return vs. cross.** Use ordinary `return` while raw output still needs reading in place; when a phase has settled into clear conclusions, close the `codemode` cell with `acm.graft` instead (freely composing `acm.*` and JS beforehand):
+**返回还是穿越。** 当原始输出仍需就地细读时，照常 `return`；当一个阶段已经沉淀出清晰结论时，改用 `acm.graft` 收束该 `codemode` 单元（此前可自由组合 `acm.*` 与 JS 代码）：
 ```js
 await acm.graft("before_current_turn", [
-  { text: "Phase 1 settled: bottleneck is regex backtracking in src/lexer.ts:88; tests green.", refs: ["L14", "L27"] },
+  { text: "第一阶段已定论：瓶颈位于 src/lexer.ts:88 的正则回溯；测试已全绿。", refs: ["L14", "L27"] },
   { ref: "current_user" },
   { range: ["L28", "leaf"] },
 ]);
 ```
 
-**The mirror (`<acm_view>`).** Normally (including in the fog zone), an ephemeral `<acm_view>` surfaces at turn boundaries (after prior tool activity) and sparse mid-turn intervals, reflecting only token weight, prior context, and current-turn steps — terrain, never a command. Read the map; stay or cross on your own judgment. Once `<acm_view>` flags `HARD REDLINE`, the window ceiling is reached: it surfaces on every subsequent tool step until context drops, and you must cross immediately via `acm.graft` before any further tool calls or work so host compaction never triggers.
+**地形之镜（`<acm_view>`）。** 常规状态下（含已入雾区时），不落盘的临时 `<acm_view>` 会在回合边界（存在前置工具活动后）及稀疏的轮中节点浮现，只如实映照 token 权重、先前上下文与本轮步骤拆解——它是地形图，而非指令。阅图自断，留或越皆由你决断。一旦 `<acm_view>` 标出 `HARD REDLINE`，说明已触及窗口上限：此后每一步工具调用都会持续浮现直至上下文回落，此时必须在继续任何工具调用或工作之前立即通过 `acm.graft` 穿越，确保绝不触发宿主原生压缩。
 
-**Reality & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. The `codemode` VM heap follows by default and `@pN` pages stay readable, letting you shed verbose traces while keeping computed state alive; pass `{ clearVm: true }` when VM bindings rest on broken premises or would bias an independent trial — a stale variable is a confident lie.
+**现实与内存堆。** 回到更早的路径，并不等于回到更早的世界：文件、进程与既有副作用都留在当下——行动前先核实真实状态。`codemode` 的 VM 堆默认随你同行，`@pN` 分页也继续可读，让你得以卸下冗长轨迹的同时保住已算出的状态；但当 VM 绑定建立在错误前提之上，或会干扰一次独立试探时，传入 `{ clearVm: true }`——过期的变量是一个笃定的谎言。
 
-**Primitives** (`acm.*` in `codemode`; `help("acm")` / `describeTool("acm.<method>")` for schemas):
-- `acm.tree()` — branches, `L<n>` tips/forks, tokens, `lastGraftOrigin`
-- `acm.path(opts?)` — ancestry (`{ from? }`, compact `{ view: "turns" }` with `effects`, `@pN`)
-- `acm.search(query, opts?)` / `acm.read("L<n>", opts?)` — search active & archived branches; verbatim text/images
-- `await acm.graft(to, payload, { clearVm? }?)` — terminal (seals cell; commits atomically at `turn_end` if batch succeeds): string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]`
+**原语**（`codemode` 中通过 `acm.*` 调用；查看 schema 用 `help("acm")` / `describeTool("acm.<method>")`）：
+- `acm.tree()` — 分支、`L<n>` 叶节点/分叉点、token 估算、`lastGraftOrigin`
+- `acm.path(opts?)` — 祖先链（`{ from? }`、含 `effects` 与 `@pN` 的紧凑 `{ view: "turns" }`）
+- `acm.search(query, opts?)` / `acm.read("L<n>", opts?)` — 检索活跃与归档分支；读取原文与图片
+- `await acm.graft(to, payload, { clearVm? }?)` — 终态控件（封格并在本批工具全部成功时的 `turn_end` 原子提交）：支持字符串或有序块 `[{ ref }, { range: [start, end] }, { text, refs? }]`
 ````
 
 ---
