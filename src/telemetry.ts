@@ -1077,7 +1077,7 @@ export function evaluateMidTurnViewport(
   lines.push(...formatMidTurnStepLines(m.currentTurnSteps, 3, 3));
   lines.push(
     pastRedline
-      ? `HARD REDLINE: cross via acm.graft before any further tool calls or work (codemode VM heap stays alive; work resumes immediately on the lighter branch) — do not defer into host compaction.`
+      ? `HARD REDLINE: cross via acm.graft before any further tool calls or work (VM bindings clear by default; pass { preserveVm: true } to keep bindings alive, pages stay readable; work resumes immediately on the lighter branch) — do not defer into host compaction.`
       : `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`,
   );
   lines.push(`</acm_view>`);

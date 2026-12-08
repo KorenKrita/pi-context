@@ -406,8 +406,13 @@ export function extractNodeImages(entry: SessionEntry, replacements?: ReadonlyMa
 }
 
 export function extractNodeEffects(entry: SessionEntry): NodeEffectSummary | undefined {
-  if (entry.type !== "message" || entry.message.role !== "toolResult") return undefined;
-  const details = (entry.message as { details?: { verifiedEffects?: unknown } }).details;
+  const details =
+    entry.type === "message" && entry.message.role === "toolResult"
+      ? (entry.message as { details?: { verifiedEffects?: unknown } }).details
+      : entry.type === "custom_message"
+        ? (entry.details as { verifiedEffects?: unknown } | undefined)
+        : undefined;
+  if (!details) return undefined;
   const ve = details?.verifiedEffects as
     | {
         writes?: Array<{ path?: string; op?: string }>;
@@ -454,6 +459,16 @@ export function extractNodePageIds(entry: SessionEntry): string[] {
     addValidPageId(ids, d?.pageId);
     if (Array.isArray(d?.pageIds)) {
       for (const raw of d.pageIds) addValidPageId(ids, raw);
+    }
+  }
+  if (entry.type === "custom_message") {
+    const d = entry.details as { pageId?: unknown; pageIds?: unknown; handedOffPageIds?: unknown } | undefined;
+    addValidPageId(ids, d?.pageId);
+    if (Array.isArray(d?.pageIds)) {
+      for (const raw of d.pageIds) addValidPageId(ids, raw);
+    }
+    if (Array.isArray(d?.handedOffPageIds)) {
+      for (const raw of d.handedOffPageIds) addValidPageId(ids, raw);
     }
   }
   if (entry.type === "branch_summary" || entry.type === "compaction") {

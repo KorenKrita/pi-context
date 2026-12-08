@@ -92,7 +92,20 @@ interface HostSessionManager {
 interface PendingGraft {
   batchEntryId: string;
   prepared: PreparedGraft;
-  clearVm: boolean;
+  preserveVm: boolean;
+}
+
+interface PostBarrierPayload {
+  tool?: unknown;
+  callKey?: unknown;
+  ok?: unknown;
+  hasContent?: unknown;
+  text?: unknown;
+  images?: Array<{ data?: unknown; mimeType?: unknown }>;
+  pageIds?: unknown;
+  verifiedEffects?: unknown;
+  errorKind?: unknown;
+  errorCode?: unknown;
 }
 
 const TreeParams = Type.Object({});
@@ -194,8 +207,11 @@ const GraftParams = Type.Object({
         'Summary string or ordered array of verbatim { ref }, causal slice { range: [start, end] }, and synthesis { text, optional refs } blocks.',
     },
   ),
-  clearVm: Type.Optional(
-    Type.Boolean({ description: "Drop departed codemode VM heap instead of carrying it forward (default false; keeps VM alive)." }),
+  preserveVm: Type.Optional(
+    Type.Boolean({
+      description:
+        "Keep departed codemode VM top-level bindings alive across the crossing (default false: clears prior bindings; pass true to preserve them).",
+    }),
   ),
 });
 
@@ -1025,7 +1041,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "root", "before_current_turn", or any safe "L<n>" with a summary string or ordered { ref } / { range: [start, end] } / { text, refs? } blocks (supports "current_user" and range "leaf"). Commits atomically at turn_end if the batch succeeds; keeps codemode VM alive unless clearVm: true.',
+        'Graft onto "root", "before_current_turn", or any safe "L<n>" with a summary string or ordered { ref } / { range: [start, end] } / { text, refs? } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
       promptSnippet: 'Graft onto "root", "before_current_turn", or safe "L<n>" with ordered payload',
       parameters: GraftParams,
       async execute(toolCallId, params: Static<typeof GraftParams>, _sig, _upd, ctx) {
@@ -1065,13 +1081,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             details: { code: "GRAFT_ALREADY_STAGED" },
           };
         }
-        const clearVm = params.clearVm === true;
-        pendingGrafts.set(sm as object, { batchEntryId: batch.entryId, prepared: prep.prepared, clearVm });
+        const preserveVm = params.preserveVm === true;
+        pendingGrafts.set(sm as object, { batchEntryId: batch.entryId, prepared: prep.prepared, preserveVm });
         return {
           content: [
             {
               type: "text" as const,
-              text: `Graft staged -> ${prep.prepared.targetDisplay} (${prep.prepared.blocks.length} block(s), ~${prep.prepared.estimatedResultTokens.toLocaleString()} tokens${clearVm ? ", will clear VM" : ""}). Will commit atomically at turn_end if all tool calls in this batch succeed.`,
+              text: `Graft staged -> ${prep.prepared.targetDisplay} (${prep.prepared.blocks.length} block(s), ~${prep.prepared.estimatedResultTokens.toLocaleString()} tokens${preserveVm ? ", preserving VM" : ", clearing VM"}). Will commit atomically at turn_end if all tool calls in this batch succeed.`,
             },
           ],
           details: {
@@ -1079,7 +1095,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             target: prep.prepared.targetDisplay,
             blocks: prep.prepared.blocks.length,
             estimatedTokens: prep.prepared.estimatedResultTokens,
-            ...(clearVm ? { clearVm: true } : {}),
+            preserveVm,
           },
         };
       },
@@ -1245,7 +1261,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             const details: AcmGraftDetails = {
               kind: "acm_graft",
               version: 1,
-              preserveVm: !pending.clearVm,
+              preserveVm: pending.preserveVm,
               ...(handedOffPageIds.length > 0 ? { handedOffPageIds } : {}),
               target: pending.prepared.targetDisplay,
               targetId: pending.prepared.targetId,
@@ -1258,6 +1274,85 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               details as unknown as Record<string, unknown>,
               true,
             );
+            if (typeof sm.appendCustomMessageEntry === "function") {
+              const hostResultEntryIdByCallId = new Map<string, string>();
+              const rawResultEntryIds = Array.isArray((event as { toolResultEntryIds?: unknown }).toolResultEntryIds)
+                ? ((event as { toolResultEntryIds: unknown[] }).toolResultEntryIds.filter(
+                    (id): id is string => typeof id === "string" && id.length > 0,
+                  ))
+                : [];
+              for (const rid of rawResultEntryIds) {
+                const re = index.byId.get(rid);
+                const msg = re?.type === "message" ? (re.message as { role?: unknown; toolCallId?: unknown } | undefined) : undefined;
+                if (msg?.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId) {
+                  hostResultEntryIdByCallId.set(msg.toolCallId, rid);
+                }
+              }
+              if (hostResultEntryIdByCallId.size === 0) {
+                for (const entry of activeBranch) {
+                  const msg = entry.type === "message" ? (entry.message as { role?: unknown; toolCallId?: unknown } | undefined) : undefined;
+                  if (msg?.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId) {
+                    hostResultEntryIdByCallId.set(msg.toolCallId, entry.id);
+                  }
+                }
+              }
+              for (const tr of event.toolResults) {
+                const pb = (tr as { details?: { postBarrier?: PostBarrierPayload } }).details?.postBarrier;
+                if (!pb || typeof pb !== "object" || pb.tool !== "acm_graft") continue;
+                const trCallId =
+                  typeof (tr as { toolCallId?: unknown }).toolCallId === "string"
+                    ? (tr as { toolCallId: string }).toolCallId
+                    : undefined;
+                const hostResultId = trCallId ? hostResultEntryIdByCallId.get(trCallId) : undefined;
+                if (hostResultId && index.hiddenIds.has(hostResultId)) continue;
+                const postOk = pb.ok !== false;
+                const hasContent = pb.hasContent === true || !postOk;
+                if (!hasContent) continue;
+                const callKey = typeof pb.callKey === "string" && pb.callKey ? pb.callKey : "acm.graft";
+                const header = postOk
+                  ? `[Post-barrier ${callKey} output]`
+                  : `[Post-barrier ${callKey} error (graft committed; post-barrier code failed)]`;
+                const rawText = typeof pb.text === "string" ? pb.text.trim() : "";
+                const validPageIds = Array.isArray(pb.pageIds)
+                  ? pb.pageIds.filter((p): p is string => typeof p === "string" && p.length > 0)
+                  : [];
+                const body = rawText
+                  ? `${header}\n${rawText}`
+                  : validPageIds.length > 0
+                    ? `${header}\nPages created: ${validPageIds.map((id) => `@${id}`).join(", ")}`
+                    : header;
+                const validImages = Array.isArray(pb.images)
+                  ? pb.images.filter(
+                      (img): img is { data: string; mimeType: string } =>
+                        Boolean(img) && typeof img.data === "string" && typeof img.mimeType === "string",
+                    )
+                  : [];
+                const content =
+                  validImages.length > 0
+                    ? [
+                        { type: "text" as const, text: body },
+                        ...validImages.map((img) => ({
+                          type: "image" as const,
+                          data: img.data,
+                          mimeType: img.mimeType,
+                        })),
+                      ]
+                    : body;
+                const postDetails: Record<string, unknown> = {
+                  kind: "acm_post_barrier",
+                  tool: "acm_graft",
+                  callKey,
+                  ok: postOk,
+                  ...(validPageIds.length > 0 ? { pageIds: validPageIds } : {}),
+                  ...(pb.verifiedEffects && typeof pb.verifiedEffects === "object"
+                    ? { verifiedEffects: pb.verifiedEffects }
+                    : {}),
+                  ...(typeof pb.errorKind === "string" ? { errorKind: pb.errorKind } : {}),
+                  ...(typeof pb.errorCode === "string" ? { errorCode: pb.errorCode } : {}),
+                };
+                sm.appendCustomMessageEntry("acm:post_barrier", content, false, postDetails);
+              }
+            }
             graftCommitted = true;
           }
         }

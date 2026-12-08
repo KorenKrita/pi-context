@@ -525,7 +525,7 @@ export function prepareGraft(
     {
       kind: "acm_graft",
       version: 1,
-      preserveVm: true,
+      preserveVm: false,
       target: targetDisplay,
       targetId,
       origin: null,
@@ -581,7 +581,7 @@ export function collectDepartedPageIds(
   const hiddenPageIds = new Set<string>();
   for (const entry of index.entries) {
     if (!index.hiddenIds.has(entry.id)) continue;
-    if (entry.type === "message" && entry.message.role === "toolResult") {
+    if ((entry.type === "message" && entry.message.role === "toolResult") || entry.type === "custom_message") {
       for (const pid of extractNodePageIds(entry)) hiddenPageIds.add(pid);
     }
   }

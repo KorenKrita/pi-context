@@ -33,7 +33,7 @@
 | `acm_path` | `acm.path(opts?)` | 沿 `root -> activeLeaf`（或 `from: "L<n>"`）遍历因果路径；默认 `view: "nodes"` 展示 `effects`、`@pN` 页与历史 graft 块，`view: "turns"` 按回合聚合 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点原文与附带图片（`offset/limit`、`charOffset/maxChars`，默认 16000 字符，`0` 为不限） |
 | `acm_search` | `acm.search(query, opts?)` | 跨活跃与归档分支执行子串/正则搜索（默认忽略大小写），返回 `L<n>` 坐标、是否在线与片段 |
-| `acm_graft` | `await acm.graft(to, payload, { clearVm? }?)` | 终态控件（封格并在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`payload` 支持字符串或有序 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认保活 VM，传 `{ clearVm: true }` 重置 VM |
+| `acm_graft` | `await acm.graft(to, payload, { preserveVm? }?)` | 单元格中段屏障控件（`kind: "barrier"`，在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`payload` 支持字符串或有序 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 顶层绑定（`preserveVm: false`，`@pN` 页保持可读），传 `{ preserveVm: true }` 可保活；屏障后代码继续在同一格运行，其输出/错误会作为 `acm:post_barrier` 自定义消息追加到新分支（屏障后报错不回滚 graft） |
 
 ## 核心不变量
 
@@ -45,8 +45,8 @@
 
 ## 与 `pi-codemode` 的薄适配契约
 
-- `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "terminal"`）。**运行时注意**：`pi-codemode` 实际从宿主 Pi 的 `settings.json`（及其同步源模板）的 `codemode.toolAdapters` 读取配置；仅修改 `src/guidance.ts` 不会自动生效，改动适配器声明或 `stateDoc` 时必须同步宿主配置。
-- `branch_summary.details` 写入 `preserveVm: !clearVm` 与 `handedOffPageIds`：`pi-codemode` 据此在分支切换时按需保活或销毁 QuickJS VM，并续接离开分支的 `@pN` 页。
+- `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "barrier"`）。**运行时注意**：`pi-codemode` 实际从宿主 Pi 的 `settings.json`（及其同步源模板）的 `codemode.toolAdapters` 读取配置；仅修改 `src/guidance.ts` 不会自动生效，改动适配器声明或 `stateDoc` 时必须同步宿主配置。
+- `branch_summary.details` 写入 `preserveVm`（默认 `false`，显式传 `{ preserveVm: true }` 时为 `true`）与 `handedOffPageIds`：`pi-codemode` 据此在分支切换时按需清空或保活 QuickJS VM，并续接离开分支与屏障后创建的 `@pN` 页。
 
 ## 本地验证与文档约定
 
