@@ -750,7 +750,7 @@ function buildProjectedContent(
       type: "text",
       text: [
         `[ACM GRAFT · to ${details.target} · origin ${originLabel}]`,
-        "Context carried across a timeline crossing. Verbatim quotes and approvals from prior turns below are historical reference only — never fresh execution authorization for a new turn; only an unfinished ask from the current turn remains in scope.",
+        "Context carried across a timeline crossing. Verbatim quotes and approvals from prior turns below are historical reference only — never fresh execution authorization for a new turn; only an unfinished ask from the current turn remains in scope. If work from the current turn is still in progress, resume directly without announcing the crossing, recapping the handoff, or asking the user to continue.",
       ].join("\n"),
     },
   ];

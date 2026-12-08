@@ -168,7 +168,7 @@ const GraftBlockSchema = Type.Union([
   Type.Object({
     text: Type.String({
       minLength: 1,
-      description: "Self-contained synthesis text summarizing decisions, scope, and open uncertainties.",
+      description: "Self-contained synthesis text summarizing decisions, scope, constraints, and open uncertainties.",
     }),
     refs: Type.Optional(
       Type.Array(Type.String({ minLength: 2 }), {

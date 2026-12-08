@@ -926,7 +926,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     const graftText = (projected[0] as any).content[0].text as string;
     expect((projected[0] as any).content).toHaveLength(1);
-    expect(graftText).toContain("in scope.\n\n[synthesis · refs L2, L8]\nTopic 1 settled\n\n[synthesis · refs L9]\nTopic 2 archived");
+    expect(graftText).toContain("asking the user to continue.\n\n[synthesis · refs L2, L8]\nTopic 1 settled\n\n[synthesis · refs L9]\nTopic 2 archived");
 
     // Post-graft assistant continuation + new user turn
     sm.append({
