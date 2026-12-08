@@ -2,49 +2,59 @@
 
 ## 概述
 
-**pi-context** 是 Pi 的 Agentic Context Management（ACM）时间树扩展。会话被建模为只追加的因果树，每次穿越（graft）仅重构对话上下文，不回滚文件、进程或外部状态。
+**pi-context** 是 Pi 的 Agentic Context Management（ACM）时间树扩展。会话被建模为只追加的因果树，每次穿越（`graft`）仅重构对话上下文，不回滚文件、进程或外部状态。
 
-- TypeScript ESM，source-first：Pi 直接加载 `src/*.ts`。
-- 暴露 5 个底层原语工具，经 `pi-codemode` 的薄声明式 `toolAdapters` 映射为 `acm.*` 命名空间。
+- TypeScript ESM，source-first：`package.json` 的 `pi.extensions` 指向 `./src/index.ts`，Pi 直接加载 `src/*.ts`。
+- 暴露 5 个底层原语工具，经宿主 `codemode.toolAdapters` 薄声明映射为 `acm.*` 命名空间。
 
 ## 模块划分
 
 | 路径 | 职责 |
-|---|---|
-| `src/index.ts` | 扩展入口（`createAcmExtension`）；注册 5 个 `acm_*` 工具及 `before_agent_start`、`context`、`turn_end`、清理钩子；实现 `acm_path` 的逐节点与 `view: "turns"` 回合视图 |
-| `src/coords.ts` | 会话索引与 `L<n>`（1-indexed `.jsonl` 行号）坐标解析；`resolveSetupRootId`、`sliceEffectiveBranch`、`isSafeGraftTarget`、`findNearestSafeEntry`、效果/页/图文提取与 token 估算 |
-| `src/graft.ts` | `prepareGraft`（校验目标/语义别名/payload 块与 92% 预算保护）、`collectDepartedPageIds`、`formatPlainGraftSummary`、`projectAcmContext`（相邻 `TextContent` 以 `"\n\n"` 合并、保留图文交错顺序、校验 `context_edit(null)` 与跨会话 `/fork` 缺失引用） |
+| :--- | :--- |
+| `src/index.ts` | 扩展入口（`createAcmExtension` 及默认导出）；注册 5 个 `acm_*` 工具及 `before_agent_start`、`context`、`turn_end`、清理钩子；实现 `acm_path` 的逐节点与 `view: "turns"` 回合视图 |
+| `src/coords.ts` | 会话索引与 `L<n>`（1-indexed `.jsonl` 行号，`n >= 2`）坐标解析；`resolveSetupRootId`、`sliceEffectiveBranch`、`isSafeGraftTarget`、`findNearestSafeEntry`、效果/页/图文提取与 token 估算 |
+| `src/graft.ts` | `prepareGraft`（校验目标、语义别名、payload 块与 92% 预算保护）、`collectDepartedPageIds`、`formatPlainGraftSummary`、`projectAcmContext`（相邻 `TextContent` 以 `"\n\n"` 合并、保留图文交错顺序、校验 `context_edit(null)` 与跨会话 `/fork` 缺失引用） |
 | `src/telemetry.ts` | 共享分支拓扑计算、用户回合边界临时 `<acm_view>` 视口与单轮中段步骤拆解临时 `<acm_view>`（纯内存基准、4 步冷却下限、`min(60k, max(20k, 12% window))` 步长 / 10 步兜底 / 48% 起雾线 / 84% 红线豁免） |
-| `src/guidance.ts` | 注入给模型的英文 `<acm_core>` 引导文案（`ACM_DAO_GUIDANCE`）与导出给 `pi-codemode` 的 `ACM_CODEMODE_TOOL_ADAPTERS` 常量 |
+| `src/guidance.ts` | 注入给模型的英文 `<acm_core>` 引导文案（`ACM_DAO_GUIDANCE`）与导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS` |
+| `test/acm.test.ts` | 核心单测与端到端集成测试（含对相邻 `../pi-codemode` 的 QuickJS 集成用例） |
+
+## 扩展选项与遥测默认值
+
+`createAcmExtension(options?: AcmExtensionOptions)` 支持两项配置：
+
+- `disableTelemetry?: boolean`：关闭临时 `<acm_view>` 注入（适用于短生命周期子 agent）。
+- `telemetry?: Partial<TelemetryConfig>`：覆盖 `DEFAULT_TELEMETRY_CONFIG`（默认 `fogRatio: 0.48`、`redlineRatio: 0.84`、`minMidTurnSteps: 4`、`maxMidTurnSteps: 10` 等）。
 
 ## 5 个原语
 
 | 底层工具 | `codemode` 调用 | 作用 |
-|---|---|---|
+| :--- | :--- | :--- |
 | `acm_tree` | `acm.tree()` | 列出全树分支、叶节点 `tip`、分叉点 `forkFrom`、轮数、估算 token 与最近穿越来源 `lastGraftOrigin` |
-| `acm_path` | `acm.path(opts?)` | 沿 `root -> activeLeaf`（或 `from: "L<n>"`）遍历因果路径；默认 `view: "nodes"` 逐节点展示 `effects`、`@pN` 页与历史 graft 块，`view: "turns"` 按回合紧凑聚合起止 `L<n>`、token、工具次数、效果/页与首尾预览 |
-| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点的原文与附带图片（支持 `offset/limit`、`charOffset/maxChars`，默认 16000 字符，`0` 为不限） |
+| `acm_path` | `acm.path(opts?)` | 沿 `root -> activeLeaf`（或 `from: "L<n>"`）遍历因果路径；默认 `view: "nodes"` 展示 `effects`、`@pN` 页与历史 graft 块，`view: "turns"` 按回合聚合 |
+| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点原文与附带图片（`offset/limit`、`charOffset/maxChars`，默认 16000 字符，`0` 为不限） |
 | `acm_search` | `acm.search(query, opts?)` | 跨活跃与归档分支执行子串/正则搜索（默认忽略大小写），返回 `L<n>` 坐标、是否在线与片段 |
 | `acm_graft` | `await acm.graft(to, payload, { clearVm? }?)` | 终态控件（封格并在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`payload` 支持字符串或有序 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认保活 VM，传 `{ clearVm: true }` 重置 VM |
 
 ## 核心不变量
 
-- **坐标与持久引用**：`.jsonl` 第 1 行为 session header，第 `i` 个 entry 位于 `L(i + 2)`。跨分支持久引用同时记录 `{ sessionId, entryId, line }`，经 `/fork` 到不同会话且源节点不存在时显式投影为 `[missing ref · L<n>]`，绝不按行号误指。
+- **坐标与持久引用**：`.jsonl` 第 1 行为 session header，第 `i` 个 entry 位于 `L(i + 2)`。跨分支持久引用同时记录 `{ sessionId, entryId, line }`，经 `/fork` 到不同会话且源节点不存在时显式投影为 `[missing ref · L<n>]`，绝不按行号误指。对 `L0`/`L1` 保持原错误码不变，并在错误消息中提示 `L1` 为会话头、合法坐标从 `L2` 起算。
+- **单轮多次切枝穿透**：`findLatestVisibleUserEntry` 沿当前有效分支倒序扫描时，既识别字面 `role: "user"` 节点，也递归穿透 `acm_graft` `branch_summary.details.blocks` 中的 `verbatim` / `verbatim_range` 块，按原用户节点的数字行号取最新一条可见用户消息（严格排除 `context_edit(null)` 隐藏项及跨会话引用）；`before_current_turn` 与 `{ range: ["current_user", ...] }` 锚定在当前分支的承载摘要上，保证 `parentId` 链不断裂。
 - **安全锚点与原子提交**：目标节点祖先链上不得存在未配对 `toolCall`；`acm_graft` 仅在 `turn_end` 且 `outcome === "completed"`、无 error、未 abort、匹配当前 batch 时调用 `branchWithSummary` 提交，同一 batch 内拒绝二次暂存。
 - **脱敏边界**：被 `context_edit(null)` 隐藏的节点不可作为 graft 目标或引用，不进入 `acm_path`/`acm_search`/`acm_read`，也不会把正文静态烘焙进 `branch_summary.summary` 或移交 `@pN` 页。
-- **前缀缓存与投影**：不改写已提交的历史消息，用户回合边界（存在前置工具历史时）与单轮工具循环中段（在最新 `toolResult` 克隆体末尾）均在 `context_with_system` 阶段临时投影不落盘的 `<acm_view>`，下一拍自动消失；`projectAcmContext` 合并相邻文本块（`"\n\n"`）防 provider 粘连，同时保持单节点内多图文字交错顺序。
+- **前缀缓存与投影**：不改写已提交历史消息；用户回合边界与单轮工具循环中段的 `<acm_view>` 仅在 `context_with_system` 阶段临时投影，不落盘、下一拍自动消失；`projectAcmContext` 合并相邻文本块（`"\n\n"`）防 provider 粘连，同时保留单节点内多图文字交错顺序。
 
 ## 与 `pi-codemode` 的薄适配契约
 
-- `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "terminal"`）。**运行时陷阱**：`pi-codemode` 实际从 `~/.soul-vessel/core/settings.base.json` 与 `~/.pi/agent/settings.json` 的 `codemode.toolAdapters` 读取配置，仅改 `src/guidance.ts` 不会自动生效，改动适配器声明或 `stateDoc` 时必须同步这两份配置。
+- `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "terminal"`）。**运行时注意**：`pi-codemode` 实际从宿主 Pi 的 `settings.json`（及其同步源模板）的 `codemode.toolAdapters` 读取配置；仅修改 `src/guidance.ts` 不会自动生效，改动适配器声明或 `stateDoc` 时必须同步宿主配置。
 - `branch_summary.details` 写入 `preserveVm: !clearVm` 与 `handedOffPageIds`：`pi-codemode` 据此在分支切换时按需保活或销毁 QuickJS VM，并续接离开分支的 `@pN` 页。
 
-## 验证与 Git
+## 本地验证与文档约定
 
 ```bash
 bun run verify     # 运行 bun test && tsc --noEmit
-bun test           # 仅跑单元测试（含与 ../pi-codemode 的端到端 QuickJS 集成用例）
+bun test           # 仅跑单元测试与 QuickJS 集成用例
 bun run typecheck  # 仅跑 tsc --noEmit
 ```
 
-- 提交身份：`KorenKrita <KorenKrita@gmail.com>`（repo-local）。
+- 公开文档（`README.md` 默认中文、`README.en.md` 英文镜像）面向终端用户，不放本机绝对路径或私有脚本；改动 `ACM_DAO_GUIDANCE` 时同步更新两份 README 中的原文块。
+- 若在启用了 AOT 编译的 Pi-Bolt 环境中修改了 `src/`，测试通过后需重新编译扩展。

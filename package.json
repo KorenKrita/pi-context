@@ -5,7 +5,8 @@
   "description": "Agentic Context Management for Pi — append-only time-tree primitives (L<n> coordinates, ordered graft payloads, ephemeral <acm_view> mirrors)",
   "files": [
     "src",
-    "README.md"
+    "README.md",
+    "README.en.md"
   ],
   "scripts": {
     "test": "bun test",
