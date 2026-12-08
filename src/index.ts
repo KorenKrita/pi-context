@@ -840,7 +840,6 @@ function findLastNonCustomMessageIndex(messages: readonly AgentMessage[]): numbe
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     const role = (msg as { role?: unknown }).role;
-    if (role === "system" && isAcmInjectedMessage(msg)) continue;
     if (role !== "custom") return i;
   }
   return -1;
@@ -897,7 +896,6 @@ function findTrailingMidTurnToolResultIndex(messages: readonly AgentMessage[], s
   for (let i = startIdx; i >= 0; i--) {
     const msg = messages[i];
     const role = (msg as { role?: unknown }).role;
-    if (role === "system" && isAcmInjectedMessage(msg)) continue;
     if (role === "custom" || isHostToolSetUpdateSystemMessage(msg)) continue;
     return role === "toolResult" ? i : -1;
   }
@@ -915,7 +913,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     const pendingGrafts = new WeakMap<object, PendingGraft>();
     const midTurnBaselines = new WeakMap<object, Map<string, MidTurnBaseline>>();
     const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
-    const runPromptOptions = new WeakMap<object, { forceSystemPrompt?: string }>();
 
     pi.registerTool({
       name: "acm_tree",
@@ -1088,9 +1085,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       },
     });
 
-    pi.on("before_agent_start", (event, ctx) => {
-      const sm = (ctx as { sessionManager?: object } | undefined)?.sessionManager;
-      if (sm) runPromptOptions.set(sm, event.systemPromptOptions);
+    pi.on("before_agent_start", (event) => {
       if (event.systemPromptOptions.forceSystemPrompt !== undefined) {
         if (event.systemPromptOptions.forceSystemPrompt.includes(ACM_DAO_GUIDANCE)) return undefined;
         return { systemPrompt: `${event.systemPromptOptions.forceSystemPrompt}\n\n${ACM_DAO_GUIDANCE}` };
@@ -1134,16 +1129,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         return undefined;
       }
       const targetIdx = lastRole === "user" ? lastNonCustomIdx : midToolIdx;
-      // Idempotency across routes using an ephemeral marker key preserved across
+      // Idempotency across re-entry using an ephemeral marker key preserved across
       // structuredClone in ExtensionRunner.emitContext (never scans literal prose).
       if (isAcmInjectedMessage(messages[targetIdx])) return undefined;
-      for (let i = targetIdx + 1; i < messages.length; i++) {
-        if (isAcmInjectedMessage(messages[i])) return undefined;
-      }
 
-      const model = (ctx as {
-        model?: { contextWindow?: number; compat?: { supportsMidConvoSystemMessages?: boolean } };
-      }).model;
       const contextWindow = resolveContextWindow(ctx) ?? 0;
 
       if (lastRole === "user") {
@@ -1151,17 +1140,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const viewText = buildTurnViewport(branch, allEntries, sessionId, contextWindow, telemetryCfg);
         if (!viewText) return undefined;
 
-        const isForcedSystemPrompt = runPromptOptions.get(sm as object)?.forceSystemPrompt !== undefined;
-        if (model?.compat?.supportsMidConvoSystemMessages === true && !isForcedSystemPrompt) {
-          const injected = {
-            role: "system",
-            content: viewText,
-            timestamp: Date.now(),
-            [ACM_VIEW_INJECTED]: true,
-          } as unknown as AgentMessage;
-          return { messages: [...messages, injected] as typeof event.messages };
-        }
-
+        // Always append ephemerally to a cloned trailing user message: trailing role:"system"
+        // messages are hoisted to the top system prompt by Gemini/MiMo gateways (busting prefix
+        // cache) and ignored after user turns on Anthropic Opus.
         const target = messages[lastNonCustomIdx] as { role: "user"; content: unknown };
         const updatedUser =
           typeof target.content === "string"
@@ -1316,7 +1297,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       pendingGrafts.delete(key);
       stagedMidViews.delete(key);
       midTurnBaselines.delete(key);
-      runPromptOptions.delete(key);
     };
     pi.on("agent_end", clearStaging);
     pi.on("agent_settled", clearPending);

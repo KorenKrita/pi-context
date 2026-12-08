@@ -1575,7 +1575,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     }
   });
 
-  test("15. Ephemeral <acm_view> projects at user-turn boundaries (mid-convo system vs user fallback), enforces 48% fog / 84% redline, honors redaction, and stays silent on chitchat/tool-loops", async () => {
+  test("15. Ephemeral <acm_view> projects into trailing user messages at user-turn boundaries, enforces 48% fog / 84% redline, honors redaction, and stays silent on chitchat/tool-loops", async () => {
     expect(DEFAULT_TELEMETRY_CONFIG.fogRatio).toBe(0.48);
     expect(DEFAULT_TELEMETRY_CONFIG.redlineRatio).toBe(0.84);
 
@@ -1667,45 +1667,30 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(ctxOnly).toBeUndefined();
 
-    // mid-convo system route preserves prior mid-convo system patch at index 3 and dedups on re-entry (A7, A9)
-    const midSysRes = await h.emit(
-      "context_with_system",
-      { messages: baseMsgs },
-      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
-    );
-    expect(midSysRes?.messages).toBeDefined();
-    expect(midSysRes.messages.length).toBe(baseMsgs.length + 1);
-    expect(midSysRes.messages[3].content).toBe("mid-convo section patch");
-    expect(midSysRes.messages[midSysRes.messages.length - 1].role).toBe("system");
-    expect(midSysRes.messages[midSysRes.messages.length - 1].content).toContain("<acm_view>");
-    // Re-running context_with_system on already-projected messages must NOT add a 2nd <acm_view>
-    const midSysRe = await h.emit(
-      "context_with_system",
-      { messages: structuredClone(midSysRes.messages) },
-      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
-    );
-    expect(midSysRe).toBeUndefined();
-    expect(baseMsgs[4].content).toBe(origUserContentRef);
-    expect(baseMsgs[4].content.length).toBe(1);
-
-    // Fallback route still injects even when user prose contains literal "<acm_view>", and dedups via Symbol (A9)
-    const fallbackRes = await h.emit(
-      "context_with_system",
-      { messages: baseMsgs },
-      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: false } } },
-    );
-    expect(fallbackRes?.messages).toBeDefined();
-    expect(fallbackRes.messages.length).toBe(baseMsgs.length);
-    expect(fallbackRes.messages[4].content).toHaveLength(2);
-    expect(fallbackRes.messages[4].content[1].text).toContain("<acm_view>");
-    const fallbackRe = await h.emit(
-      "context_with_system",
-      { messages: structuredClone(fallbackRes.messages) },
-      { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: false } } },
-    );
-    expect(fallbackRe).toBeUndefined();
-    expect(baseMsgs[4].content).toBe(origUserContentRef);
-    expect(baseMsgs[4].content.length).toBe(1);
+    // Always appends ephemerally to the cloned trailing user message (even when compat.supportsMidConvoSystemMessages is true),
+    // preserves prior mid-convo system patch at index 3, handles literal "<acm_view>" in user prose, and dedups on re-entry.
+    for (const supportsMidConvoSystemMessages of [true, false]) {
+      const res = await h.emit(
+        "context_with_system",
+        { messages: baseMsgs },
+        { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages } } },
+      );
+      expect(res?.messages).toBeDefined();
+      expect(res.messages.length).toBe(baseMsgs.length);
+      expect(res.messages[3].content).toBe("mid-convo section patch");
+      expect(res.messages[4].role).toBe("user");
+      expect(res.messages[4].content).toHaveLength(2);
+      expect(res.messages[4].content[1].text).toContain("<acm_view>");
+      // Re-running context_with_system on already-projected messages must NOT add a 2nd <acm_view>
+      const reRes = await h.emit(
+        "context_with_system",
+        { messages: structuredClone(res.messages) },
+        { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages } } },
+      );
+      expect(reRes).toBeUndefined();
+      expect(baseMsgs[4].content).toBe(origUserContentRef);
+      expect(baseMsgs[4].content.length).toBe(1);
+    }
 
     // Mid-turn toolResult on a branch whose latest entry is still user (no tool steps in current turn) -> does NOT inject <acm_view>
     const toolMsgs: any[] = [
@@ -1752,15 +1737,16 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect((contRes.messages[1] as { role: string }).role).toBe("user");
     expect(JSON.stringify(contRes.messages[1])).toContain("<acm_view>");
 
-    // Clearing on agent_settled restores mid-convo system route on subsequent non-forced runs
+    // After agent_settled, subsequent runs continue appending ephemerally to the trailing user message (never emitting role:"system")
     await hForced.emit("agent_settled", { aborted: false }, { sessionManager: sm });
     const afterSettledRes = await hForced.emit(
       "context_with_system",
       { messages: [{ role: "system", content: "base" }, { role: "user", content: "next" }] },
       { sessionManager: sm, model: { contextWindow: 1_000_000, compat: { supportsMidConvoSystemMessages: true } } },
     );
-    expect(afterSettledRes?.messages).toHaveLength(3);
-    expect((afterSettledRes.messages[2] as { role: string }).role).toBe("system");
+    expect(afterSettledRes?.messages).toHaveLength(2);
+    expect((afterSettledRes.messages[1] as { role: string }).role).toBe("user");
+    expect(String((afterSettledRes.messages[1] as { content: unknown }).content)).toContain("<acm_view>");
 
     // 6. disableTelemetry keeps context_with_system a no-op and preserves mid-convo system patches
     const hDisabled = createHarness({ disableTelemetry: true });
