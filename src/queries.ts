@@ -705,15 +705,15 @@ export function validateSearchRegex(pattern: string): string | null {
   let lastAtomWasUnescapedDot = false;
   let unboundedWildcardRuns = 0;
 
-  const readQuantifierAt = (idx: number): { end: number; unboundedOrRepeated: boolean } | null => {
+  const readQuantifierAt = (idx: number): { end: number; repeated: boolean; unbounded: boolean } | null => {
     const ch = pattern[idx];
     if (ch === "+" || ch === "*") {
       const next = pattern[idx + 1] === "?" ? idx + 2 : idx + 1;
-      return { end: next, unboundedOrRepeated: true };
+      return { end: next, repeated: true, unbounded: true };
     }
     if (ch === "?") {
       const next = pattern[idx + 1] === "?" ? idx + 2 : idx + 1;
-      return { end: next, unboundedOrRepeated: false };
+      return { end: next, repeated: false, unbounded: false };
     }
     if (ch === "{") {
       const m = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(idx));
@@ -723,7 +723,8 @@ export function validateSearchRegex(pattern: string): string | null {
         const max = m[3] ? Number(m[3]) : undefined;
         const after = idx + m[0].length + (pattern[idx + m[0].length] === "?" ? 1 : 0);
         const repeated = hasComma ? max === undefined || max > 1 : min > 1;
-        return { end: after, unboundedOrRepeated: repeated };
+        const unbounded = hasComma && max === undefined;
+        return { end: after, repeated, unbounded };
       }
     }
     return null;
@@ -786,18 +787,18 @@ export function validateSearchRegex(pattern: string): string | null {
 
     const q = readQuantifierAt(i);
     if (q) {
-      if (q.unboundedOrRepeated) {
+      if (q.repeated) {
         if (lastAtomWasGroup && lastClosedGroupHadQuantifier) {
           return "Invalid regex: nested quantifier detected (potential catastrophic backtracking).";
         }
         if (stack.length > 0) {
           stack[stack.length - 1]!.hasQuantifier = true;
         }
-        if (lastAtomWasUnescapedDot) {
-          unboundedWildcardRuns++;
-          if (unboundedWildcardRuns >= 3) {
-            return "Invalid regex: too many unbounded wildcard quantifiers (potential catastrophic backtracking).";
-          }
+      }
+      if (q.unbounded && lastAtomWasUnescapedDot) {
+        unboundedWildcardRuns++;
+        if (unboundedWildcardRuns >= 3) {
+          return "Invalid regex: too many unbounded wildcard quantifiers (potential catastrophic backtracking).";
         }
       }
       lastAtomWasGroup = false;
