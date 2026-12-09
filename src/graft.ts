@@ -4,6 +4,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   buildSessionIndex,
   cleanText,
+  createBranchIndexView,
   entryRole,
   estimateContentBlocksTokens,
   estimateEntryTokens,
@@ -472,7 +473,7 @@ export function prepareGraft(
           };
         }
 
-        const endIndex = buildSessionIndex(index.entries, index.sessionId, endPath);
+        const endIndex = createBranchIndexView(index, endPath);
         const slice = endPath
           .slice(startIdx)
           .filter((e) => isEligibleRangeEntry(e, index) && !endIndex.hiddenIds.has(e.id));
@@ -546,7 +547,7 @@ export function prepareGraft(
 
   // Budget pre-check: ensure system/tools overhead + calibrated target ancestry + expanded graft payload fits safe input budget
   const targetPath = getPathToEntry(index.byId, targetId);
-  const targetIndex = buildSessionIndex(index.entries, index.sessionId, targetPath);
+  const targetIndex = createBranchIndexView(index, targetPath);
   const targetAncestry = sliceEffectiveBranch(targetPath);
   let targetRawTokens = 0;
   for (const e of targetAncestry) {

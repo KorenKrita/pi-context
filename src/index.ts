@@ -5,6 +5,7 @@ import { Type, type Static } from "typebox";
 import {
   buildSessionIndex,
   cleanText,
+  createBranchIndexView,
   entryRole,
   estimateEntryTokens,
   extractNodeEffects,
@@ -51,6 +52,7 @@ import {
 export { ACM_CODEMODE_TOOL_ADAPTERS, ACM_CORE_MARKER, ACM_DAO_GUIDANCE } from "./guidance.js";
 export {
   buildSessionIndex,
+  createBranchIndexView,
   formatLine,
   isSafeGraftTarget,
   parseLineRef,
@@ -342,7 +344,7 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
 
   const branches = tips.map((tip) => {
     const path = getPathToEntry(index.byId, tip.id);
-    const branchIndex = buildSessionIndex(index.entries, index.sessionId, path);
+    const branchIndex = createBranchIndexView(index, path);
     const effective = sliceEffectiveBranch(path);
     let entriesCount = 0;
     let tokens = 0;

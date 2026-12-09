@@ -9,6 +9,7 @@ import {
   ACM_DAO_GUIDANCE,
   buildSessionIndex,
   buildTurnViewport,
+  createBranchIndexView,
   computeBranchCalibration,
   createAcmExtension,
   DEFAULT_TELEMETRY_CONFIG,
@@ -3886,5 +3887,38 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const idx2 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
     const handed2 = collectDepartedPageIds(idx2, sm.getBranch(), null);
     expect(handed2).toEqual(["p2", "p3"]);
+  });
+
+  test("29. createBranchIndexView reuses shared base maps and matches full buildSessionIndex edits per branch", () => {
+    const sm = createFakeSession("sess-branch-view");
+    const root = sm.append({ type: "message", message: { role: "user", content: "shared root" } } as any);
+    const aMsg = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "branch A secret" }] } } as any);
+    sm.appendContextEdit(aMsg.id, null);
+    const aTip = sm.append({ type: "message", message: { role: "user", content: "branch A tip" } } as any);
+
+    // Fork branch B from root: branch B does not carry branch A's context_edit,
+    // while off-branch archive A still retains session-level redaction.
+    sm.leafId = root.id;
+    const bMsg = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "branch B body" }] } } as any);
+    sm.appendContextEdit(bMsg.id, { content: "archived-b-replaced" });
+    const bTip = sm.append({ type: "message", message: { role: "user", content: "branch B tip" } } as any);
+
+    const base = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch(bTip.id));
+    const pathA = sm.getBranch(aTip.id);
+    const viewA = createBranchIndexView(base, pathA);
+    const fullA = buildSessionIndex(sm.getEntries(), sm.getSessionId(), pathA);
+
+    // Shared maps must be identical object references (no O(N) rebuild)
+    expect(viewA.byId).toBe(base.byId);
+    expect(viewA.lineById).toBe(base.lineById);
+    expect(viewA.idByLine).toBe(base.idByLine);
+    expect(viewA.childrenByParent).toBe(base.childrenByParent);
+    expect(viewA.globalEdits).toBe(base.globalEdits);
+
+    // Per-branch hiddenIds & replacements must match full buildSessionIndex exactly
+    expect([...viewA.hiddenIds].sort()).toEqual([...fullA.hiddenIds].sort());
+    expect([...viewA.replacements.entries()]).toEqual([...fullA.replacements.entries()]);
+    expect(viewA.hiddenIds.has(aMsg.id)).toBe(true);
+    expect(viewA.replacements.get(bMsg.id)).toBe("archived-b-replaced");
   });
 });

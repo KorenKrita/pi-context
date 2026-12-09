@@ -21,6 +21,8 @@ export interface SessionIndex {
   childrenByParent: Map<string | null, SessionEntry[]>;
   hiddenIds: Set<string>;
   replacements: Map<string, unknown>;
+  /** Session-wide context_edit table shared across lightweight branch views. */
+  globalEdits?: ReadonlyMap<string, unknown>;
 }
 
 export function formatLine(line: number): string {
@@ -113,7 +115,55 @@ export function buildSessionIndex(
     }
   }
 
-  return { sessionId, entries, byId, lineById, idByLine, childrenByParent, hiddenIds, replacements };
+  return { sessionId, entries, byId, lineById, idByLine, childrenByParent, hiddenIds, replacements, globalEdits };
+}
+
+/**
+ * Creates a branch-scoped SessionIndex view reusing the base index's O(N) lookup maps
+ * (byId, lineById, idByLine, childrenByParent, globalEdits) and recomputing only
+ * branch-local context_edit overrides in O(depth + globalEdits).
+ */
+export function createBranchIndexView(
+  base: SessionIndex,
+  branch: readonly SessionEntry[],
+): SessionIndex {
+  let globalEdits = base.globalEdits;
+  if (!globalEdits) {
+    const collected = new Map<string, unknown>();
+    for (const entry of base.entries) {
+      const raw = entry as unknown as { type?: string; targetId?: string; replacement?: { content?: unknown } | null };
+      if (raw.type === "context_edit" && typeof raw.targetId === "string") {
+        collected.set(raw.targetId, raw.replacement === null ? null : raw.replacement?.content);
+      }
+    }
+    globalEdits = collected;
+  }
+
+  const hiddenIds = new Set<string>();
+  const replacements = new Map<string, unknown>();
+  const branchIds = new Set<string>();
+  for (const e of branch) branchIds.add(e.id);
+
+  for (const [id, rep] of globalEdits) {
+    if (branchIds.has(id)) continue;
+    if (rep === null) hiddenIds.add(id);
+    else if (rep !== undefined) replacements.set(id, rep);
+  }
+  const local = collectBranchEdits(branch);
+  for (const id of local.hiddenIds) hiddenIds.add(id);
+  for (const [id, rep] of local.replacements) replacements.set(id, rep);
+
+  return {
+    sessionId: base.sessionId,
+    entries: base.entries,
+    byId: base.byId,
+    lineById: base.lineById,
+    idByLine: base.idByLine,
+    childrenByParent: base.childrenByParent,
+    hiddenIds,
+    replacements,
+    globalEdits,
+  };
 }
 
 export function getPathToEntry(byId: ReadonlyMap<string, SessionEntry>, leafId: string | null): SessionEntry[] {
