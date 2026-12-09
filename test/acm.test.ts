@@ -5508,4 +5508,26 @@ describe("pi-context (ACM time-tree primitives)", () => {
       expect(firstSentence.length).toBeLessThanOrEqual(240);
     }
   });
+
+  test("INC1: acm_search rejects undeclared keys like legacy query via SearchParams additionalProperties: false", async () => {
+    const { validateToolArguments } = await import("@earendil-works/pi-ai");
+    const h = createHarness();
+    const searchTool = h.tools.get("acm_search")!;
+    expect(() =>
+      validateToolArguments(searchTool as any, {
+        type: "toolCall",
+        id: "tc-inc1-bad",
+        name: "acm_search",
+        arguments: { pattern: "bronze", query: "silver" },
+      }),
+    ).toThrow(/query|additional/i);
+    expect(
+      validateToolArguments(searchTool as any, {
+        type: "toolCall",
+        id: "tc-inc1-ok",
+        name: "acm_search",
+        arguments: { pattern: "bronze", limit: 10 },
+      }),
+    ).toEqual({ pattern: "bronze", limit: 10 });
+  });
 });

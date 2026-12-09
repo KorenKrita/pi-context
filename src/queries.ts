@@ -89,7 +89,7 @@ export const SearchParams = Type.Object({
   ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default true)." })),
   caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive search (default false; inverse of ignoreCase)." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max matches to return (default 30)." })),
-});
+}, { additionalProperties: false });
 
 export const TreeOutputSchema = Type.Object({
   sessionId: Type.String(),
