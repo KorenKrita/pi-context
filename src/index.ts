@@ -455,6 +455,19 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       },
     });
 
+    const assertIntegerArgs = (toolName: string, args: unknown, fields: readonly string[]): void => {
+      if (!args || typeof args !== "object" || Array.isArray(args)) return;
+      const rec = args as Record<string, unknown>;
+      for (const field of fields) {
+        const val = rec[field];
+        if (val !== undefined && (typeof val !== "number" || !Number.isInteger(val))) {
+          throw new Error(
+            `${toolName} refused (INVALID_INTEGER): \`${field}\` must be an integer (got ${JSON.stringify(val)}).`,
+          );
+        }
+      }
+    };
+
     pi.registerTool({
       name: "acm_path",
       label: "ACM Path",
@@ -463,6 +476,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       promptSnippet: 'Walk ancestry (1-based offset) -> { view: "nodes", nodes } | { view: "turns", turns }',
       parameters: PathParams,
       outputSchema: PathOutputSchema,
+      prepareArguments(args: unknown) {
+        assertIntegerArgs("acm_path", args, ["offset", "limit"]);
+        return args as Static<typeof PathParams>;
+      },
       async execute(_id, params: Static<typeof PathParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const activeBranch = sm.getBranch();
@@ -491,6 +508,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       promptSnippet: 'Read node "L<n>" (1-based line offset, 0-based charOffset) -> { text, truncated, next? }',
       parameters: ReadParams,
       outputSchema: ReadOutputSchema,
+      prepareArguments(args: unknown) {
+        assertIntegerArgs("acm_read", args, ["offset", "limit", "charOffset", "maxChars"]);
+        return args as Static<typeof ReadParams>;
+      },
       async execute(_id, params: Static<typeof ReadParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
@@ -522,6 +543,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       promptSnippet: "Search branches -> { pattern, count, truncated, matches: [{ ref, snippet }] }",
       parameters: SearchParams,
       outputSchema: SearchOutputSchema,
+      prepareArguments(args: unknown) {
+        assertIntegerArgs("acm_search", args, ["limit"]);
+        return args as Static<typeof SearchParams>;
+      },
       async execute(toolCallId, params: Static<typeof SearchParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const activeBranch = sm.getBranch();
@@ -547,7 +572,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "before_current_turn", any safe "L<n>", or "root" with a required departed-branch `headline` and a summary string or ordered { ref } / { range: [start, end] } / { text, optional refs } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
+        'Graft onto "before_current_turn", safe "L<n>", or "root" with departed `headline` and a summary string or ordered { ref } / { range: [start, end] } / { text, refs? } blocks ("current_user", "leaf" supported). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
       promptSnippet: 'Graft onto "before_current_turn", safe "L<n>", or "root" with departed headline and ordered payload',
       parameters: GraftParams,
       prepareArguments(args: unknown) {

@@ -5473,4 +5473,39 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // Keep unused local vars referenced for typecheck cleanliness
     expect([e1.id, e2.id, e3.id, e4.id].length).toBe(4);
   });
+
+  test("A5/A23: prepareArguments rejects non-integer numeric params before coercion & all first sentences <= 240 chars", () => {
+    const h = createHarness();
+    const pathTool = h.tools.get("acm_path")!;
+    const readTool = h.tools.get("acm_read")!;
+    const searchTool = h.tools.get("acm_search")!;
+
+    // Non-integer floats & strings must throw before Ajv coerceTypes can truncate them
+    for (const bad of [1.5, 0.5, "1.5", "1", NaN, Infinity, null, true]) {
+      expect(() => pathTool.prepareArguments!({ offset: bad })).toThrow(/INVALID_INTEGER/);
+      expect(() => pathTool.prepareArguments!({ limit: bad })).toThrow(/INVALID_INTEGER/);
+      expect(() => readTool.prepareArguments!({ ref: "L1", offset: bad })).toThrow(/INVALID_INTEGER/);
+      expect(() => readTool.prepareArguments!({ ref: "L1", charOffset: bad })).toThrow(/INVALID_INTEGER/);
+      expect(() => readTool.prepareArguments!({ ref: "L1", limit: bad })).toThrow(/INVALID_INTEGER/);
+      expect(() => readTool.prepareArguments!({ ref: "L1", maxChars: bad })).toThrow(/INVALID_INTEGER/);
+      expect(() => searchTool.prepareArguments!({ pattern: "x", limit: bad })).toThrow(/INVALID_INTEGER/);
+    }
+
+    // Valid integers (including charOffset: 0 and maxChars: 0) and omitted fields pass untouched
+    const pArgs = { offset: 1, limit: 20 };
+    expect(pathTool.prepareArguments!(pArgs)).toBe(pArgs);
+    expect(pathTool.prepareArguments!({})).toEqual({});
+    const rArgs = { ref: "L1", offset: 1, charOffset: 0, maxChars: 0, limit: 50 };
+    expect(readTool.prepareArguments!(rArgs)).toBe(rArgs);
+    const sArgs = { pattern: "foo", limit: 10 };
+    expect(searchTool.prepareArguments!(sArgs)).toBe(sArgs);
+
+    // Every registered ACM tool's first sentence fits well within the 240-char budget
+    for (const name of ["acm_tree", "acm_path", "acm_read", "acm_search", "acm_graft"]) {
+      const desc = h.tools.get(name)!.description ?? "";
+      const m = desc.match(/^.*?[.!?](?=\s|$)/);
+      const firstSentence = m ? m[0] : desc;
+      expect(firstSentence.length).toBeLessThanOrEqual(240);
+    }
+  });
 });
