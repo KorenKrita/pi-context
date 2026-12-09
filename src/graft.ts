@@ -117,6 +117,46 @@ function findLatestCarriedUserInGraft(
   return best;
 }
 
+/** Resolves the latest non-hidden verbatim user entry carried by a graft (recursing into nested grafts). */
+export function resolveCarriedUserRef(index: SessionIndex, graftEntry: SessionEntry): string | undefined {
+  const found = findLatestCarriedUserInGraft(index, graftEntry, new Set<string>());
+  return found ? formatLine(found.line) : undefined;
+}
+
+/** Collects all distinct non-hidden verbatim user entry IDs carried by a graft (recursing into nested grafts). */
+export function collectCarriedUserIdsInGraft(
+  index: SessionIndex,
+  graftEntry: SessionEntry,
+  out: Set<string>,
+  visited = new Set<string>(),
+): void {
+  if (visited.has(graftEntry.id) || index.hiddenIds.has(graftEntry.id)) return;
+  visited.add(graftEntry.id);
+  if (graftEntry.type !== "branch_summary") return;
+  const details = (graftEntry as { details?: unknown }).details as Partial<AcmGraftDetails> | undefined;
+  if (!details || details.kind !== "acm_graft" || !Array.isArray(details.blocks)) return;
+
+  const inspectRef = (ref: DurableRef) => {
+    if (!resolveDurableRefLine(ref, index)) return;
+    const target = index.byId.get(ref.entryId);
+    if (!target) return;
+    if (target.type === "message" && target.message.role === "user") {
+      out.add(target.id);
+    } else if (target.type === "branch_summary") {
+      collectCarriedUserIdsInGraft(index, target, out, visited);
+    }
+  };
+
+  for (const block of details.blocks) {
+    if (!block || typeof block !== "object") continue;
+    if (block.kind === "verbatim" && block.ref) {
+      inspectRef(block.ref);
+    } else if (block.kind === "verbatim_range" && Array.isArray(block.refs)) {
+      for (const r of block.refs) inspectRef(r);
+    }
+  }
+}
+
 function findLatestVisibleUserEntry(
   index: SessionIndex,
   effectiveBranch: readonly SessionEntry[],

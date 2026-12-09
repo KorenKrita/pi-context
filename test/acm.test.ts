@@ -977,8 +977,8 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const ev = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } };
     await h.emit("before_agent_start", ev, { sessionManager: sm });
     const g = ev.systemPromptOptions.sections.acm_core;
-    expect(g.length).toBeLessThan(2000);
-    expect(g).toContain("leap forward");
+    expect(g.length).toBeLessThan(4200);
+    expect(g).toMatch(/leap forward/i);
     expect(g).toContain("ancestry(to) + payload");
     expect(g).toContain('view?: "turns"');
     expect(g).toContain("before_current_turn");
@@ -2684,7 +2684,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(redHit).not.toBeNull();
     expect(redHit!.reason).toBe("redline");
     expect(redHit!.text).toContain("(HARD REDLINE — window ceiling reached)");
-    expect(redHit!.text).toContain("HARD REDLINE: cross via acm.graft before any further tool calls or work (VM bindings clear by default; pass { preserveVm: true } to keep bindings alive, pages stay readable; work resumes immediately on the lighter branch) — do not defer into host compaction.");
+    expect(redHit!.text).toContain("HARD REDLINE: cross via acm.graft before any further tool calls or work (VM bindings clear by default — pass { preserveVm: true } to keep them; clearing bindings does not delete @pN pages; work resumes immediately on the lighter branch) — do not defer into host compaction.");
     expect(redHit!.text).not.toContain("left, nearing window limit");
     expect(redHit!.text).not.toContain("84%");
 
@@ -3613,4 +3613,127 @@ describe("pi-context (ACM time-tree primitives)", () => {
       await controller.shutdown();
       rmSync(dir, { recursive: true, force: true });
     }
-  });});
+  });
+
+  test("26. acm.tree counts carried verbatim user turns and acm.path turns view surfaces carriedRefs & carriedUserRef across nested grafts and redactions", async () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const pi = createHarness();
+    const ctx = { sessionManager: sm };
+
+    const u1 = sm.appendMessage({ role: "user", content: "Original draft prompt for CSS HMR diagnostics", timestamp: 1 });
+    const a1 = sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "Draft outline v1" }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop",
+      timestamp: 2,
+    });
+    const u2 = sm.appendMessage({ role: "user", content: "Second prompt in range", timestamp: 3 });
+    const a2 = sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "Second reply in range" }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop",
+      timestamp: 4,
+    });
+
+    const idx0 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const u1Ref = `L${idx0.lineById.get(u1)!}`;
+    const u2Ref = `L${idx0.lineById.get(u2)!}`;
+    const a2Ref = `L${idx0.lineById.get(a2)!}`;
+
+    // 1. Root graft carrying verbatim u1 + synthesis -> branch has userTurns=1, carriedUserTurns=1
+    const prep1 = prepareGraft(idx0, sm.getBranch(), "root", [{ text: "Carried summary" }, { ref: u1Ref }], 100_000);
+    expect(prep1.ok).toBe(true);
+    if (!prep1.ok) throw new Error(prep1.message);
+    const g1Id = sm.branchWithSummary(
+      null,
+      "root graft 1",
+      { kind: "acm_graft", version: 1, preserveVm: false, target: "root", targetId: null, origin: { sessionId: sm.getSessionId(), entryId: a2, line: idx0.lineById.get(a2)! }, blocks: prep1.prepared.blocks },
+      true,
+    );
+    const g1Reply = sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "Completed CSS draft on grafted branch" }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop",
+      timestamp: 5,
+    });
+
+    const tree1 = (await pi.tools.get("acm_tree")!.execute("t26-tree1", {}, undefined, undefined, ctx)).structuredContent as any;
+    const g1Branch = tree1.branches.find((b: any) => b.active);
+    expect(g1Branch.userTurns).toBe(1);
+    expect(g1Branch.carriedUserTurns).toBe(1);
+    const origBranch = tree1.branches.find((b: any) => !b.active);
+    expect(origBranch.userTurns).toBe(2);
+    expect(origBranch.carriedUserTurns).toBeUndefined();
+
+    const turns1 = (await pi.tools.get("acm_path")!.execute("t26-path1", { view: "turns" }, undefined, undefined, ctx)).structuredContent as any;
+    expect(turns1.turns[0].kind).toBe("summary");
+    expect(turns1.turns[0].graft.carriedRefs).toEqual([u1Ref]);
+    expect(turns1.turns[0].graft.carriedUserRef).toBe(u1Ref);
+
+    // 2. Nested graft carrying g1 + verbatim_range [u2..a2] -> resolves carriedUserRef across nested graft & range
+    const idx1 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const g1Ref = `L${idx1.lineById.get(g1Id)!}`;
+    const prep2 = prepareGraft(
+      idx1,
+      sm.getBranch(),
+      "root",
+      [{ ref: g1Ref }, { range: [u2Ref, a2Ref] }],
+      100_000,
+    );
+    expect(prep2.ok).toBe(true);
+    if (!prep2.ok) throw new Error(prep2.message);
+    const g2Id = sm.branchWithSummary(
+      null,
+      "root graft 2",
+      { kind: "acm_graft", version: 1, preserveVm: false, target: "root", targetId: null, origin: { sessionId: sm.getSessionId(), entryId: g1Reply, line: idx1.lineById.get(g1Reply)! }, blocks: prep2.prepared.blocks },
+      true,
+    );
+    const turns2 = (await pi.tools.get("acm_path")!.execute("t26-path2", { view: "turns" }, undefined, undefined, ctx)).structuredContent as any;
+    expect(turns2.turns[0].graft.carriedRefs).toEqual([g1Ref, `${u2Ref}..${a2Ref}`]);
+    expect(turns2.turns[0].graft.carriedUserRef).toBe(u2Ref);
+    const tree2 = (await pi.tools.get("acm_tree")!.execute("t26-tree2", {}, undefined, undefined, ctx)).structuredContent as any;
+    const g2Branch = tree2.branches.find((b: any) => b.active);
+    expect(g2Branch.userTurns).toBe(2);
+    expect(g2Branch.carriedUserTurns).toBe(2);
+
+    // 3. Adding a direct user turn increments userTurns without double-counting carriedUserTurns
+    sm.appendMessage({ role: "user", content: "Follow-up direct turn", timestamp: 6 });
+    const tree3 = (await pi.tools.get("acm_tree")!.execute("t26-tree3", {}, undefined, undefined, ctx)).structuredContent as any;
+    const g2BranchAfterUser = tree3.branches.find((b: any) => b.active);
+    expect(g2BranchAfterUser.userTurns).toBe(3);
+    expect(g2BranchAfterUser.carriedUserTurns).toBe(2);
+
+    // 4. Redacting u1 & u2 removes them from carriedUserTurns, carriedRefs, and carriedUserRef
+    sm.branch(a2);
+    sm.appendContextEdit(u1, null);
+    sm.appendContextEdit(u2, null);
+    sm.branch(g1Reply);
+
+    const treeRed = (await pi.tools.get("acm_tree")!.execute("t26-tree-red", {}, undefined, undefined, ctx)).structuredContent as any;
+    const g1Red = treeRed.branches.find((b: any) => b.active);
+    expect(g1Red.userTurns).toBe(0);
+    expect(g1Red.carriedUserTurns).toBeUndefined();
+
+    const turnsRed = (await pi.tools.get("acm_path")!.execute("t26-path-red", { view: "turns" }, undefined, undefined, ctx)).structuredContent as any;
+    expect(turnsRed.turns[0].graft.carriedRefs).toBeUndefined();
+    expect(turnsRed.turns[0].graft.carriedUserRef).toBeUndefined();
+
+    // And on g2 branch, range [u2..a2] shrinks to just [a2Ref] (u2 redacted)
+    sm.branch(g2Id);
+    const turnsG2Red = (await pi.tools.get("acm_path")!.execute("t26-path-g2red", { view: "turns" }, undefined, undefined, ctx)).structuredContent as any;
+    expect(turnsG2Red.turns[0].graft.carriedRefs).toEqual([g1Ref, a2Ref]);
+    expect(turnsG2Red.turns[0].graft.carriedUserRef).toBeUndefined();
+  });
+});

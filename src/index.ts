@@ -26,10 +26,12 @@ import {
   type SessionIndex,
 } from "./coords.js";
 import {
+  collectCarriedUserIdsInGraft,
   collectDepartedPageIds,
   formatPlainGraftSummary,
   prepareGraft,
   projectAcmContext,
+  resolveCarriedUserRef,
   type AcmGraftDetails,
   type GraftBlock,
   type PreparedGraft,
@@ -167,7 +169,8 @@ const GraftBlockSchema = Type.Union([
   Type.Object({
     ref: Type.String({
       minLength: 2,
-      description: 'Verbatim source node coordinate "L<n>" or "current_user" (carries exact wording and images).',
+      description:
+        'Verbatim source node coordinate "L<n>" or "current_user" (resolves across mid-turn grafts; carries exact wording and images).',
     }),
   }),
   Type.Object({
@@ -195,7 +198,7 @@ const GraftParams = Type.Object({
   to: Type.String({
     minLength: 1,
     description:
-      '"root" (setup only; drops prior turns/compactions), "before_current_turn", or safe "L<n>".',
+      '"before_current_turn" (shed this turn\'s scouting), safe "L<n>" (rewind/branch or leap onto another branch tip), or "root" (drop all prior turns for clean synthesis).',
   }),
   payload: Type.Union(
     [
@@ -231,6 +234,7 @@ const TreeOutputSchema = Type.Object({
       forkFrom: Type.Union([Type.String(), Type.Null()]),
       entries: Type.Integer(),
       userTurns: Type.Integer(),
+      carriedUserTurns: Type.Optional(Type.Integer()),
       estimatedTokens: Type.Integer(),
       lastGraftTarget: Type.Optional(Type.String()),
       lastGraftOrigin: Type.Optional(Type.String()),
@@ -342,7 +346,8 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
     const effective = sliceEffectiveBranch(path);
     let entriesCount = 0;
     let tokens = 0;
-    let turns = 0;
+    const directUserIds = new Set<string>();
+    const carriedUserIds = new Set<string>();
     let lastGraftOrigin: string | undefined;
     let lastGraftTarget: string | undefined;
     for (const e of path) {
@@ -362,8 +367,17 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
       if (!isExcludedBashExecution(e)) {
         tokens += estimateEntryTokens(e, branchIndex);
       }
-      if (e.type === "message" && e.message.role === "user") turns++;
+      if (e.type === "message" && e.message.role === "user") {
+        directUserIds.add(e.id);
+      } else if (e.type === "branch_summary") {
+        collectCarriedUserIdsInGraft(branchIndex, e, carriedUserIds);
+      }
     }
+    let carriedOnlyTurns = 0;
+    for (const id of carriedUserIds) {
+      if (!directUserIds.has(id)) carriedOnlyTurns++;
+    }
+    const turns = directUserIds.size + carriedOnlyTurns;
     // Nearest fork ancestor on this branch (node with >1 child)
     let forkRef: string | null = null;
     for (let i = path.length - 2; i >= 0; i--) {
@@ -413,6 +427,7 @@ function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEnt
       forkFrom: forkRef,
       entries: entriesCount,
       userTurns: turns,
+      ...(carriedOnlyTurns > 0 ? { carriedUserTurns: carriedOnlyTurns } : {}),
       estimatedTokens: tokens,
       ...(lastGraftTarget ? { lastGraftTarget } : {}),
       ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
@@ -585,7 +600,13 @@ function buildTurnsPathPayload(
     writes: NonNullable<NodeEffectSummary["writes"]>;
     commands: NonNullable<NodeEffectSummary["commands"]>;
     pages: Set<string>;
-    graft?: { target?: string; origin?: string | null; blockCount: number };
+    graft?: {
+      target?: string;
+      origin?: string | null;
+      blockCount: number;
+      carriedRefs?: string[];
+      carriedUserRef?: string;
+    };
   }
 
   const accs: TurnAccumulator[] = [];
@@ -620,10 +641,33 @@ function buildTurnsPathPayload(
         const d = entry.details as Partial<AcmGraftDetails> | undefined;
         if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
           const resolvedTarget = resolveGraftTargetDisplay(d, index);
+          const carriedRefs: string[] = [];
+          const seenCarried = new Set<string>();
+          const pushCarried = (label: string) => {
+            if (!seenCarried.has(label)) {
+              seenCarried.add(label);
+              carriedRefs.push(label);
+            }
+          };
+          for (const b of d.blocks) {
+            if (b.kind === "verbatim") {
+              const r = resolveDurableRefLine(b.ref, index);
+              if (r) pushCarried(r);
+            } else if (b.kind === "verbatim_range") {
+              const resolved = b.refs
+                .map((r) => resolveDurableRefLine(r, index))
+                .filter((r): r is string => r !== null);
+              if (resolved.length === 1) pushCarried(resolved[0]!);
+              else if (resolved.length > 1) pushCarried(`${resolved[0]}..${resolved[resolved.length - 1]}`);
+            }
+          }
+          const carriedUserRef = resolveCarriedUserRef(index, entry);
           graftMeta = {
             ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
             origin: resolveDurableRefLine(d.origin, index),
             blockCount: d.blocks.length,
+            ...(carriedRefs.length > 0 ? { carriedRefs } : {}),
+            ...(carriedUserRef ? { carriedUserRef } : {}),
           };
         }
       }
@@ -1041,8 +1085,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "root", "before_current_turn", or any safe "L<n>" with a summary string or ordered { ref } / { range: [start, end] } / { text, refs? } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
-      promptSnippet: 'Graft onto "root", "before_current_turn", or safe "L<n>" with ordered payload',
+        'Graft onto "before_current_turn", any safe "L<n>", or "root" with a summary string or ordered { ref } / { range: [start, end] } / { text, refs? } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
+      promptSnippet: 'Graft onto "before_current_turn", safe "L<n>", or "root" with ordered payload',
       parameters: GraftParams,
       async execute(toolCallId, params: Static<typeof GraftParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;

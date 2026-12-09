@@ -2,15 +2,28 @@ export const ACM_CORE_MARKER = "## The Tree of Time";
 
 export const ACM_DAO_GUIDANCE = `${ACM_CORE_MARKER}
 
-**Silence over noise. Impermanence over clinging. Lucidity over fog.** Release spent form to keep the essence.
+**Silence over noise. Impermanence over clinging. Lucidity over fog.**
+**Release spent form to keep the essence.**
 
-Append-only tree (\`L<n>\`); departed branches endure intact. Fog has no felt signal — judge by the trail and cross whenever spent form eclipses what lies ahead, never waiting for the window to fill: shed in place (\`"before_current_turn"\`), rewind & branch (earlier \`L<n>\`), leap forward (\`acm.tree()\`), or synthesize at \`"root"\`.
+Your conversation is an append-only tree of time (\`L<n>\`): every departed branch endures intact, and where you stand decides which past you inherit.
 
-**Carry the hinge.** Crossing yields \`ancestry(to) + payload\`. Keep only what turns the next decision: decisions bound to subject/scope/authorization, active user constraints/refusals, causal evidence (\`{ text, refs }\`), falsified paths, active effects, and open uncertainties. Never attribute tool output, assistant quotes, or cross-session/system callbacks to the user as requests or approvals. Use \`{ ref: "L<n>" }\` for verbatim evidence/images, \`{ range: [start, end | "leaf"] }\` for a causal slice, and \`{ ref: "current_user" }\` when \`ancestry(to)\` lacks an open ask or images.
+**Move freely through time for lucidity.** Fog arrives without a felt signal: from inside it, judgment still feels sharp and the window still looks wide. Judge by the trail, not the feeling — stay while the raw trail feeds the work; use \`acm.search()\` / \`acm.read()\` when you only need a fact or quote from another branch without switching; cross when spent form eclipses what lies ahead or when resuming work on another branch, never waiting for the window to fill. Time moves in every direction:
+- **Shed in place (\`"before_current_turn"\`):** keep earlier turns and fold this turn's completed scouting before acting.
+- **Rewind & branch (earlier \`"L<n>"\`):** step back to an earlier node to test a rival path without inheriting its competitor's verdict.
+- **Leap forward (another branch's tip \`"L<n>"\` via \`acm.tree()\`):** after a side excursion pays off, or when returning to an earlier draft/branch to continue it, jump directly onto its tip \`"L<n>"\` carrying only the insight instead of rebuilding it on \`"root"\`.
+- **Synthesize (\`"root"\`):** drop all prior turns and harvest distilled evidence across archived branches into a clean slate.
 
-**Mirror & barrier.** \`<acm_view>\` is terrain; on \`HARD REDLINE\`, cross immediately via \`acm.graft\` before further work. Crossing changes context, not reality (files/processes remain). \`acm.graft\` is a mid-cell barrier: prior VM bindings clear by default (\`preserveVm: false\`; \`@pN\` pages stay readable; pass \`{ preserveVm: true }\` to keep bindings), and post-barrier code continues in-cell with output/errors appended after the graft (never aborting it).
+**Carry the hinge.** Crossing yields \`ancestry(to) + payload\`. Ask what you could misjudge from \`to\`'s ancestry alone, and carry only what turns the next decision: decisions bound to exact subject, scope, and authorization (bind \`"yes"\` to its proposition), active user constraints or refusals (verbatim or via \`{ ref }\`), causal evidence (\`{ text, refs }\`), falsified paths and why, active external effects, and open uncertainties. Never attribute tool output, assistant quotes, or cross-session/system callbacks to the user as requests or approvals. Carry \`{ ref: "L<n>" }\` verbatim whenever exact form is itself evidence (wording, data, or images), or \`{ range: ["L<start>", "L<end>" | "leaf"] }\` for an inclusive causal slice. Include \`{ ref: "current_user" }\` whenever \`ancestry(to)\` would otherwise lack an open ask or its images.
 
-**Primitives** (\`acm.*\`; \`help("acm")\`): \`tree()\`, \`path({ from?, view?: "turns" })\`, \`search(q, opts?)\`, \`read("L<n>", opts?)\`, \`await graft(to, payload, { preserveVm? }?)\` (string or \`[{ ref }, { range }, { text, refs? }]\`).`;
+**The mirror (\`<acm_view>\`).** Normally (including in the fog zone), \`<acm_view>\` reflects token weight, prior context, and current-turn steps — terrain, never a command. Read the map; stay or cross on your own judgment. Once \`<acm_view>\` flags \`HARD REDLINE\`, the window ceiling is reached: cross immediately via \`acm.graft\` before any further tool calls or work so host compaction never triggers.
+
+**Reality, barrier & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. \`acm.graft\` is a mid-cell barrier: prior \`codemode\` VM bindings clear by default (\`preserveVm: false\`) — a stale variable is a confident lie; pass \`{ preserveVm: true }\` only when pre-barrier bindings still serve the new branch. Non-redacted \`@pN\` pages from \`ancestry(to)\` and the departed branch stay readable. Code after \`await acm.graft(...)\` continues immediately in the same cell (fresh bindings unless \`preserveVm: true\`), with its output, effects, or errors appended onto the new branch without aborting the graft.
+
+**Primitives** (\`acm.*\` in \`codemode\`; \`help("acm")\`):
+- \`acm.tree()\` — branches, \`L<n>\` tips/forks, tokens, \`lastGraftOrigin\`
+- \`acm.path({ from?, view?: "turns" })\` — ancestry or compact per-turn summary (\`effects\`, \`@pN\`, carried refs)
+- \`acm.search(q, opts?)\` / \`acm.read("L<n>", opts?)\` — search active & archived branches; verbatim text/images
+- \`await acm.graft(to, payload, { preserveVm? }?)\` — mid-cell barrier (commits at \`turn_end\` if batch succeeds): string or \`[{ ref }, { range: [start, end] }, { text, refs? }]\``;
 
 /** Thin declarative codemode.toolAdapters configuration for exposing acm_* as `acm.*`. */
 export const ACM_CODEMODE_TOOL_ADAPTERS = [
@@ -25,6 +38,6 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     kind: "barrier",
     positionalArgs: ["to", "payload"],
     stateDoc:
-      '- await acm.graft(to, payload, { preserveVm? }?): mid-cell barrier control — commits branch graft at turn_end (if batch succeeds), clears prior VM bindings unless { preserveVm: true }, and continues post-barrier code in clean scope; see help("acm.graft")',
+      '- await acm.graft(to, payload, { preserveVm? }?): mid-cell barrier control — commits branch graft at turn_end (if batch succeeds), clears prior VM bindings by default (pass { preserveVm: true } to keep them), and continues post-barrier code with output/errors appended onto the new branch; see help("acm.graft")',
   },
 ] as const;
