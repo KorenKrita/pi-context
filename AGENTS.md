@@ -11,8 +11,9 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `src/index.ts` | 扩展入口（`createAcmExtension` 及默认导出）；注册 5 个 `acm_*` 工具及 `before_agent_start`、`context`、`turn_end`、清理钩子；实现 `acm_path` 的逐节点与 `view: "turns"` 回合视图 |
-| `src/coords.ts` | 会话索引与 `L<n>`（1-indexed `.jsonl` 行号，`n >= 2`）坐标解析；`resolveSetupRootId`、`sliceEffectiveBranch`、`isSafeGraftTarget`、`findNearestSafeEntry`、效果/页/图文提取与 token 估算 |
+| `src/index.ts` | 扩展入口（`createAcmExtension` 及默认导出）；注册 5 个 `acm_*` 工具及 `before_agent_start`、`context`、`turn_end`（含 `appendPostBarrierEntries`）、清理钩子 |
+| `src/queries.ts` | 只读查询工具（`acm_tree`、`acm_path` 节点与 `view: "turns"` 回合视图、`acm_read`、`acm_search`）的参数/输出 Schema、构建器及 `validateSearchRegex` 回溯保护 |
+| `src/coords.ts` | 会话索引（`buildSessionIndex`、`createBranchIndexView`）与 `L<n>`（1-indexed `.jsonl` 行号，`n >= 2`）坐标解析；`resolveSetupRootId`、`sliceEffectiveBranch`、`isSafeGraftTarget`、`findNearestSafeEntry`、效果/页/图文提取与 token 估算 |
 | `src/graft.ts` | `prepareGraft`（校验目标、语义别名、payload 块与 92% 预算保护）、`collectDepartedPageIds`、`formatPlainGraftSummary`、`projectAcmContext`（相邻 `TextContent` 以 `"\n\n"` 合并、保留图文交错顺序、校验 `context_edit(null)` 与跨会话 `/fork` 缺失引用） |
 | `src/telemetry.ts` | 共享分支拓扑计算、用户回合边界临时 `<acm_view>` 视口与单轮中段步骤拆解临时 `<acm_view>`（纯内存基准、4 步冷却下限、`min(60k, max(20k, 12% window))` 步长 / 10 步兜底 / 48% 起雾线 / 84% 红线豁免） |
 | `src/guidance.ts` | 注入给模型的英文 `<acm_core>` 引导文案（`ACM_DAO_GUIDANCE`）与导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS` |
@@ -45,15 +46,15 @@
 
 ## 与 `pi-codemode` 的薄适配契约
 
-- `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "barrier"`）。**运行时注意**：`pi-codemode` 实际从宿主 Pi 的 `settings.json`（及其同步源模板）的 `codemode.toolAdapters` 读取配置；仅修改 `src/guidance.ts` 不会自动生效，改动适配器声明或 `stateDoc` 时必须同步宿主配置。
-- `branch_summary.details` 写入 `preserveVm`（默认 `false`，显式传 `{ preserveVm: true }` 时为 `true`）与 `handedOffPageIds`：`pi-codemode` 据此在分支切换时按需清空或保活 QuickJS VM，并续接离开分支与屏障后创建的 `@pN` 页。
+- `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "barrier"`、`stateDoc`、`helpDescription`）。**运行时注意**：`pi-codemode` 实际从宿主 Pi 的 `settings.json`（及其同步源模板）的 `codemode.toolAdapters` 读取配置；仅修改 `src/guidance.ts` 不会自动生效，改动适配器声明、`stateDoc` 或 `helpDescription` 时必须同步宿主配置。
+- `branch_summary.details` 写入 `preserveVm`（默认 `false`，显式传 `{ preserveVm: true }` 时为 `true`）、`structuredPageHandoff: true` 与显式 `handedOffPageIds` 数组（无页时为 `[]`）：`pi-codemode` 据此在分支切换时按需清空或保活 QuickJS VM，并续接离开分支与屏障后创建的 `@pN` 页。
 
 ## 本地验证与文档约定
 
 ```bash
-bun run verify     # 运行 bun test && tsc --noEmit
+bun run verify     # 运行 bun test && bun run typecheck
 bun test           # 仅跑单元测试与 QuickJS 集成用例
-bun run typecheck  # 仅跑 tsc --noEmit
+bun run typecheck  # 运行 tsc --noEmit && tsc -p tsconfig.test.json --noEmit（覆盖 src/ 与 test/）
 ```
 
 - 公开文档（`README.md` 默认中文、`README.en.md` 英文镜像）面向终端用户，不放本机绝对路径或私有脚本；改动 `ACM_DAO_GUIDANCE` 时同步更新两份 README 中的原文块。
