@@ -631,6 +631,9 @@ export function collectDepartedPageIds(
   const ids = new Set<string>();
   for (const entry of departed) {
     if (index.hiddenIds.has(entry.id)) continue;
+    // Single-hop handoff: carry only pages directly produced on the departed branch,
+    // without recursively snowballing handedOffPageIds from prior grafts/compactions.
+    if (entry.type === "branch_summary" || entry.type === "compaction") continue;
     for (const pid of extractNodePageIds(entry)) {
       if (!hiddenPageIds.has(pid)) ids.add(pid);
     }

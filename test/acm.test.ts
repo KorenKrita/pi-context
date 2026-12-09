@@ -20,6 +20,7 @@ import {
   type AcmGraftDetails,
   type MidTurnBaseline,
 } from "../src/index.js";
+import { collectDepartedPageIds } from "../src/graft.js";
 
 interface FakeSession {
   sessionId: string;
@@ -3807,5 +3808,50 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const aCmLine = `L${sm.getEntries().findIndex((e) => e.id === aCm) + 2}`;
     expect(resNested.hits.map((h: any) => h.ref)).not.toContain(aCmLine);
     expect(u1).toBeTruthy();
+  });
+
+  test("28. collectDepartedPageIds hands off only pages produced directly on the departed branch (single-hop, no snowballing across grafts)", async () => {
+    const sm = createFakeSession("sess-single-hop-pages");
+    sm.append({ type: "message", message: { role: "user", content: "turn 1" } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "t1",
+        toolName: "codemode",
+        content: [{ type: "text", text: "big output 1" }],
+        details: { pageId: "p1" },
+      },
+    } as any);
+    // Graft #1 departs branch containing p1 -> hands off p1
+    const idx1 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const handed1 = collectDepartedPageIds(idx1, sm.getBranch(), null);
+    expect(handed1).toEqual(["p1"]);
+
+    sm.branchWithSummary(null, "graft 1", { kind: "acm_graft", version: 1, preserveVm: false, target: "root", targetId: null, origin: null, handedOffPageIds: handed1, blocks: [] }, true);
+    // On the new branch, p2 is produced directly (and p3 via post-barrier custom_message)
+    sm.append({
+      type: "custom_message",
+      customType: "acm:post_barrier",
+      content: "post",
+      display: false,
+      details: { pageIds: ["p2"] },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "t2",
+        toolName: "codemode",
+        content: [{ type: "text", text: "big output 3" }],
+        details: { pageId: "p3" },
+      },
+    } as any);
+
+    // Graft #2 departs branch containing branch_summary(handedOffPageIds:["p1"]), post_barrier(p2), and toolResult(p3)
+    // Must hand off ONLY ["p2", "p3"] — NOT recursively snowball "p1"!
+    const idx2 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const handed2 = collectDepartedPageIds(idx2, sm.getBranch(), null);
+    expect(handed2).toEqual(["p2", "p3"]);
   });
 });
