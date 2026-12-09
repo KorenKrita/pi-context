@@ -3868,7 +3868,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       customType: "acm:post_barrier",
       content: "post",
       display: false,
-      details: { pageIds: ["p2"] },
+      details: { pageIds: ["p2"], handedOffPageIds: ["p99"] },
     } as any);
     sm.append({
       type: "message",

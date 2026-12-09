@@ -452,7 +452,11 @@ function addValidPageId(set: Set<string>, raw: unknown): void {
  * Extracts authoritative page IDs produced or handed off by this entry
  * (does not scrape incidental prose mentions of @pN).
  */
-export function extractNodePageIds(entry: SessionEntry): string[] {
+export function extractNodePageIds(
+  entry: SessionEntry,
+  opts?: { includeHandedOff?: boolean },
+): string[] {
+  const includeHandedOff = opts?.includeHandedOff !== false;
   const ids = new Set<string>();
   if (entry.type === "message" && entry.message.role === "toolResult") {
     const d = (entry.message as { details?: { pageId?: unknown; pageIds?: unknown } }).details;
@@ -467,11 +471,11 @@ export function extractNodePageIds(entry: SessionEntry): string[] {
     if (Array.isArray(d?.pageIds)) {
       for (const raw of d.pageIds) addValidPageId(ids, raw);
     }
-    if (Array.isArray(d?.handedOffPageIds)) {
+    if (includeHandedOff && Array.isArray(d?.handedOffPageIds)) {
       for (const raw of d.handedOffPageIds) addValidPageId(ids, raw);
     }
   }
-  if (entry.type === "branch_summary" || entry.type === "compaction") {
+  if (includeHandedOff && (entry.type === "branch_summary" || entry.type === "compaction")) {
     const handedOff = (entry.details as { handedOffPageIds?: unknown } | undefined)?.handedOffPageIds;
     if (Array.isArray(handedOff)) {
       for (const raw of handedOff) addValidPageId(ids, raw);

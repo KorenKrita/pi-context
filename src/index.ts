@@ -178,7 +178,7 @@ const GraftBlockSchema = Type.Union([
       minItems: 2,
       maxItems: 2,
       description:
-        'Inclusive causal range [start, end] along parentId ancestry (start: "L<n>" or "current_user"; end: "L<n>", "current_user", or "leaf" for latest visible content before this graft turn).',
+        'Inclusive causal range [start, end] along parentId ancestry (start: "L<n>" or "current_user"; end: "L<n>", "current_user", or "leaf" for the latest eligible content before the calling tool batch, including earlier steps of this user turn).',
     }),
   }),
   Type.Object({
@@ -1028,7 +1028,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_read",
       label: "ACM Read",
       description:
-        'Read verbatim text and attached images from node "L<n>" with line paging (offset/limit) and char cap (maxChars default 16000, 0 = unlimited; charOffset).',
+        'Read visible text from node "L<n>" (tool calls are summarized; attached images accompany the first slice) with line paging (offset/limit) and char cap (maxChars default 16000, 0 = unlimited; charOffset).',
       promptSnippet: 'Read verbatim text and images from node "L<n>" (supports offset/limit/maxChars/charOffset)',
       parameters: ReadParams,
       outputSchema: ReadOutputSchema,
@@ -1059,7 +1059,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_search",
       label: "ACM Search",
       description:
-        'Search active and archived session branches with optional scope, regex, role, and limit filters, returning L<n> hits with onActivePath and snippets.',
+        'Search active and archived session branches (excluding the calling assistant message) with optional scope, regex, role, and limit filters, returning L<n> hits with onActivePath and snippets.',
       promptSnippet: "Search active and archived branches, returning hits with L<n> refs",
       parameters: SearchParams,
       outputSchema: SearchOutputSchema,
@@ -1088,7 +1088,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "before_current_turn", any safe "L<n>", or "root" with a summary string or ordered { ref } / { range: [start, end] } / { text, refs? } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
+        'Graft onto "before_current_turn", any safe "L<n>", or "root" with a summary string or ordered { ref } / { range: [start, end] } / { text, optional refs } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
       promptSnippet: 'Graft onto "before_current_turn", safe "L<n>", or "root" with ordered payload',
       parameters: GraftParams,
       async execute(toolCallId, params: Static<typeof GraftParams>, _sig, _upd, ctx) {
