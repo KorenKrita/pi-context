@@ -821,6 +821,131 @@ function buildReadPayload(index: SessionIndex, params: Static<typeof ReadParams>
   };
 }
 
+const MAX_SEARCH_REGEX_LENGTH = 500;
+
+/**
+ * Inspects a search regex pattern for length limits and catastrophic-backtracking
+ * constructs (nested quantifiers or excessive unbounded wildcard runs).
+ * Returns an error message when rejected, or null when safe to compile.
+ */
+function validateSearchRegex(pattern: string): string | null {
+  if (pattern.length > MAX_SEARCH_REGEX_LENGTH) {
+    return `Invalid regex: pattern length (${pattern.length}) exceeds maximum of ${MAX_SEARCH_REGEX_LENGTH} characters.`;
+  }
+
+  interface GroupFrame {
+    hasQuantifier: boolean;
+  }
+
+  const stack: GroupFrame[] = [];
+  let inCharClass = false;
+  let lastAtomWasGroup = false;
+  let lastClosedGroupHadQuantifier = false;
+  let unboundedWildcardRuns = 0;
+
+  const readQuantifierAt = (idx: number): { end: number; unboundedOrRepeated: boolean } | null => {
+    const ch = pattern[idx];
+    if (ch === "+" || ch === "*") {
+      const next = pattern[idx + 1] === "?" ? idx + 2 : idx + 1;
+      return { end: next, unboundedOrRepeated: true };
+    }
+    if (ch === "?") {
+      const next = pattern[idx + 1] === "?" ? idx + 2 : idx + 1;
+      return { end: next, unboundedOrRepeated: false };
+    }
+    if (ch === "{") {
+      const m = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(idx));
+      if (m) {
+        const min = Number(m[1]);
+        const hasComma = m[2] !== undefined;
+        const max = m[3] ? Number(m[3]) : undefined;
+        const after = idx + m[0].length + (pattern[idx + m[0].length] === "?" ? 1 : 0);
+        const repeated = hasComma ? max === undefined || max > 1 : min > 1;
+        return { end: after, unboundedOrRepeated: repeated };
+      }
+    }
+    return null;
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i++; // skip escaped character
+      lastAtomWasGroup = false;
+      lastClosedGroupHadQuantifier = false;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") {
+        inCharClass = false;
+        lastAtomWasGroup = false;
+        lastClosedGroupHadQuantifier = false;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      lastAtomWasGroup = false;
+      lastClosedGroupHadQuantifier = false;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasQuantifier: false });
+      // Skip non-capturing / lookaround / named-group headers without treating "?" as a quantifier
+      if (pattern[i + 1] === "?") {
+        const rest = pattern.slice(i + 2);
+        if (rest.startsWith("<=") || rest.startsWith("<!")) {
+          i += 3;
+        } else if (rest.startsWith(":") || rest.startsWith("=") || rest.startsWith("!")) {
+          i += 2;
+        } else if (rest.startsWith("<")) {
+          const closeAngle = pattern.indexOf(">", i + 3);
+          if (closeAngle > 0) i = closeAngle;
+        }
+      }
+      lastAtomWasGroup = false;
+      lastClosedGroupHadQuantifier = false;
+      continue;
+    }
+    if (ch === ")") {
+      const frame = stack.pop();
+      lastAtomWasGroup = true;
+      lastClosedGroupHadQuantifier = Boolean(frame?.hasQuantifier);
+      if (frame?.hasQuantifier && stack.length > 0) {
+        stack[stack.length - 1]!.hasQuantifier = true;
+      }
+      continue;
+    }
+
+    const q = readQuantifierAt(i);
+    if (q) {
+      if (q.unboundedOrRepeated) {
+        if (lastAtomWasGroup && lastClosedGroupHadQuantifier) {
+          return "Invalid regex: nested quantifier detected (potential catastrophic backtracking).";
+        }
+        if (stack.length > 0) {
+          stack[stack.length - 1]!.hasQuantifier = true;
+        }
+        if (i > 0 && pattern[i - 1] === "." && (i < 2 || pattern[i - 2] !== "\\")) {
+          unboundedWildcardRuns++;
+          if (unboundedWildcardRuns >= 3) {
+            return "Invalid regex: too many unbounded wildcard quantifiers (potential catastrophic backtracking).";
+          }
+        }
+      }
+      lastAtomWasGroup = false;
+      lastClosedGroupHadQuantifier = false;
+      i = q.end - 1;
+      continue;
+    }
+
+    lastAtomWasGroup = false;
+    lastClosedGroupHadQuantifier = false;
+  }
+
+  return null;
+}
+
 function buildSearchPayload(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
@@ -834,6 +959,10 @@ function buildSearchPayload(
 
   let matcher: (text: string) => number;
   if (params.regex) {
+    const regexErr = validateSearchRegex(params.query);
+    if (regexErr) {
+      return { error: regexErr };
+    }
     let re: RegExp;
     try {
       re = new RegExp(params.query, ignoreCase ? "i" : "");

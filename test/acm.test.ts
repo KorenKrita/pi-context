@@ -3921,4 +3921,32 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(viewA.hiddenIds.has(aMsg.id)).toBe(true);
     expect(viewA.replacements.get(bMsg.id)).toBe("archived-b-replaced");
   });
+
+  test("30. acm_search rejects overly long regexes and nested quantifiers while allowing safe regex patterns", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-regex-guard");
+    sm.append({ type: "message", message: { role: "user", content: "token ARCHIVED_NEEDLE_42 foo bar" } } as any);
+    const searchTool = h.tools.get("acm_search");
+    const ctx = { sessionManager: sm };
+
+    // Over-length regex (> 500 chars) is rejected
+    const tooLong = await searchTool.execute("r1", { query: "a".repeat(501), regex: true }, undefined, undefined, ctx);
+    expect(tooLong.isError).toBe(true);
+    expect(tooLong.content[0].text).toMatch(/exceeds maximum of 500/);
+
+    // Direct, indirect, lazy, and braced nested quantifiers are rejected
+    for (const bad of ["(a+)+", "((a*))+", "(\\w+){2,}", "(?:a+?)+", ".*.*.*"]) {
+      const res = await searchTool.execute("r-bad", { query: bad, regex: true }, undefined, undefined, ctx);
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toMatch(/backtracking|nested quantifier|wildcard/i);
+    }
+
+    // Safe regexes including char classes containing '+' and non-nested alternations still work
+    for (const good of ["ARCHIVED_NEEDLE_\\d+", "(foo|bar)+", "[a+]+", "token.*42"]) {
+      const res = await searchTool.execute("r-good", { query: good, regex: true }, undefined, undefined, ctx);
+      expect(res.isError).toBeUndefined();
+      const payload = JSON.parse(res.content[0].text);
+      expect(payload.count).toBe(1);
+    }
+  });
 });
