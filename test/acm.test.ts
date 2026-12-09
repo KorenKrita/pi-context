@@ -5501,10 +5501,18 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(searchTool.prepareArguments!(sArgs)).toBe(sArgs);
 
     // Every registered ACM tool's first sentence fits well within the 240-char budget
+    // Match pi-codemode compactFirstSentence boundary (do not stop at `?` before closing `}`/`]`/`)`).
     for (const name of ["acm_tree", "acm_path", "acm_read", "acm_search", "acm_graft"]) {
       const desc = h.tools.get(name)!.description ?? "";
-      const m = desc.match(/^.*?[.!?](?=\s|$)/);
-      const firstSentence = m ? m[0] : desc;
+      const compact = desc.trim().replace(/\s+/g, " ");
+      let end = -1;
+      for (const m of compact.matchAll(/[.!?](?=\s|$)/g)) {
+        const idx = m.index ?? -1;
+        if (m[0] === "?" && /^\s*[}\])]/.test(compact.slice(idx + 1))) continue;
+        end = idx;
+        break;
+      }
+      const firstSentence = end === -1 ? compact : compact.slice(0, end + 1);
       expect(firstSentence.length).toBeLessThanOrEqual(240);
     }
   });
