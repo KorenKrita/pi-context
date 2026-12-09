@@ -57,7 +57,7 @@ pi -e ./pi-context/src/index.ts
   { "tool": "acm_tree", "namespace": "acm", "method": "tree", "kind": "direct", "readOnly": true },
   { "tool": "acm_path", "namespace": "acm", "method": "path", "kind": "direct", "readOnly": true },
   { "tool": "acm_read", "namespace": "acm", "method": "read", "kind": "direct", "positionalArgs": ["ref"], "readOnly": true },
-  { "tool": "acm_search", "namespace": "acm", "method": "search", "kind": "direct", "positionalArgs": ["query"], "readOnly": true },
+  { "tool": "acm_search", "namespace": "acm", "method": "search", "kind": "direct", "positionalArgs": ["pattern"], "readOnly": true },
   {
     "tool": "acm_graft",
     "namespace": "acm",

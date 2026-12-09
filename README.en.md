@@ -57,7 +57,7 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
   { "tool": "acm_tree", "namespace": "acm", "method": "tree", "kind": "direct", "readOnly": true },
   { "tool": "acm_path", "namespace": "acm", "method": "path", "kind": "direct", "readOnly": true },
   { "tool": "acm_read", "namespace": "acm", "method": "read", "kind": "direct", "positionalArgs": ["ref"], "readOnly": true },
-  { "tool": "acm_search", "namespace": "acm", "method": "search", "kind": "direct", "positionalArgs": ["query"], "readOnly": true },
+  { "tool": "acm_search", "namespace": "acm", "method": "search", "kind": "direct", "positionalArgs": ["pattern"], "readOnly": true },
   {
     "tool": "acm_graft",
     "namespace": "acm",
@@ -75,10 +75,10 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
 
 | Pi tool | `codemode` call | Purpose |
 | :--- | :--- | :--- |
-| `acm_tree` | `acm.tree()` | Map all branches, tips (`L<n>`), fork points, departed-branch `headline`, effective entry/turn/token counts, and `lastGraftOrigin`. |
-| `acm_path` | `acm.path(opts?)` | Walk causal `parentId` ancestry (`view: "nodes"` default or compact `view: "turns"` with file/command effects and `@pN` pages). |
-| `acm_read` | `acm.read(ref, opts?)` | Read verbatim text and attached images from any `L<n>` (line paging + `maxChars`/`charOffset`, `maxChars: 0` for unlimited). |
-| `acm_search` | `acm.search(query, opts?)` | Search active and archived branches (`scope`, `regex`, `role`, `limit`), returning `{ query, scope, count, hits }`. |
+| `acm_tree` | `acm.tree()` | Map all branches, tips (`L<n>`), `forkFrom`, departed-branch `headline`, effective entry/turn/`tokens` (estimated), and `lastGraftOrigin`. |
+| `acm_path` | `acm.path(opts?)` | Walk causal `parentId` ancestry (1-based `offset`; default `view: "nodes"` returns `nodes`, `view: "turns"` returns `turns`, with `effects`, `@pN` pages, and `nextOffset`). |
+| `acm_read` | `acm.read(ref, opts?)` | Read verbatim text and attached images from any `L<n>` with 1-based line paging (`offset`/`limit`/`lineNumbers`) and 0-based `charOffset`/`maxChars` (`maxChars: 0` unlimited; truncated reads return `next`). |
+| `acm_search` | `acm.search(pattern, opts?)` | Search active and archived branches (default: literal, case-insensitive; supports `scope`, `regex`/`literal`, `ignoreCase`/`caseSensitive`, `role`, `limit`), returning `{ pattern, scope, count, truncated, matches }`. |
 | `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | Mid-cell barrier graft onto `"root"`, `"before_current_turn"`, or any safe `"L<n>"` with a required departed-branch `headline` and a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload (supports `"current_user"` and range `"leaf"`); clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
 
 ### Examples
@@ -136,10 +136,10 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 **Reality, barrier & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. `acm.graft` is a mid-cell barrier: prior `codemode` VM bindings clear by default (`preserveVm: false`) — a stale variable is a confident lie; pass `{ preserveVm: true }` only when pre-barrier bindings still serve the new branch. Non-redacted `@pN` pages from `ancestry(to)` or created directly on the departed branch stay readable (one hop; `page.pin("pN")` keeps across crossings). Code after `await acm.graft(...)` continues immediately in the same cell, with its output, effects, or errors appended onto the new branch without aborting the graft.
 
 **Primitives** (`acm.*` in `codemode`; `help("acm")`):
-- `acm.tree()` — branches, `L<n>` tips/forks, tokens, `lastGraftOrigin`
-- `acm.path({ from?, view?: "turns" })` — ancestry or compact per-turn summary (`effects`, `@pN`, carried refs)
-- `acm.search(q, opts?)` / `acm.read("L<n>", opts?)` — search active & archived branches; verbatim text/images
-- `await acm.graft(to, headline, payload, { preserveVm? }?)` — barrier (`headline` labels departed branch): string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `acm.tree()` -> `{ branches: [{ tip, forkFrom, tokens }] }`
+- `acm.path({ from?, view?: "nodes" | "turns" })` -> `{ view, nodes | turns }` (1-based `offset`)
+- `acm.search(pattern, opts?)` -> `{ matches, truncated }`; `acm.read("L<n>", opts?)` -> `{ text, next? }` (`offset` 1-based, `charOffset` 0-based)
+- `await acm.graft(to, headline, payload, { preserveVm? }?)` — barrier (`headline` = departed branch): string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---
