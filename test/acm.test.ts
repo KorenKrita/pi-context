@@ -8,7 +8,11 @@ import {
   ACM_CORE_MARKER,
   ACM_DAO_GUIDANCE,
   buildSessionIndex,
+  buildArchiveCandidates,
   buildTurnViewport,
+  evaluateArchiveHints,
+  resolveEffectiveThreshold,
+  selectArchiveHints,
   createBranchIndexView,
   computeBranchCalibration,
   createAcmExtension,
@@ -4331,5 +4335,355 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(viewReplaced).not.toBeNull();
     expect(viewReplaced!).toContain('"Redacted summary replacement"');
     expect(viewReplaced!).not.toContain("Legacy synthesis body here");
+  });
+
+  test("35. L1 archive terrain reminder triggers only on user runs, enforces redaction, surfaces top 2 neutral lines in <acm_view>, and caches/clears cleanly", async () => {
+    const sm = createFakeSession("sess-l1-e2e");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "Design payment retry policy; never touch legacy billing table" } } as any);
+    const a1 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Drafted retry backoff spec." }] },
+    } as any);
+    const secret = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "TOP_SECRET_API_KEY_999" }] },
+    } as any);
+    sm.appendContextEdit(secret.id, null);
+
+    // Depart branch 1 onto root (so branch 1 is now archived; active branch starts clean with 0 prior tool calls!)
+    const h = createHarness();
+    const gCall = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g", name: "acm_graft", arguments: {} }] },
+    } as any);
+    await h.tools.get("acm_graft")!.execute(
+      "tc-g",
+      { to: "root", headline: "Payment retry draft & billing constraint", payload: [{ text: "Switching to webhook task." }] },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-g", toolName: "acm_graft", content: [{ type: "text", text: "Graft staged -> root" }] },
+    } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: gCall.id, toolResults: [{ isError: false }] }, { sessionManager: sm });
+
+    let classifyCalls = 0;
+    let seenPayloadJson = "";
+    let seenQuestions: Record<string, any> = {};
+    const mockRegistry = {
+      findOfType: (_type: string, provider: string, id: string) => ({ id, provider, type: "classifier" }),
+      classify: async (_model: any, context: any) => {
+        classifyCalls++;
+        seenPayloadJson = JSON.stringify(context.state);
+        seenQuestions = context.questions;
+        return {
+          stopReason: "stop",
+          model: "jev-latest",
+          answers: {
+            b0_has_binding_constraint: { type: "bool", probability: 0.91 },
+            b0_has_reusable_fact: { type: "bool", probability: 0.40 },
+            b0_is_resumable_draft: { type: "bool", probability: 0.85 },
+            b0_is_falsified_premise: { type: "bool", probability: 0.10 },
+            b0_already_carried_on_active_branch: { type: "bool", probability: 0.12 },
+            b0_generic_keyword_overlap_only: { type: "bool", probability: 0.15 },
+          },
+        };
+      },
+    };
+
+    const baseCtx = { sessionManager: sm, model: { contextWindow: 200_000 }, modelRegistry: mockRegistry };
+
+    // 1. Custom run must NEVER invoke classifier
+    await h.emit(
+      "before_agent_start",
+      { messageType: "custom", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      baseCtx,
+    );
+    expect(classifyCalls).toBe(0);
+
+    // 2. User run invokes classifier ONCE with 6 parallel bool questions and strictly redacted state
+    const promptText = "Now let's resume payment retry policy and update billing";
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: promptText, systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      baseCtx,
+    );
+    expect(classifyCalls).toBe(1);
+    expect(Object.keys(seenQuestions).sort()).toEqual([
+      "b0_already_carried_on_active_branch",
+      "b0_generic_keyword_overlap_only",
+      "b0_has_binding_constraint",
+      "b0_has_reusable_fact",
+      "b0_is_falsified_premise",
+      "b0_is_resumable_draft",
+    ]);
+    expect(seenPayloadJson).toContain("Payment retry draft & billing constraint");
+    expect(seenPayloadJson).not.toContain("TOP_SECRET_API_KEY_999");
+
+    // 3. Repeat same (leafIdBeforeUser, normalizedPrompt) hits cache (no second classifier call)
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "  Now   let's resume payment retry policy and update billing  ", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      baseCtx,
+    );
+    expect(classifyCalls).toBe(1);
+
+    // 4. Append user message (as Pi does after before_agent_start) and run context_with_system -> renders neutral terrain line in <acm_view> even with 0 prior tool calls!
+    const uNext = sm.append({ type: "message", message: { role: "user", content: promptText } } as any);
+    const msgs = [{ role: "user", content: promptText }];
+    const projected = await h.emit("context_with_system", { messages: msgs }, baseCtx);
+    expect(projected).toBeDefined();
+    const userOut = (projected.messages[0] as { content: string }).content;
+    expect(userOut).toContain("<acm_view>");
+    expect(userOut).toContain("archived branches:");
+    expect(userOut).toContain('[constraint] "Payment retry draft & billing constraint"');
+    // Neutral terrain only: no imperative action command
+    expect(userOut).not.toContain("acm.read");
+
+    // 5. Mid-turn toolResult must NEVER trigger archive hints
+    const midOut = await h.emit(
+      "context_with_system",
+      { messages: [{ role: "user", content: promptText }, { role: "toolResult", content: "ok" }] },
+      baseCtx,
+    );
+    expect(midOut).toBeUndefined();
+    expect(classifyCalls).toBe(1);
+
+    // 6. session_tree clears cache -> re-running before_agent_start on same prompt calls classifier again
+    await h.emit("session_tree", {}, baseCtx);
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: promptText, systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      baseCtx,
+    );
+    expect(classifyCalls).toBe(2);
+
+    // 7. agent_settled clears cache as well
+    await h.emit("agent_settled", {}, baseCtx);
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: promptText, systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      baseCtx,
+    );
+    expect(classifyCalls).toBe(3);
+
+    // 8. disableTelemetry or archiveHints.enabled=false skips classifier completely
+    const hOff = createHarness({ archiveHints: { enabled: false } });
+    await hOff.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: promptText, systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      baseCtx,
+    );
+    expect(classifyCalls).toBe(3);
+    expect(u1.id && a1.id && uNext.id).toBeTruthy();
+  });
+
+  test("36. L1 archive hints apply per-provider calibrated threshold (0.65 Jev/Gemini vs 0.80 Azure 1.0 via header or model) and enforce display gates", async () => {
+    // Unit check resolveEffectiveThreshold
+    const cfg = { threshold: 0.65, azureThreshold: 0.80 };
+    expect(resolveEffectiveThreshold("jev-latest", cfg)).toBe(0.65);
+    expect(resolveEffectiveThreshold("gemini-decision-1", cfg)).toBe(0.65);
+    expect(resolveEffectiveThreshold("azure-decision-1.1", cfg)).toBe(0.65);
+    expect(resolveEffectiveThreshold("microsoft-decision-1", cfg)).toBe(0.80);
+    expect(resolveEffectiveThreshold("azure-decision-1", cfg)).toBe(0.80);
+
+    // Unit check selectArchiveHints gating & binding-constraint exception & top-2 cap
+    const candidates = [
+      { tip: "L10", tipLine: 10, displayLabel: "Carried branch", synthesis: [], recentExcerpts: [] },
+      { tip: "L20", tipLine: 20, displayLabel: "Generic overlap fact", synthesis: [], recentExcerpts: [] },
+      { tip: "L30", tipLine: 30, displayLabel: "Binding constraint despite overlap", synthesis: [], recentExcerpts: [] },
+      { tip: "L40", tipLine: 40, displayLabel: "Resumable draft", synthesis: [], recentExcerpts: [] },
+      { tip: "L50", tipLine: 50, displayLabel: "Falsified premise", synthesis: [], recentExcerpts: [] },
+    ];
+    const answers: Record<string, any> = {
+      // b0: high constraint, but already carried -> MUST BE SUPPRESSED
+      b0_has_binding_constraint: { type: "bool", probability: 0.99 },
+      b0_already_carried_on_active_branch: { type: "bool", probability: 0.72 },
+      b0_generic_keyword_overlap_only: { type: "bool", probability: 0.10 },
+      // b1: high fact, but generic overlap >= 0.60 -> MUST BE SUPPRESSED
+      b1_has_reusable_fact: { type: "bool", probability: 0.90 },
+      b1_already_carried_on_active_branch: { type: "bool", probability: 0.10 },
+      b1_generic_keyword_overlap_only: { type: "bool", probability: 0.65 },
+      // b2: high constraint + generic overlap >= 0.60 + NOT carried -> EXCEPTION: MUST SURFACE!
+      b2_has_binding_constraint: { type: "bool", probability: 0.82 },
+      b2_already_carried_on_active_branch: { type: "bool", probability: 0.20 },
+      b2_generic_keyword_overlap_only: { type: "bool", probability: 0.70 },
+      // b3: resumable draft 0.91 -> passes, #1
+      b3_is_resumable_draft: { type: "bool", probability: 0.91 },
+      b3_already_carried_on_active_branch: { type: "bool", probability: 0.10 },
+      b3_generic_keyword_overlap_only: { type: "bool", probability: 0.15 },
+      // b4: falsified premise 0.75 -> passes at 0.65, would be #3 (trimmed by maxHints=2)
+      b4_is_falsified_premise: { type: "bool", probability: 0.75 },
+      b4_already_carried_on_active_branch: { type: "bool", probability: 0.10 },
+      b4_generic_keyword_overlap_only: { type: "bool", probability: 0.10 },
+    };
+
+    const picked = selectArchiveHints(candidates, answers, 0.65, 2);
+    expect(picked.map((x) => [x.tip, x.tag])).toEqual([
+      ["L40", "draft"],
+      ["L30", "constraint"],
+    ]);
+
+    // End-to-end failover header detection: requested jev-latest, response header reports microsoft-decision-1 -> 0.74 rejected, 0.84 accepted
+    const sm = createFakeSession("sess-azure-cal");
+    sm.append({ type: "message", message: { role: "user", content: "Old branch A" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Finding A" }] } } as any);
+    sm.branchWithSummary(null, "headline: Old branch A\ntarget: root | origin: L3", {
+      kind: "acm_graft",
+      version: 1,
+      headline: "Old branch A",
+      preserveVm: false,
+      target: "root",
+      targetId: null,
+      origin: null,
+      blocks: [{ kind: "synthesis", text: "New branch" }],
+    }, true);
+
+    const runWithScore = async (prob: number, headerModel?: string) =>
+      evaluateArchiveHints({
+        allEntries: sm.getEntries(),
+        activeBranch: sm.getBranch(),
+        sessionId: sm.getSessionId(),
+        activeLeafId: sm.getLeafId(),
+        userPrompt: "Check finding A",
+        config: {
+          enabled: true,
+          provider: "typesafe",
+          model: "jev-latest",
+          threshold: 0.65,
+          azureThreshold: 0.80,
+          timeoutMs: 2500,
+          maxHints: 2,
+          maxCandidates: 6,
+        },
+        ctx: {
+          modelRegistry: {
+            findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+            classify: async (_m: any, _c: any, opts: any) => {
+              if (headerModel) {
+                await opts?.onResponse?.({ status: 200, headers: { "x-systemone-upstream-model": headerModel } }, _m);
+              }
+              return {
+                stopReason: "stop",
+                model: "jev-latest",
+                answers: {
+                  b0_has_reusable_fact: { type: "bool", probability: prob },
+                  b0_already_carried_on_active_branch: { type: "bool", probability: 0.1 },
+                  b0_generic_keyword_overlap_only: { type: "bool", probability: 0.1 },
+                },
+              };
+            },
+          },
+        } as any,
+      });
+
+    // 0.74 passes on jev-latest (threshold 0.65)
+    expect((await runWithScore(0.74)).length).toBe(1);
+    // 0.74 rejected on Azure 1.0 failover header (threshold 0.80)
+    expect((await runWithScore(0.74, "microsoft-decision-1")).length).toBe(0);
+    // 0.84 passes on Azure 1.0 failover header (threshold 0.80)
+    expect((await runWithScore(0.84, "microsoft-decision-1")).length).toBe(1);
+  });
+
+  test("37. L1 archive hints fail open on missing classifier/timeout/error, cap state size under 32k budget, and exclude fully redacted archived branches", async () => {
+    const sm = createFakeSession("sess-failopen");
+    const u0 = sm.append({ type: "message", message: { role: "user", content: "Shared root question" } } as any);
+    // Archived branch 1: completely redacted exclusive tail -> MUST be excluded from candidates!
+    const secretOnly = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "ONLY_REDACTED_SECRET" }] },
+    } as any);
+    sm.appendContextEdit(secretOnly.id, null);
+
+    // Fork back to u0 and create archived branch 2 with huge text
+    sm.leafId = u0.id;
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Huge log: " + "A".repeat(40_000) }] } } as any);
+
+    // Fork back to u0 for active branch
+    sm.leafId = u0.id;
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Active work" }] } } as any);
+
+    // 1. Fully redacted archived branch is omitted from candidates (never leaks shared ancestor u0)
+    const { candidates } = buildArchiveCandidates(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.getLeafId());
+    expect(candidates.length).toBe(1);
+    expect(JSON.stringify(candidates)).not.toContain("ONLY_REDACTED_SECRET");
+    expect(JSON.stringify(candidates)).not.toContain("Shared root question");
+
+    const baseCfg = {
+      enabled: true,
+      provider: "typesafe",
+      model: "jev-latest",
+      threshold: 0.65,
+      azureThreshold: 0.80,
+      timeoutMs: 60,
+      maxHints: 2,
+      maxCandidates: 6,
+    };
+
+    // 2. Missing classifier fails open silently
+    expect(
+      await evaluateArchiveHints({
+        allEntries: sm.getEntries(),
+        activeBranch: sm.getBranch(),
+        sessionId: sm.getSessionId(),
+        activeLeafId: sm.getLeafId(),
+        userPrompt: "Next",
+        config: baseCfg,
+        ctx: { modelRegistry: { findOfType: () => undefined, classify: async () => ({}) } } as any,
+      }),
+    ).toEqual([]);
+
+    // 3. Throwing classifier fails open silently
+    expect(
+      await evaluateArchiveHints({
+        allEntries: sm.getEntries(),
+        activeBranch: sm.getBranch(),
+        sessionId: sm.getSessionId(),
+        activeLeafId: sm.getLeafId(),
+        userPrompt: "Next",
+        config: baseCfg,
+        ctx: {
+          modelRegistry: {
+            findOfType: () => ({ id: "jev-latest" }),
+            classify: async () => {
+              throw new Error("network down");
+            },
+          },
+        } as any,
+      }),
+    ).toEqual([]);
+
+    // 4. Slow classifier respects timeoutMs, aborts signal, and caps state well under 32k tokens
+    let aborted = false;
+    let stateChars = 0;
+    const t0 = Date.now();
+    const timedOut = await evaluateArchiveHints({
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(),
+      activeLeafId: sm.getLeafId(),
+      userPrompt: "Next " + "B".repeat(5_000),
+      config: baseCfg,
+      ctx: {
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest" }),
+          classify: (_m: any, context: any, opts: any) => {
+            stateChars = JSON.stringify(context.state).length;
+            opts?.signal?.addEventListener("abort", () => {
+              aborted = true;
+            });
+            return new Promise(() => {}); // never resolves
+          },
+        },
+      } as any,
+    });
+    const elapsed = Date.now() - t0;
+    expect(timedOut).toEqual([]);
+    expect(aborted).toBe(true);
+    expect(elapsed).toBeLessThan(1500);
+    expect(stateChars).toBeGreaterThan(0);
+    expect(stateChars).toBeLessThan(20_000);
   });
 });

@@ -63,8 +63,8 @@ pi -e ./pi-context/src/index.ts
     "namespace": "acm",
     "method": "graft",
     "kind": "barrier",
-    "positionalArgs": ["to", "payload"],
-    "stateDoc": "- await acm.graft(to, payload, { preserveVm? }?): mid-cell barrier control — commits branch graft at turn_end (if batch succeeds), clears prior VM bindings unless { preserveVm: true }, and continues post-barrier code in clean scope; see help(\"acm.graft\")"
+    "positionalArgs": ["to", "headline", "payload"],
+    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — `headline` labels the departed branch (required); commits branch graft at turn_end (if batch succeeds), clears prior VM bindings unless { preserveVm: true }, and continues post-barrier code in clean scope; see help(\"acm.graft\")"
   }
 ]
 ```
@@ -75,18 +75,18 @@ pi -e ./pi-context/src/index.ts
 
 | Pi 工具 | `codemode` 调用 | 用途 |
 | :--- | :--- | :--- |
-| `acm_tree` | `acm.tree()` | 列出全树所有分支、叶节点 `L<n>`、分叉点、有效条目/轮数/token 估算及最近穿越来源 `lastGraftOrigin`。 |
+| `acm_tree` | `acm.tree()` | 列出全树所有分支、叶节点 `L<n>`、分叉点、离去分支 `headline`、有效条目/轮数/token 估算及最近穿越来源 `lastGraftOrigin`。 |
 | `acm_path` | `acm.path(opts?)` | 沿因果 `parentId` 链查看路径（默认逐节点 `view: "nodes"`，或按回合紧凑聚合 `view: "turns"`，附带文件写入/命令效果与 `@pN` 页）。 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含附带图片），支持按行分页与 `maxChars`/`charOffset`（`maxChars: 0` 不截断）。 |
 | `acm_search` | `acm.search(query, opts?)` | 跨活跃与归档分支执行子串或正则检索（支持 `scope`、`regex`、`role`、`limit`），返回命中的 `L<n>` 坐标与片段。 |
-| `acm_graft` | `await acm.graft(to, payload, { preserveVm? }?)` | 格中屏障穿越到 `"root"`、`"before_current_turn"` 或任意安全 `"L<n>"`；载荷支持纯文本或有序块 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 格中屏障穿越到 `"root"`、`"before_current_turn"` 或任意安全 `"L<n>"`；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
 
 ### 典型用法
 
 **原地卸荷后同一格直接进入下一阶段**：
 
 ```js
-await acm.graft("before_current_turn", [
+await acm.graft("before_current_turn", "Lexer backtracking investigation", [
   { text: "第一阶段排查定论：瓶颈在 src/lexer.ts:88 的正则回溯，基准测试已复现。", refs: ["L14", "L27"] },
   { ref: "current_user" },
   { range: ["L28", "leaf"] },
@@ -100,6 +100,7 @@ return target;
 ```js
 await acm.graft(
   "root",
+  "Index build completed",
   [
     { text: "已完成索引构建，结果保留在 VM 变量与 @p1 中。" },
     { ref: "current_user" },
@@ -138,7 +139,7 @@ await acm.graft(
 - `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、token 估算、`lastGraftOrigin`
 - `acm.path({ from?, view?: "turns" })` — 祖先链路或按轮紧凑摘要（`effects`、`@pN`、原文携带坐标）
 - `acm.search(q, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索；原文文本与图片
-- `await acm.graft(to, payload, { preserveVm? }?)` — 格中屏障（若同批全部成功，于 `turn_end` 原子提交）：字符串或 `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `await acm.graft(to, headline, payload, { preserveVm? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---

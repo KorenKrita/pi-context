@@ -36,6 +36,13 @@ import {
   TreeParams,
 } from "./queries.js";
 import {
+  DEFAULT_ARCHIVE_HINTS_CONFIG,
+  evaluateArchiveHints,
+  normalizePromptKey,
+  type ArchiveHint,
+  type ArchiveHintsConfig,
+} from "./archive-hints.js";
+import {
   buildTurnViewport,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewport,
@@ -55,6 +62,18 @@ export {
 } from "./coords.js";
 export { prepareGraft, projectAcmContext, type AcmGraftDetails, type GraftBlock, type PrepareGraftOptions } from "./graft.js";
 export {
+  buildActiveBranchSummary,
+  buildArchiveCandidates,
+  DEFAULT_ARCHIVE_HINTS_CONFIG,
+  evaluateArchiveHints,
+  resolveEffectiveThreshold,
+  selectArchiveHints,
+  type ArchiveCandidate,
+  type ArchiveHint,
+  type ArchiveHintsConfig,
+  type ArchiveHintTag,
+} from "./archive-hints.js";
+export {
   buildTurnViewport,
   computeBranchCalibration,
   DEFAULT_TELEMETRY_CONFIG,
@@ -70,6 +89,8 @@ export interface AcmExtensionOptions {
   telemetry?: Partial<TelemetryConfig>;
   /** Disable ephemeral <acm_view> injection (e.g. for short-lived subagents). */
   disableTelemetry?: boolean;
+  /** Single-pass L1 archive terrain reminder configuration (uses Pi's classifier registry). */
+  archiveHints?: ArchiveHintsConfig;
 }
 
 interface HostSessionManager {
@@ -336,17 +357,58 @@ function appendPostBarrierEntries(
   }
 }
 
+interface CachedArchiveHints {
+  key: string;
+  leafIdBeforeUser: string | null;
+  normalizedPrompt: string;
+  hints: ArchiveHint[];
+}
+
+function extractUserMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const part of content) {
+    if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
+      const t = (part as { text?: unknown }).text;
+      if (typeof t === "string") parts.push(t);
+    }
+  }
+  return parts.join("\n");
+}
+
+function findTrailingUserParentId(branch: readonly SessionEntry[]): string | null {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const e = branch[i]!;
+    if (e.type === "message" && e.message.role === "user") {
+      return e.parentId ?? null;
+    }
+  }
+  return null;
+}
+
 export function createAcmExtension(opts: AcmExtensionOptions = {}) {
   const telemetryCfg: TelemetryConfig = {
     ...DEFAULT_TELEMETRY_CONFIG,
     ...opts.telemetry,
   };
   const disableTelemetry = opts.disableTelemetry === true;
+  const archiveHintsCfg: Required<ArchiveHintsConfig> = {
+    ...DEFAULT_ARCHIVE_HINTS_CONFIG,
+    ...opts.archiveHints,
+  };
 
   return function registerAcmExtension(pi: ExtensionAPI): void {
     const pendingGrafts = new WeakMap<object, PendingGraft>();
     const midTurnBaselines = new WeakMap<object, Map<string, MidTurnBaseline>>();
     const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
+    const archiveHintCache = new WeakMap<object, CachedArchiveHints>();
+    const archiveHintEpoch = new WeakMap<object, number>();
+    const bumpArchiveEpoch = (key: object): number => {
+      const next = (archiveHintEpoch.get(key) ?? 0) + 1;
+      archiveHintEpoch.set(key, next);
+      return next;
+    };
 
     pi.registerTool({
       name: "acm_tree",
@@ -528,17 +590,72 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       },
     });
 
-    pi.on("before_agent_start", (event) => {
+    pi.on("before_agent_start", async (event, ctx) => {
+      let sysResult: { systemPrompt: string } | undefined;
       if (event.systemPromptOptions.forceSystemPrompt !== undefined) {
-        if (event.systemPromptOptions.forceSystemPrompt.includes(ACM_DAO_GUIDANCE)) return undefined;
-        return { systemPrompt: `${event.systemPromptOptions.forceSystemPrompt}\n\n${ACM_DAO_GUIDANCE}` };
+        if (!event.systemPromptOptions.forceSystemPrompt.includes(ACM_DAO_GUIDANCE)) {
+          sysResult = { systemPrompt: `${event.systemPromptOptions.forceSystemPrompt}\n\n${ACM_DAO_GUIDANCE}` };
+        }
+      } else if (!event.systemPrompt.includes(ACM_DAO_GUIDANCE)) {
+        event.systemPromptOptions.sections = {
+          ...event.systemPromptOptions.sections,
+          acm_core: ACM_DAO_GUIDANCE,
+        };
       }
-      if (event.systemPrompt.includes(ACM_DAO_GUIDANCE)) return undefined;
-      event.systemPromptOptions.sections = {
-        ...event.systemPromptOptions.sections,
-        acm_core: ACM_DAO_GUIDANCE,
-      };
-      return undefined;
+
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return sysResult;
+      const smKey = sm as object;
+
+      if (disableTelemetry || !archiveHintsCfg.enabled) {
+        bumpArchiveEpoch(smKey);
+        archiveHintCache.delete(smKey);
+        return sysResult;
+      }
+
+      const ev = event as { messageType?: unknown; prompt?: unknown };
+      if (ev.messageType !== "user") {
+        bumpArchiveEpoch(smKey);
+        archiveHintCache.delete(smKey);
+        return sysResult;
+      }
+
+      const rawPrompt = typeof ev.prompt === "string" ? ev.prompt : "";
+      const normalizedPrompt = normalizePromptKey(rawPrompt);
+      if (!normalizedPrompt) {
+        bumpArchiveEpoch(smKey);
+        archiveHintCache.delete(smKey);
+        return sysResult;
+      }
+
+      const leafIdBeforeUser = sm.getLeafId();
+      const cacheKey = `${leafIdBeforeUser ?? "root"}\0${normalizedPrompt}`;
+      const existing = archiveHintCache.get(smKey);
+      if (existing && existing.key === cacheKey) {
+        return sysResult;
+      }
+
+      const runEpoch = bumpArchiveEpoch(smKey);
+      const hints = await evaluateArchiveHints({
+        allEntries: sm.getEntries(),
+        activeBranch: sm.getBranch(),
+        sessionId: sm.getSessionId(),
+        activeLeafId: leafIdBeforeUser,
+        userPrompt: rawPrompt,
+        ctx,
+        config: archiveHintsCfg,
+      });
+
+      // Only commit cache if no newer run / session_tree / agent_settled intervened and leaf stayed put.
+      if (archiveHintEpoch.get(smKey) === runEpoch && sm.getLeafId() === leafIdBeforeUser) {
+        archiveHintCache.set(smKey, {
+          key: cacheKey,
+          leafIdBeforeUser,
+          normalizedPrompt,
+          hints,
+        });
+      }
+      return sysResult;
     });
 
     pi.on("context", (event, ctx) => {
@@ -580,13 +697,24 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
       if (lastRole === "user") {
         stagedMidViews.delete(sm as object);
-        const viewText = buildTurnViewport(branch, allEntries, sessionId, contextWindow, telemetryCfg);
+        const target = messages[lastNonCustomIdx] as { role: "user"; content: unknown };
+        let matchedHints: ArchiveHint[] | undefined;
+        const cached = archiveHintCache.get(sm as object);
+        if (cached && cached.hints.length > 0) {
+          const msgNorm = normalizePromptKey(extractUserMessageText(target.content));
+          const trailingParentId = findTrailingUserParentId(branch);
+          const leafMatches =
+            cached.leafIdBeforeUser === trailingParentId || cached.leafIdBeforeUser === sm.getLeafId();
+          if (msgNorm === cached.normalizedPrompt && leafMatches) {
+            matchedHints = cached.hints;
+          }
+        }
+        const viewText = buildTurnViewport(branch, allEntries, sessionId, contextWindow, telemetryCfg, matchedHints);
         if (!viewText) return undefined;
 
         // Always append ephemerally to a cloned trailing user message: trailing role:"system"
         // messages are hoisted to the top system prompt by Gemini/MiMo gateways (busting prefix
         // cache) and ignored after user turns on Anthropic Opus.
-        const target = messages[lastNonCustomIdx] as { role: "user"; content: unknown };
         const updatedUser =
           typeof target.content === "string"
             ? { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true }
@@ -743,6 +871,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       pendingGrafts.delete(key);
       stagedMidViews.delete(key);
       midTurnBaselines.delete(key);
+      bumpArchiveEpoch(key);
+      archiveHintCache.delete(key);
     };
     pi.on("agent_end", clearStaging);
     pi.on("agent_settled", clearPending);

@@ -63,8 +63,8 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
     "namespace": "acm",
     "method": "graft",
     "kind": "barrier",
-    "positionalArgs": ["to", "payload"],
-    "stateDoc": "- await acm.graft(to, payload, { preserveVm? }?): mid-cell barrier control — commits branch graft at turn_end (if batch succeeds), clears prior VM bindings unless { preserveVm: true }, and continues post-barrier code in clean scope; see help(\"acm.graft\")"
+    "positionalArgs": ["to", "headline", "payload"],
+    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — `headline` labels the departed branch (required); commits branch graft at turn_end (if batch succeeds), clears prior VM bindings unless { preserveVm: true }, and continues post-barrier code in clean scope; see help(\"acm.graft\")"
   }
 ]
 ```
@@ -75,18 +75,18 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
 
 | Pi tool | `codemode` call | Purpose |
 | :--- | :--- | :--- |
-| `acm_tree` | `acm.tree()` | Map all branches, tips (`L<n>`), fork points, effective entry/turn/token counts, and `lastGraftOrigin`. |
+| `acm_tree` | `acm.tree()` | Map all branches, tips (`L<n>`), fork points, departed-branch `headline`, effective entry/turn/token counts, and `lastGraftOrigin`. |
 | `acm_path` | `acm.path(opts?)` | Walk causal `parentId` ancestry (`view: "nodes"` default or compact `view: "turns"` with file/command effects and `@pN` pages). |
 | `acm_read` | `acm.read(ref, opts?)` | Read verbatim text and attached images from any `L<n>` (line paging + `maxChars`/`charOffset`, `maxChars: 0` for unlimited). |
 | `acm_search` | `acm.search(query, opts?)` | Search active and archived branches (`scope`, `regex`, `role`, `limit`), returning `{ query, scope, count, hits }`. |
-| `acm_graft` | `await acm.graft(to, payload, { preserveVm? }?)` | Mid-cell barrier graft onto `"root"`, `"before_current_turn"`, or any safe `"L<n>"` with a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload (supports `"current_user"` and range `"leaf"`); clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | Mid-cell barrier graft onto `"root"`, `"before_current_turn"`, or any safe `"L<n>"` with a required departed-branch `headline` and a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload (supports `"current_user"` and range `"leaf"`); clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
 
 ### Examples
 
 **Shed mid-turn scouting and continue straight into the next phase in one cell**:
 
 ```js
-await acm.graft("before_current_turn", [
+await acm.graft("before_current_turn", "Lexer backtracking investigation", [
   { text: "Phase 1 settled: bottleneck is regex backtracking in src/lexer.ts:88; repro passes.", refs: ["L14", "L27"] },
   { ref: "current_user" },
   { range: ["L28", "leaf"] },
@@ -100,6 +100,7 @@ return slice;
 ```js
 await acm.graft(
   "root",
+  "Index build completed",
   [
     { text: "Index built and held in VM bindings + @p1." },
     { ref: "current_user" },
@@ -138,7 +139,7 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 - `acm.tree()` — branches, `L<n>` tips/forks, tokens, `lastGraftOrigin`
 - `acm.path({ from?, view?: "turns" })` — ancestry or compact per-turn summary (`effects`, `@pN`, carried refs)
 - `acm.search(q, opts?)` / `acm.read("L<n>", opts?)` — search active & archived branches; verbatim text/images
-- `await acm.graft(to, payload, { preserveVm? }?)` — mid-cell barrier (commits at `turn_end` if batch succeeds): string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `await acm.graft(to, headline, payload, { preserveVm? }?)` — barrier (`headline` labels departed branch): string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---

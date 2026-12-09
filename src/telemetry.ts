@@ -169,6 +169,15 @@ export function computeBranchCalibration(
   return { liveScale, overheadTokens, hasUsage: firstSegUsage !== null };
 }
 
+export type ArchiveHintTag = "constraint" | "draft" | "falsified" | "fact";
+
+export interface ArchiveHint {
+  tip: string;
+  tag: ArchiveHintTag;
+  label: string;
+  score: number;
+}
+
 export interface TelemetryConfig {
   /** Max token growth before emitting a mid-turn view (actual step = min(maxStepTokens, max(20k, floor(window * stepRatio)))). */
   maxStepTokens: number;
@@ -935,24 +944,44 @@ function collectBranchMetrics(
  * tool activity exists on the active branch. Never persisted to `.jsonl`; stays
  * denominator-free below redline and flags fog (48%) / hard redline (84%).
  */
+function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[] {
+  if (!archiveHints || archiveHints.length === 0) return [];
+  return [
+    `archived branches:`,
+    ...archiveHints.map((h) => `  ${h.tip} [${h.tag}] "${previewText(h.label, 72)}"`),
+  ];
+}
+
 export function buildTurnViewport(
   branch: readonly SessionEntry[],
   allEntries: readonly SessionEntry[],
   sessionId: string,
   contextWindow: number,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
+  archiveHints?: readonly ArchiveHint[],
 ): string | null {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) return null;
 
   const m = collectBranchMetrics(branch, allEntries, sessionId);
-  if (m.lastNonCustomRole !== "user" || m.segments.length < 2) return null;
+  if (m.lastNonCustomRole !== "user" || m.segments.length === 0) return null;
 
   const lastSeg = m.segments[m.segments.length - 1]!;
   if (!lastSeg.isUserTurn) return null;
 
+  const hintLines = formatArchiveHintsLines(archiveHints);
+  const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
+
   const priorSegments = m.segments.slice(0, -1);
   const hasPriorToolActivity = priorSegments.some((s) => s.toolCalls > 0 || s.toolResults > 0 || s.toolTokens > 0);
-  if (!hasPriorToolActivity) return null;
+  if (priorSegments.length === 0 || !hasPriorToolActivity) {
+    if (hintLines.length === 0) return null;
+    return [
+      `<acm_view>`,
+      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+      ...hintLines,
+      `</acm_view>`,
+    ].join("\n");
+  }
 
   const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
   const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
@@ -960,7 +989,6 @@ export function buildTurnViewport(
   const pastRedline = m.totalTokens >= redlineThreshold;
   const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
 
-  const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
   const priorToolTotal = priorSegments.reduce((sum, s) => sum + s.scaledTool, 0);
   const lastPriorTool = priorSegments[priorSegments.length - 1]!.scaledTool;
   const prevPriorToolTotal = Math.max(0, priorToolTotal - lastPriorTool);
@@ -971,6 +999,7 @@ export function buildTurnViewport(
     return [
       `<acm_view>`,
       `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+      ...hintLines,
       `</acm_view>`,
     ].join("\n");
   }
@@ -996,6 +1025,7 @@ export function buildTurnViewport(
     `prior context (~${fmtK(priorTotalTokens)} tokens):`,
     ...shownPrior.map((s) => formatSegmentLine(s)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
+    ...hintLines,
     ...(footer ? [footer] : []),
     `</acm_view>`,
   ];

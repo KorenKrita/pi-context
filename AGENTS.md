@@ -15,16 +15,18 @@
 | `src/queries.ts` | 只读查询工具（`acm_tree`、`acm_path` 节点与 `view: "turns"` 回合视图、`acm_read`、`acm_search`）的参数/输出 Schema、构建器及 `validateSearchRegex` 回溯保护 |
 | `src/coords.ts` | 会话索引（`buildSessionIndex`、`createBranchIndexView`）与 `L<n>`（1-indexed `.jsonl` 行号，`n >= 2`）坐标解析；`resolveSetupRootId`、`sliceEffectiveBranch`、`isSafeGraftTarget`、`findNearestSafeEntry`、效果/页/图文提取与 token 估算 |
 | `src/graft.ts` | `prepareGraft`（校验目标、语义别名、payload 块与 92% 预算保护）、`collectDepartedPageIds`、`formatPlainGraftSummary`、`projectAcmContext`（相邻 `TextContent` 以 `"\n\n"` 合并、保留图文交错顺序、校验 `context_edit(null)` 与跨会话 `/fork` 缺失引用） |
-| `src/telemetry.ts` | 共享分支拓扑计算、用户回合边界临时 `<acm_view>` 视口与单轮中段步骤拆解临时 `<acm_view>`（纯内存基准、4 步冷却下限、`min(60k, max(20k, 12% window))` 步长 / 10 步兜底 / 48% 起雾线 / 84% 红线豁免） |
+| `src/telemetry.ts` | 共享分支拓扑计算、用户回合边界临时 `<acm_view>` 视口（含 `branch_summary` 标题/摘要预览与归档地形提示渲染）与单轮中段步骤拆解临时 `<acm_view>`（纯内存基准、4 步冷却下限、`min(60k, max(20k, 12% window))` 步长 / 10 步兜底 / 48% 起雾线 / 84% 红线豁免） |
+| `src/archive-hints.ts` | 单次 L1 归档分支地形提示（在 `before_agent_start` 仅针对 `messageType === "user"` 调用 Pi 分类器注册表，6 路并行布尔判定、按提供商校准阈值、`context_edit(null)` 脱敏隔离、2500ms 共享超时 fail-open） |
 | `src/guidance.ts` | 注入给模型的英文 `<acm_core>` 引导文案（`ACM_DAO_GUIDANCE`）与导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS` |
 | `test/acm.test.ts` | 核心单测与端到端集成测试（含对相邻 `../pi-codemode` 的 QuickJS 集成用例） |
 
 ## 扩展选项与遥测默认值
 
-`createAcmExtension(options?: AcmExtensionOptions)` 支持两项配置：
+`createAcmExtension(options?: AcmExtensionOptions)` 支持三项配置：
 
-- `disableTelemetry?: boolean`：关闭临时 `<acm_view>` 注入（适用于短生命周期子 agent）。
+- `disableTelemetry?: boolean`：关闭临时 `<acm_view>` 与 L1 归档地形提示注入（适用于短生命周期子 agent）。
 - `telemetry?: Partial<TelemetryConfig>`：覆盖 `DEFAULT_TELEMETRY_CONFIG`（默认 `fogRatio: 0.48`、`redlineRatio: 0.84`、`minMidTurnSteps: 4`、`maxMidTurnSteps: 10` 等）。
+- `archiveHints?: ArchiveHintsConfig`：覆盖 `DEFAULT_ARCHIVE_HINTS_CONFIG`（默认 `enabled: true`、`provider: "typesafe"`、`model: "jev-latest"`、`threshold: 0.65`、`azureThreshold: 0.80`、`timeoutMs: 2500`、`maxHints: 2`、`maxCandidates: 6`）。
 
 ## 5 个原语
 
@@ -34,7 +36,7 @@
 | `acm_path` | `acm.path(opts?)` | 沿 `root -> activeLeaf`（或 `from: "L<n>"`）遍历因果路径；默认 `view: "nodes"` 展示 `effects`、`@pN` 页与历史 graft 块，`view: "turns"` 按回合聚合 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点原文与附带图片（`offset/limit`、`charOffset/maxChars`，默认 16000 字符，`0` 为不限） |
 | `acm_search` | `acm.search(query, opts?)` | 跨活跃与归档分支执行子串/正则搜索（默认忽略大小写），返回 `L<n>` 坐标、是否在线与片段 |
-| `acm_graft` | `await acm.graft(to, payload, { preserveVm? }?)` | 单元格中段屏障控件（`kind: "barrier"`，在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`payload` 支持字符串或有序 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 顶层绑定（`preserveVm: false`，`@pN` 页保持可读），传 `{ preserveVm: true }` 可保活；屏障后代码继续在同一格运行，其输出/错误会作为 `acm:post_barrier` 自定义消息追加到新分支（屏障后报错不回滚 graft） |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 单元格中段屏障控件（`kind: "barrier"`，在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`headline` 为离去分支必填短标题（供 `acm.tree()` 与 `<acm_view>` 展示）；`payload` 支持字符串或有序 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 顶层绑定（`preserveVm: false`，`@pN` 页保持可读），传 `{ preserveVm: true }` 可保活；屏障后代码继续在同一格运行，其输出/错误会作为 `acm:post_barrier` 自定义消息追加到新分支（屏障后报错不回滚 graft） |
 
 ## 核心不变量
 
