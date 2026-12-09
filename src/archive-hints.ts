@@ -10,7 +10,9 @@ import {
   getPathToEntry,
   isContentBearingEntry,
   previewText,
+  resolveDurableRefLine,
   sliceEffectiveBranch,
+  type DurableRef,
   type SessionIndex,
 } from "./coords.js";
 import {
@@ -148,14 +150,40 @@ export function buildActiveBranchSummary(index: SessionIndex, activeBranch: read
     used += line.length + 1;
   };
 
-  // First include non-hidden graft headlines + synthesis blocks on the active branch (newest first).
-  for (let i = effective.length - 1; i >= 0 && used < Math.floor(ACTIVE_SUMMARY_MAX_CHARS * 0.65); i--) {
+  const activeGraftBudget = Math.floor(ACTIVE_SUMMARY_MAX_CHARS * 0.65);
+  const seenCarried = new Set<string>();
+  const appendCarriedRef = (ref: DurableRef) => {
+    if (used >= activeGraftBudget) return;
+    const resolvedLine = resolveDurableRefLine(ref, index);
+    if (!resolvedLine || seenCarried.has(ref.entryId) || index.hiddenIds.has(ref.entryId)) return;
+    seenCarried.add(ref.entryId);
+    const src = index.byId.get(ref.entryId);
+    if (!src) return;
+    const text = clipText(extractNodeText(src, index.replacements), EXCERPT_ITEM_MAX_CHARS);
+    if (text) pushPart(`[active carried ${resolvedLine}] ${text}`);
+  };
+
+  // First include non-hidden graft headlines, synthesis blocks, and carried verbatim refs on the active branch (newest first).
+  for (let i = effective.length - 1; i >= 0 && used < activeGraftBudget; i--) {
     const e = effective[i]!;
     if (index.hiddenIds.has(e.id) || e.type !== "branch_summary") continue;
     const h = extractGraftSummaryPreview(e, index.replacements);
     if (h) pushPart(`[active graft] ${clipText(h, 200)}`);
     for (const syn of extractSynthesisBlocks(e, index.replacements)) {
       pushPart(`[active synthesis] ${syn}`);
+    }
+    if (!index.replacements.has(e.id)) {
+      const d = e.details as Partial<AcmGraftDetails> | undefined;
+      if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+        for (const b of d.blocks) {
+          if (used >= activeGraftBudget) break;
+          if (b.kind === "verbatim") {
+            appendCarriedRef(b.ref);
+          } else if (b.kind === "verbatim_range") {
+            for (const r of b.refs) appendCarriedRef(r);
+          }
+        }
+      }
     }
   }
 

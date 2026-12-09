@@ -13,6 +13,7 @@ import {
 import {
   collectDepartedPageIds,
   formatPlainGraftSummary,
+  normalizeHeadline,
   prepareGraft,
   projectAcmContext,
   type AcmGraftDetails,
@@ -364,27 +365,53 @@ interface CachedArchiveHints {
   hints: ArchiveHint[];
 }
 
-function extractUserMessageText(content: unknown): string {
+const PI_IMAGE_DIMENSION_NOTES_SUFFIX_RE =
+  /(?:\s*\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [0-9.]+ to map to original image\.\])+$/;
+
+function extractUserMessageTextForHintMatch(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
+  let hasImage = false;
   for (const part of content) {
-    if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
-      const t = (part as { text?: unknown }).text;
-      if (typeof t === "string") parts.push(t);
+    if (!part || typeof part !== "object") continue;
+    const p = part as { type?: unknown; text?: unknown };
+    if (p.type === "text" && typeof p.text === "string") {
+      parts.push(p.text);
+    } else if (p.type === "image") {
+      hasImage = true;
     }
   }
-  return parts.join("\n");
+  const joined = parts.join("\n");
+  return hasImage ? joined.replace(PI_IMAGE_DIMENSION_NOTES_SUFFIX_RE, "") : joined;
 }
 
-function findTrailingUserParentId(branch: readonly SessionEntry[]): string | null {
+/**
+ * Returns the parent ID before the trailing user turn, skipping any intervening
+ * Pi host `role: "system"` loadout/tool-set update entries inserted between
+ * `before_agent_start` and the persisted user message.
+ */
+function findTrailingUserAnchorParentId(branch: readonly SessionEntry[]): string | null {
+  let userIdx = -1;
   for (let i = branch.length - 1; i >= 0; i--) {
     const e = branch[i]!;
     if (e.type === "message" && e.message.role === "user") {
-      return e.parentId ?? null;
+      userIdx = i;
+      break;
     }
   }
-  return null;
+  if (userIdx < 0) return null;
+  let anchorParent: string | null = branch[userIdx]!.parentId ?? null;
+  for (let i = userIdx - 1; i >= 0; i--) {
+    const e = branch[i]!;
+    if (e.id !== anchorParent) break;
+    if (e.type === "message" && isHostToolSetUpdateSystemMessage(e.message)) {
+      anchorParent = e.parentId ?? null;
+      continue;
+    }
+    break;
+  }
+  return anchorParent;
 }
 
 export function createAcmExtension(opts: AcmExtensionOptions = {}) {
@@ -525,6 +552,17 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         'Graft onto "before_current_turn", any safe "L<n>", or "root" with a required departed-branch `headline` and a summary string or ordered { ref } / { range: [start, end] } / { text, optional refs } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
       promptSnippet: 'Graft onto "before_current_turn", safe "L<n>", or "root" with departed headline and ordered payload',
       parameters: GraftParams,
+      prepareArguments(args: unknown) {
+        if (args && typeof args === "object" && !Array.isArray(args)) {
+          const rec = args as Record<string, unknown>;
+          if (normalizeHeadline(rec.headline) === null) {
+            throw new Error(
+              'acm_graft refused (INVALID_HEADLINE): `headline` must be a non-empty string labeling the departed branch: pass acm.graft(to, headline, payload, { preserveVm? }?) or acm.graft({ to, headline, payload, preserveVm? }).',
+            );
+          }
+        }
+        return args as Static<typeof GraftParams>;
+      },
       async execute(toolCallId, params: Static<typeof GraftParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const activeBranch = sm.getBranch();
@@ -701,10 +739,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         let matchedHints: ArchiveHint[] | undefined;
         const cached = archiveHintCache.get(sm as object);
         if (cached && cached.hints.length > 0) {
-          const msgNorm = normalizePromptKey(extractUserMessageText(target.content));
-          const trailingParentId = findTrailingUserParentId(branch);
+          const msgNorm = normalizePromptKey(extractUserMessageTextForHintMatch(target.content));
+          const trailingAnchorParentId = findTrailingUserAnchorParentId(branch);
           const leafMatches =
-            cached.leafIdBeforeUser === trailingParentId || cached.leafIdBeforeUser === sm.getLeafId();
+            cached.leafIdBeforeUser === trailingAnchorParentId || cached.leafIdBeforeUser === sm.getLeafId();
           if (msgNorm === cached.normalizedPrompt && leafMatches) {
             matchedHints = cached.hints;
           }

@@ -4686,4 +4686,87 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(stateChars).toBeGreaterThan(0);
     expect(stateChars).toBeLessThan(20_000);
   });
+
+  test("38. A10/A17/A26 E2E regressions: pre-barrier codemode output survives tree preview, active verbatim refs enter classifier summary, and host system patch / image dimension notes preserve archive hints", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-r1-e2e");
+
+    // 1. A10: codemode cell emits pre-barrier visible output and then calls tools.acm_graft with postBarrier.hasContent=false
+    sm.append({ type: "message", message: { role: "user", content: "Measure queue latency and keep constraint: NEVER_TOUCH_BILLING_V1" } } as any);
+    const asstCm = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "cm-pre", name: "codemode", arguments: { code: 'text("Queue measurements: p95=143ms"); await tools.acm_graft({ to: "root", headline: "Queue latency measurements", payload: [{ ref: "current_user" }] });' } }],
+      },
+    } as any);
+    await h.tools.get("acm_graft")!.execute(
+      "cm-pre",
+      { to: "root", headline: "Queue latency measurements", payload: [{ ref: "current_user" }, { text: "Switching tracks." }] },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    const trPre = sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "cm-pre",
+        toolName: "codemode",
+        content: [{ type: "text", text: "Queue measurements: p95=143ms\nGraft staged -> root (2 block(s), ~200 tokens, clearing VM)." }],
+        details: { postBarrier: { tool: "acm_graft", ok: true, hasContent: false } },
+      },
+    } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: asstCm.id, toolResults: [{ toolCallId: "cm-pre", isError: false }] }, { sessionManager: sm });
+
+    // Check acm.tree(): departed branch keeps real pre-barrier text ("Queue measurements: p95=143ms") and strips "Graft staged ->"
+    const tree = await h.tools.get("acm_tree")!.execute("t-a10", {}, undefined, undefined, { sessionManager: sm });
+    const idxNow = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const tipPreRef = `L${idxNow.lineById.get(trPre.id)!}`;
+    const departed = (tree.structuredContent.branches as Array<Record<string, any>>).find((b) => b.tip === tipPreRef)!;
+    expect(departed.headline).toBe("Queue latency measurements");
+    expect(departed.preview).toContain("Queue measurements: p95=143ms");
+    expect(departed.preview).not.toContain("Graft staged ->");
+
+    // 2. A17 & A26: active branch carried { ref: "current_user" } verbatim -> classifier active_branch_summary MUST include NEVER_TOUCH_BILLING_V1;
+    //    AND when Pi inserts a host tool-set update system message OR appends a resized-image dimension note, hints MUST still attach!
+    let capturedActiveSummary = "";
+    const mockRegistry = {
+      findOfType: (_t: string, p: string, id: string) => ({ id, provider: p, type: "classifier" }),
+      classify: async (_m: any, context: any) => {
+        capturedActiveSummary = String(context.state.active_branch_summary ?? "");
+        return {
+          stopReason: "stop",
+          model: "jev-latest",
+          answers: {
+            b0_has_reusable_fact: { type: "bool", probability: 0.91 },
+            b0_already_carried_on_active_branch: { type: "bool", probability: 0.10 },
+            b0_generic_keyword_overlap_only: { type: "bool", probability: 0.10 },
+          },
+        };
+      },
+    };
+    const baseCtx = { sessionManager: sm, model: { contextWindow: 200_000 }, modelRegistry: mockRegistry };
+
+    // A26a: host inserts a tool-set update system message between leafIdBeforeUser and the user message
+    const askA = "Check queue latency screenshot";
+    await h.emit("before_agent_start", { messageType: "user", prompt: askA, systemPrompt: "base", systemPromptOptions: { sections: {} } }, baseCtx);
+    // A17 assertion: active_branch_summary includes verbatim carried user constraint!
+    expect(capturedActiveSummary).toContain("NEVER_TOUCH_BILLING_V1");
+
+    sm.append({ type: "message", message: { role: "system", content: "Tools updated", toolsAdded: ["extra_tool"] } } as any);
+    const resizedText = `${askA}\n\n[Image: original 3200x800, displayed at 2000x500. Multiply coordinates by 1.60 to map to original image.]`;
+    const userContentWithImg = [
+      { type: "text" as const, text: resizedText },
+      { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" },
+    ];
+    sm.append({ type: "message", message: { role: "user", content: userContentWithImg } } as any);
+
+    const projected = await h.emit("context_with_system", { messages: [{ role: "user", content: userContentWithImg }] }, baseCtx);
+    expect(projected).toBeDefined();
+    const injectedParts = (projected.messages[0] as { content: Array<{ type: string; text?: string }> }).content;
+    const combinedText = injectedParts.filter((p) => p.type === "text").map((p) => p.text ?? "").join("\n");
+    expect(combinedText).toContain("archived branches:");
+    expect(combinedText).toContain('Queue latency measurements');
+  });
 });

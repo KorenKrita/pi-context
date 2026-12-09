@@ -101,9 +101,44 @@ export function extractGraftSummaryPreview(
   return null;
 }
 
+const GRAFT_STAGED_LINE_RE = /^Graft staged -> [^\n]*$/;
+
+/**
+ * Extracts visible text from a `toolResult` entry while stripping `acm_graft`
+ * staging receipt lines (`Graft staged -> ...`). Returns `""` when the entry
+ * carries only staging noise, while preserving real pre-barrier output in
+ * `codemode` tool results even when `postBarrier.hasContent === false`.
+ */
+export function extractVisibleToolResultText(
+  entry: SessionEntry,
+  replacements?: ReadonlyMap<string, unknown>,
+): string {
+  const raw = cleanText(
+    extractNodeContentBlocks(entry, replacements)
+      .map((b) => (b.type === "text" ? b.text : ""))
+      .join("\n"),
+  ).trim();
+  if (entry.type !== "message" || entry.message.role !== "toolResult") return raw;
+  if (replacements?.has(entry.id)) return raw;
+  const msg = entry.message as { toolName?: unknown; details?: unknown };
+  const details = msg.details as { status?: unknown; target?: unknown; postBarrier?: { tool?: unknown } } | undefined;
+  if (msg.toolName === "acm_graft" || (details?.status === "staged" && typeof details.target === "string")) {
+    return "";
+  }
+  if (details?.postBarrier?.tool === "acm_graft" || raw.includes("Graft staged -> ")) {
+    const kept = raw
+      .split("\n")
+      .filter((line) => !GRAFT_STAGED_LINE_RE.test(line.trim()))
+      .join("\n")
+      .trim();
+    return kept;
+  }
+  return raw;
+}
+
 /**
  * Identifies `toolResult` entries that only record `acm_graft` staging noise
- * (`Graft staged -> ...`) so branch previews can walk back to real content.
+ * (`Graft staged -> ...`) with no remaining visible text.
  */
 export function isGraftStagedToolResult(
   entry: SessionEntry,
@@ -111,19 +146,13 @@ export function isGraftStagedToolResult(
 ): boolean {
   if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
   if (replacements?.has(entry.id)) return false;
-  const msg = entry.message as { toolName?: unknown; details?: unknown };
-  if (msg.toolName === "acm_graft") return true;
-  const details = msg.details as { status?: unknown; target?: unknown; postBarrier?: { tool?: unknown; hasContent?: unknown } } | undefined;
-  if (details?.status === "staged" && typeof details.target === "string") return true;
-  if (details?.postBarrier?.tool === "acm_graft" && details.postBarrier.hasContent !== true) return true;
-  const text = cleanText(extractNodeContentBlocks(entry, replacements).map((b) => (b.type === "text" ? b.text : "")).join("\n")).trim();
-  return text.startsWith("Graft staged -> ");
+  return extractVisibleToolResultText(entry, replacements).length === 0;
 }
 
 /**
  * Identifies assistant messages that carry no prose and only invoke `acm_graft`
- * (or empty tool calls alongside a staged graft), so departed-branch previews
- * skip them in favor of the prior real message or synthesis.
+ * (directly or via `codemode`), so departed-branch previews skip them in favor
+ * of the prior real message or synthesis.
  */
 export function isGraftOnlyAssistantEntry(
   entry: SessionEntry,

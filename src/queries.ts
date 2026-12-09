@@ -24,6 +24,7 @@ import {
   buildDepartedHeadlineMaps,
   collectCarriedUserIdsInGraft,
   extractGraftSummaryPreview,
+  extractVisibleToolResultText,
   isGraftOnlyAssistantEntry,
   isGraftStagedToolResult,
   normalizeHeadline,
@@ -266,11 +267,17 @@ export function buildTreePayload(index: SessionIndex, activeBranch: readonly Ses
     const rawHeadline = tipHidden ? undefined : resolveBranchHeadline(path, forkIdx, headlineMaps);
     const headline = rawHeadline ? previewText(rawHeadline, 120) : undefined;
     const tipIsContent = !tipHidden && isContentBearingEntry(tip);
-    const tipIsGraftNoise = tipIsContent && isGraftStagedToolResult(tip, branchIndex.replacements);
+    const tipIsGraftNoise =
+      tipIsContent &&
+      (isGraftStagedToolResult(tip, branchIndex.replacements) ||
+        isGraftOnlyAssistantEntry(tip, branchIndex.replacements));
 
     const previewForEntry = (cand: SessionEntry): string => {
       const summaryPrev = extractGraftSummaryPreview(cand, branchIndex.replacements);
       if (summaryPrev !== null) return summaryPrev;
+      if (cand.type === "message" && cand.message.role === "toolResult") {
+        return extractVisibleToolResultText(cand, branchIndex.replacements);
+      }
       return extractNodeText(cand, branchIndex.replacements);
     };
 
