@@ -4769,4 +4769,102 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(combinedText).toContain("archived branches:");
     expect(combinedText).toContain('Queue latency measurements');
   });
+
+  test("39. A5/A6 E2E regressions: ordinary read/image/error toolResults preserve text & [image], while mixed barrier toolResult strips staging receipt in archive classifier excerpts", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-r2-e2e");
+
+    // Branch 1 (archived): ordinary read containing example "Graft staged ->" prose + image read + mixed barrier toolResult
+    const u0 = sm.append({ type: "message", message: { role: "user", content: "Inspect docs and image" } } as any);
+    const trDoc = sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-doc",
+        toolName: "read",
+        content: [{ type: "text", text: "Tool output example:\nGraft staged -> root (1 block)." }],
+      },
+    } as any);
+    // Fork branch 2 off u0: image toolResult
+    sm.leafId = u0.id;
+    const trImg = sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-img",
+        toolName: "read",
+        content: [
+          { type: "text", text: "Read image file [image/png]" },
+          { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+        ],
+      },
+    } as any);
+    // Fork branch 3 off u0: failed acm_graft toolResult (isError: true)
+    sm.leafId = u0.id;
+    const trErr = sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-err",
+        toolName: "acm_graft",
+        isError: true,
+        content: [{ type: "text", text: "acm_graft refused (TARGET_NOT_FOUND): L999 does not exist" }],
+      },
+    } as any);
+    // Fork branch 4 off u0: mixed barrier codemode toolResult (pre-barrier measurement + staging receipt) -> graft onto root
+    sm.leafId = u0.id;
+    const aMix = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-mix", name: "codemode", arguments: {} }] },
+    } as any);
+    await h.tools.get("acm_graft")!.execute(
+      "tc-mix",
+      { to: "root", headline: "Mixed barrier latency check", payload: "Carry latency work" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    const trMix = sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-mix",
+        toolName: "codemode",
+        content: [{ type: "text", text: "PRE p95=42ms\nGraft staged -> root (1 block(s), ~200 tokens, clearing VM)." }],
+        details: { postBarrier: { tool: "acm_graft", ok: true, hasContent: false } },
+      },
+    } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: aMix.id, toolResults: [{ toolCallId: "tc-mix", isError: false }] }, { sessionManager: sm });
+
+    // A5 checks via acm_tree
+    const tree = await h.tools.get("acm_tree")!.execute("t-a5", {}, undefined, undefined, { sessionManager: sm });
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const byTip = new Map((tree.structuredContent.branches as Array<Record<string, any>>).map((b) => [b.tip, b]));
+    expect(byTip.get(`L${idx.lineById.get(trDoc.id)!}`)!.preview).toBe("Tool output example: Graft staged -> root (1 block).");
+    expect(byTip.get(`L${idx.lineById.get(trImg.id)!}`)!.preview).toBe("Read image file [image/png] [image]");
+    expect(byTip.get(`L${idx.lineById.get(trErr.id)!}`)!.preview).toContain("TARGET_NOT_FOUND");
+
+    // A6 check via before_agent_start -> modelRegistry.classify payload
+    let mixCandidate: any = null;
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "What was the queue p95 latency?", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: sm,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, context: any) => {
+            const branches = context.state.archived_branches as Array<any>;
+            mixCandidate = branches.find((b) => b.tip === `L${idx.lineById.get(trMix.id)!}`);
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+    expect(mixCandidate).not.toBeNull();
+    const excerptsText = (mixCandidate.recent_excerpts as string[]).join("\n");
+    expect(excerptsText).toContain("PRE p95=42ms");
+    expect(excerptsText).not.toContain("Graft staged ->");
+  });
 });

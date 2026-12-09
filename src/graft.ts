@@ -10,6 +10,7 @@ import {
   estimateEntryTokens,
   extractNodeContentBlocks,
   extractNodePageIds,
+  extractNodeText,
   formatLine,
   getPathToEntry,
   isContentBearingEntry,
@@ -113,25 +114,21 @@ export function extractVisibleToolResultText(
   entry: SessionEntry,
   replacements?: ReadonlyMap<string, unknown>,
 ): string {
-  const raw = cleanText(
-    extractNodeContentBlocks(entry, replacements)
-      .map((b) => (b.type === "text" ? b.text : ""))
-      .join("\n"),
-  ).trim();
+  const raw = cleanText(extractNodeText(entry, replacements)).trim();
   if (entry.type !== "message" || entry.message.role !== "toolResult") return raw;
   if (replacements?.has(entry.id)) return raw;
-  const msg = entry.message as { toolName?: unknown; details?: unknown };
+  const msg = entry.message as { toolName?: unknown; isError?: unknown; details?: unknown };
+  if (msg.isError === true) return raw;
   const details = msg.details as { status?: unknown; target?: unknown; postBarrier?: { tool?: unknown } } | undefined;
   if (msg.toolName === "acm_graft" || (details?.status === "staged" && typeof details.target === "string")) {
     return "";
   }
-  if (details?.postBarrier?.tool === "acm_graft" || raw.includes("Graft staged -> ")) {
-    const kept = raw
+  if (details?.postBarrier?.tool === "acm_graft") {
+    return raw
       .split("\n")
       .filter((line) => !GRAFT_STAGED_LINE_RE.test(line.trim()))
       .join("\n")
       .trim();
-    return kept;
   }
   return raw;
 }

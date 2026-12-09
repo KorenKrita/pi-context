@@ -18,6 +18,7 @@ import {
 import {
   buildDepartedHeadlineMaps,
   extractGraftSummaryPreview,
+  extractVisibleToolResultText,
   isGraftOnlyAssistantEntry,
   isGraftStagedToolResult,
   resolveBranchHeadline,
@@ -281,7 +282,11 @@ export function buildArchiveCandidates(
       if (isGraftOnlyAssistantEntry(cand, branchIndex.replacements)) continue;
 
       const graftPrev = extractGraftSummaryPreview(cand, branchIndex.replacements);
-      const rawText = graftPrev ?? extractNodeText(cand, branchIndex.replacements);
+      const rawText =
+        graftPrev ??
+        (cand.type === "message" && cand.message.role === "toolResult"
+          ? extractVisibleToolResultText(cand, branchIndex.replacements)
+          : extractNodeText(cand, branchIndex.replacements));
       const clipped = clipText(rawText, EXCERPT_ITEM_MAX_CHARS);
       if (!clipped) continue;
 
