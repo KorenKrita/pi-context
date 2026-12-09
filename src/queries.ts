@@ -54,8 +54,8 @@ export const PathParams = Type.Object({
       { description: 'Role filter for view="nodes" ("all", "user", "assistant", "toolResult", "summary").' },
     ),
   ),
-  offset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based item or turn offset (default 0)." })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Max items or turns to return (default 100)." })),
+  offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based node or turn offset (default 1)." })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Max nodes or turns to return (default 100)." })),
   includeText: Type.Optional(Type.Boolean({ description: "Include full text instead of compact previews (default false)." })),
 });
 
@@ -65,6 +65,7 @@ export const ReadParams = Type.Object({
   ref: Type.String({ minLength: 2, description: 'Node coordinate "L<n>" in this session.' }),
   offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line offset (default 1)." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Max lines to return (default 200)." })),
+  lineNumbers: Type.Optional(Type.Boolean({ description: 'Prefix each returned line with "N: " (default false).' })),
   charOffset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based char offset within the line-sliced text (default 0)." })),
   maxChars: Type.Optional(
     Type.Integer({ minimum: 0, description: "Max chars to return (default 16000; pass 0 for unlimited)." }),
@@ -72,7 +73,7 @@ export const ReadParams = Type.Object({
 });
 
 export const SearchParams = Type.Object({
-  query: Type.String({ minLength: 1, description: "Literal substring or regex pattern to search." }),
+  pattern: Type.String({ minLength: 1, description: "Literal substring or regex pattern to search (default: literal, case-insensitive)." }),
   scope: Type.Optional(
     Type.Union([Type.Literal("all"), Type.Literal("active"), Type.Literal("archive")], {
       description: 'Search scope: "all" (default), "active", or "archive".',
@@ -83,9 +84,11 @@ export const SearchParams = Type.Object({
       description: 'Optional role filter ("all", "user", "assistant", "toolResult", "summary", "compaction", "bashExecution", or "custom:<type>").',
     }),
   ),
-  regex: Type.Optional(Type.Boolean({ description: "Treat query as regular expression (default false)." })),
+  regex: Type.Optional(Type.Boolean({ description: "Treat pattern as regular expression (default false)." })),
+  literal: Type.Optional(Type.Boolean({ description: "Treat pattern as literal substring (default true; inverse of regex)." })),
   ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default true)." })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max hits to return (default 30)." })),
+  caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive search (default false; inverse of ignoreCase)." })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max matches to return (default 30)." })),
 });
 
 export const TreeOutputSchema = Type.Object({
@@ -105,7 +108,7 @@ export const TreeOutputSchema = Type.Object({
       entries: Type.Integer(),
       userTurns: Type.Integer(),
       carriedUserTurns: Type.Optional(Type.Integer()),
-      estimatedTokens: Type.Integer(),
+      tokens: Type.Integer(),
       lastGraftTarget: Type.Optional(Type.String()),
       lastGraftOrigin: Type.Optional(Type.String()),
       headline: Type.Optional(Type.String()),
@@ -116,11 +119,13 @@ export const TreeOutputSchema = Type.Object({
 
 export const PathOutputSchema = Type.Union([
   Type.Object({
+    view: Type.Literal("nodes"),
     leaf: Type.Union([Type.String(), Type.Null()]),
     total: Type.Integer(),
     offset: Type.Integer(),
+    nextOffset: Type.Optional(Type.Integer()),
     truncated: Type.Boolean(),
-    items: Type.Array(
+    nodes: Type.Array(
       Type.Object({
         ref: Type.String(),
         role: Type.String(),
@@ -141,6 +146,7 @@ export const PathOutputSchema = Type.Union([
     totalEntries: Type.Integer(),
     totalTokens: Type.Integer(),
     offset: Type.Integer(),
+    nextOffset: Type.Optional(Type.Integer()),
     truncated: Type.Boolean(),
     turns: Type.Array(
       Type.Object({
@@ -173,6 +179,14 @@ export const ReadOutputSchema = Type.Object({
   charOffset: Type.Integer(),
   returnedChars: Type.Integer(),
   truncated: Type.Boolean(),
+  next: Type.Optional(
+    Type.Object({
+      offset: Type.Integer(),
+      limit: Type.Integer(),
+      charOffset: Type.Optional(Type.Integer()),
+      lineNumbers: Type.Optional(Type.Boolean()),
+    }),
+  ),
   imageCount: Type.Integer(),
   effects: Type.Optional(Type.Any()),
   pages: Type.Optional(Type.Array(Type.String())),
@@ -180,10 +194,11 @@ export const ReadOutputSchema = Type.Object({
 });
 
 export const SearchOutputSchema = Type.Object({
-  query: Type.String(),
+  pattern: Type.String(),
   scope: Type.String(),
   count: Type.Integer(),
-  hits: Type.Array(
+  truncated: Type.Boolean(),
+  matches: Type.Array(
     Type.Object({
       ref: Type.String(),
       role: Type.String(),
@@ -324,7 +339,7 @@ export function buildTreePayload(index: SessionIndex, activeBranch: readonly Ses
       entries: entriesCount,
       userTurns: turns,
       ...(carriedOnlyTurns > 0 ? { carriedUserTurns: carriedOnlyTurns } : {}),
-      estimatedTokens: tokens,
+      tokens,
       ...(lastGraftTarget ? { lastGraftTarget } : {}),
       ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
       ...(headline ? { headline } : {}),
@@ -445,16 +460,23 @@ export function buildPathPayload(
     allItems.push(item);
   }
 
-  const offset = params.offset ?? 0;
+  if (params.offset !== undefined && (!Number.isInteger(params.offset) || params.offset < 1)) {
+    return { error: `Invalid offset ${JSON.stringify(params.offset)}; offset is 1-based (must be integer >= 1).` };
+  }
+  const offset = params.offset ?? 1;
   const limit = params.limit ?? 100;
-  const items = allItems.slice(offset, offset + limit);
+  const startIdx = offset - 1;
+  const nodes = allItems.slice(startIdx, startIdx + limit);
+  const truncated = startIdx + nodes.length < allItems.length;
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
   return {
+    view: "nodes" as const,
     leaf: leafLine ? formatLine(leafLine) : null,
     total: allItems.length,
     offset,
-    truncated: offset + items.length < allItems.length,
-    items,
+    ...(truncated ? { nextOffset: offset + nodes.length } : {}),
+    truncated,
+    nodes,
   };
 }
 
@@ -652,9 +674,14 @@ export function buildTurnsPathPayload(
     };
   });
 
-  const offset = params.offset ?? 0;
+  if (params.offset !== undefined && (!Number.isInteger(params.offset) || params.offset < 1)) {
+    return { error: `Invalid offset ${JSON.stringify(params.offset)}; offset is 1-based (must be integer >= 1).` };
+  }
+  const offset = params.offset ?? 1;
   const limit = params.limit ?? 100;
-  const turns = allTurns.slice(offset, offset + limit);
+  const startIdx = offset - 1;
+  const turns = allTurns.slice(startIdx, startIdx + limit);
+  const truncated = startIdx + turns.length < allTurns.length;
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
   return {
     view: "turns" as const,
@@ -663,7 +690,8 @@ export function buildTurnsPathPayload(
     totalEntries,
     totalTokens,
     offset,
-    truncated: offset + turns.length < allTurns.length,
+    ...(truncated ? { nextOffset: offset + turns.length } : {}),
+    truncated,
     turns,
   };
 }
@@ -678,13 +706,22 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
     return { error: `Node ${formatLine(line)} not found or redacted.` };
   }
   const entry = index.byId.get(entryId)!;
+  if (params.offset !== undefined && (!Number.isInteger(params.offset) || params.offset < 1)) {
+    return { error: `Invalid offset ${JSON.stringify(params.offset)}; offset is 1-based line number (must be integer >= 1).` };
+  }
+  if (params.charOffset !== undefined && (!Number.isInteger(params.charOffset) || params.charOffset < 0)) {
+    return { error: `Invalid charOffset ${JSON.stringify(params.charOffset)}; must be integer >= 0.` };
+  }
   const fullText = cleanText(extractNodeText(entry, index.replacements));
   const allLines = fullText.split("\n");
   const offset = params.offset ?? 1;
   const limit = params.limit ?? 200;
-  const startIdx = Math.max(0, offset - 1);
+  const startIdx = offset - 1;
   const sliced = allLines.slice(startIdx, startIdx + limit);
-  const lineSlicedText = sliced.join("\n");
+  const formattedLines = params.lineNumbers
+    ? sliced.map((l, i) => `${offset + i}: ${l}`)
+    : sliced;
+  const lineSlicedText = formattedLines.join("\n");
   const lineTruncated = startIdx + sliced.length < allLines.length;
 
   const charOffset = params.charOffset ?? 0;
@@ -695,6 +732,13 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
       ? lineSlicedText.slice(charOffset, charOffset + maxChars)
       : lineSlicedText.slice(charOffset);
   const charTruncated = charOffset + text.length < totalChars;
+  const truncated = lineTruncated || charTruncated;
+  const lnOpt = params.lineNumbers ? { lineNumbers: true } : {};
+  const next = charTruncated
+    ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
+    : lineTruncated
+      ? { offset: offset + sliced.length, limit, ...lnOpt }
+      : undefined;
 
   const images = offset === 1 && charOffset === 0 ? extractNodeImages(entry, index.replacements) : [];
   const effects = extractNodeEffects(entry);
@@ -710,7 +754,8 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
       totalChars,
       charOffset,
       returnedChars: text.length,
-      truncated: lineTruncated || charTruncated,
+      truncated,
+      ...(next ? { next } : {}),
       imageCount: images.length,
       ...(effects ? { effects } : {}),
       ...(pages.length > 0 ? { pages: pages.map((p) => `@${p}`) } : {}),
@@ -860,30 +905,38 @@ export function buildSearchPayload(
   params: Static<typeof SearchParams>,
   excludeEntryId?: string,
 ) {
+  if (params.literal !== undefined && params.regex !== undefined && Boolean(params.literal) === Boolean(params.regex)) {
+    return { error: `Conflicting options: literal=${Boolean(params.literal)} and regex=${Boolean(params.regex)}.` };
+  }
+  if (params.ignoreCase !== undefined && params.caseSensitive !== undefined && Boolean(params.ignoreCase) === Boolean(params.caseSensitive)) {
+    return { error: `Conflicting options: ignoreCase=${Boolean(params.ignoreCase)} and caseSensitive=${Boolean(params.caseSensitive)}.` };
+  }
   const scope = params.scope ?? "all";
-  const ignoreCase = params.ignoreCase !== false;
+  const useRegex = params.regex !== undefined ? Boolean(params.regex) : (params.literal !== undefined ? !Boolean(params.literal) : false);
+  const ignoreCase = params.ignoreCase !== undefined ? Boolean(params.ignoreCase) : (params.caseSensitive !== undefined ? !Boolean(params.caseSensitive) : true);
   const limit = params.limit ?? 30;
   const activeSet = new Set(activeBranch.map((e) => e.id));
 
   let matcher: (text: string) => number;
-  if (params.regex) {
-    const regexErr = validateSearchRegex(params.query);
+  if (useRegex) {
+    const regexErr = validateSearchRegex(params.pattern);
     if (regexErr) {
       return { error: regexErr };
     }
     let re: RegExp;
     try {
-      re = new RegExp(params.query, ignoreCase ? "i" : "");
+      re = new RegExp(params.pattern, ignoreCase ? "i" : "");
     } catch (err) {
       return { error: `Invalid regex: ${err instanceof Error ? err.message : String(err)}` };
     }
     matcher = (text) => text.search(re);
   } else {
-    const needle = ignoreCase ? params.query.toLowerCase() : params.query;
+    const needle = ignoreCase ? params.pattern.toLowerCase() : params.pattern;
     matcher = (text) => (ignoreCase ? text.toLowerCase() : text).indexOf(needle);
   }
 
-  const hits: Array<Record<string, unknown>> = [];
+  const matches: Array<Record<string, unknown>> = [];
+  let truncated = false;
   for (let i = index.entries.length - 1; i >= 0; i--) {
     const entry = index.entries[i]!;
     if (excludeEntryId && entry.id === excludeEntryId) continue;
@@ -907,17 +960,21 @@ export function buildSearchPayload(
     const idx = matcher(text);
     if (idx < 0) continue;
 
+    if (matches.length >= limit) {
+      truncated = true;
+      break;
+    }
+
     const start = Math.max(0, idx - 60);
-    const end = Math.min(text.length, idx + Math.max(params.query.length, 40) + 100);
+    const end = Math.min(text.length, idx + Math.max(params.pattern.length, 40) + 100);
     const excerpt = `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
-    hits.push({
+    matches.push({
       ref: formatLine(index.lineById.get(entry.id)!),
       role,
       onActivePath: onActive,
       snippet: excerpt,
     });
-    if (hits.length >= limit) break;
   }
 
-  return { query: params.query, scope, count: hits.length, hits };
+  return { pattern: params.pattern, scope, count: matches.length, truncated, matches };
 }

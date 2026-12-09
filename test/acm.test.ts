@@ -442,9 +442,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
     // Path sees effects & @p3, hides L4
     const pRes = await h.tools.get("acm_path")!.execute("tp", {}, undefined, undefined, { sessionManager: sm });
-    expect(pRes.structuredContent.items.map((i: any) => i.ref)).toEqual(["L2", "L3"]);
-    expect(pRes.structuredContent.items[1].pages).toEqual(["@p3"]);
-    expect(pRes.structuredContent.items[1].effects.writes).toEqual([{ path: "bill.ts", op: "write" }]);
+    expect(pRes.structuredContent.nodes.map((i: any) => i.ref)).toEqual(["L2", "L3"]);
+    expect(pRes.structuredContent.nodes[1].pages).toEqual(["@p3"]);
+    expect(pRes.structuredContent.nodes[1].effects.writes).toEqual([{ path: "bill.ts", op: "write" }]);
 
     // Graft to root so L3 becomes archived
     const a1 = sm.append({
@@ -460,16 +460,16 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
     // New branch's acm_path exposes structured prior graft blocks & handedOffPageIds
     const pAfter = await h.tools.get("acm_path")!.execute("tp2", {}, undefined, undefined, { sessionManager: sm });
-    expect(pAfter.structuredContent.items[0].graft.blocks).toEqual([{ text: "Billing checked", refs: ["L3"] }]);
-    expect(pAfter.structuredContent.items[0].pages).toEqual(["@p3"]);
+    expect(pAfter.structuredContent.nodes[0].graft.blocks).toEqual([{ text: "Billing checked", refs: ["L3"] }]);
+    expect(pAfter.structuredContent.nodes[0].pages).toEqual(["@p3"]);
 
     // acm_search finds archived L3, never finds redacted L4
-    const sArch = await h.tools.get("acm_search")!.execute("ts1", { query: "ARCHIVED_NEEDLE_\\d+", regex: true, scope: "archive" }, undefined, undefined, { sessionManager: sm });
+    const sArch = await h.tools.get("acm_search")!.execute("ts1", { pattern: "ARCHIVED_NEEDLE_\\d+", regex: true, scope: "archive" }, undefined, undefined, { sessionManager: sm });
     expect(sArch.structuredContent.count).toBe(1);
-    expect(sArch.structuredContent.hits[0].ref).toBe("L3");
-    expect(sArch.structuredContent.hits[0].onActivePath).toBe(false);
+    expect(sArch.structuredContent.matches[0].ref).toBe("L3");
+    expect(sArch.structuredContent.matches[0].onActivePath).toBe(false);
 
-    const sRed = await h.tools.get("acm_search")!.execute("ts2", { query: "REDACTED_TOKEN", scope: "all" }, undefined, undefined, { sessionManager: sm });
+    const sRed = await h.tools.get("acm_search")!.execute("ts2", { pattern: "REDACTED_TOKEN", scope: "all" }, undefined, undefined, { sessionManager: sm });
     expect(sRed.structuredContent.count).toBe(0);
 
     // acm_read reads L3 verbatim & refuses redacted L4
@@ -640,7 +640,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       const t2 = await runCodemodeTurn(
         "c2",
         `const p = await acm.path({ role: "user" });
-         const req = p.items.find((i) => i.preview.includes("REQ-42"));
+         const req = p.nodes.find((i) => i.preview.includes("REQ-42"));
          if (!req) throw new Error("missing req");
          await acm.graft("root", "test branch", [{ ref: req.ref }, { text: "Loaded myData and @p1", refs: [req.ref] }], { preserveVm: true });`,
       );
@@ -804,7 +804,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // Hide source multiId on its branch via context_edit(null): summary must NOT leak SECRET_CAPTION_A via acm_search
     sm.branch(multiId);
     sm.appendContextEdit(multiId, null);
-    const searchRes = await pi.tools.get("acm_search")!.execute("tc-s", { query: "SECRET_CAPTION_A" }, undefined, undefined, ctx);
+    const searchRes = await pi.tools.get("acm_search")!.execute("tc-s", { pattern: "SECRET_CAPTION_A" }, undefined, undefined, ctx);
     expect((searchRes.details as { count: number }).count).toBe(0);
 
     // Compaction boundary: entries before firstKeptEntryId do not trigger false redline
@@ -933,10 +933,24 @@ describe("pi-context (ACM time-tree primitives)", () => {
       preview: "Now inspect pi-frame scroll anchors.",
     });
 
-    // Pagination on turns view
-    const paged = await h.tools.get("acm_path")!.execute(
-      "tp-turns-page",
+    // Pagination on turns view (1-based offset + nextOffset)
+    const paged1 = await h.tools.get("acm_path")!.execute(
+      "tp-turns-page-1",
       { view: "turns", offset: 1, limit: 1 },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(paged1.structuredContent.view).toBe("turns");
+    expect(paged1.structuredContent.offset).toBe(1);
+    expect(paged1.structuredContent.turns).toHaveLength(1);
+    expect(paged1.structuredContent.turns[0].turn).toBe(1);
+    expect(paged1.structuredContent.truncated).toBe(true);
+    expect(paged1.structuredContent.nextOffset).toBe(2);
+
+    const paged = await h.tools.get("acm_path")!.execute(
+      "tp-turns-page-2",
+      { view: "turns", offset: paged1.structuredContent.nextOffset, limit: 1 },
       undefined,
       undefined,
       { sessionManager: sm },
@@ -944,6 +958,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(paged.structuredContent.turns).toHaveLength(1);
     expect(paged.structuredContent.turns[0].turn).toBe(2);
     expect(paged.structuredContent.truncated).toBe(false);
+    expect(paged.structuredContent.nextOffset).toBeUndefined();
 
     // Graft two consecutive synthesis blocks to root -> verify clear "\n\n" separation and post-graft summary group
     await h.tools.get("acm_graft")!.execute(
@@ -1002,7 +1017,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
     // Default nodes view stays unchanged
     const defaultNodes = await h.tools.get("acm_path")!.execute("tp-nodes", {}, undefined, undefined, { sessionManager: sm });
-    expect(Array.isArray(defaultNodes.structuredContent.items)).toBe(true);
+    expect(Array.isArray(defaultNodes.structuredContent.nodes)).toBe(true);
 
     // Guidance documents four-way navigation, hinge delta, turns view, semantic aliases, barrier crossing, and preserveVm default false
     const ev = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } };
@@ -1011,7 +1026,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(g.length).toBeLessThan(4200);
     expect(g).toMatch(/leap forward/i);
     expect(g).toContain("ancestry(to) + payload");
-    expect(g).toContain('view?: "turns"');
+    expect(g).toContain('view?: "nodes" | "turns"');
     expect(g).toContain("before_current_turn");
     expect(g).toContain("current_user");
     expect(g).toContain("preserveVm: false");
@@ -1294,11 +1309,11 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
     const treeRes = await pi.tools.get("acm_tree")!.execute("tc-tr", {}, undefined, undefined, ctx);
     const pathRes = await pi.tools.get("acm_path")!.execute("tc-pt", { view: "turns" }, undefined, undefined, ctx);
-    const g1Branch = (treeRes.structuredContent as { branches: Array<{ active: boolean; entries: number; estimatedTokens: number; lastGraftOrigin?: string }> }).branches.find((b) => b.active)!;
+    const g1Branch = (treeRes.structuredContent as { branches: Array<{ active: boolean; entries: number; tokens: number; lastGraftOrigin?: string }> }).branches.find((b) => b.active)!;
     const pData = pathRes.structuredContent as { totalEntries: number; totalTokens: number };
     expect(g1Branch.lastGraftOrigin).toBeUndefined();
     expect(g1Branch.entries).toBe(pData.totalEntries);
-    expect(g1Branch.estimatedTokens).toBe(pData.totalTokens);
+    expect(g1Branch.tokens).toBe(pData.totalTokens);
 
     // acm_path({ from }) refuses redacted node; turns + non-all role errors clearly
     const badFrom = await pi.tools.get("acm_path")!.execute("tc-bf", { from: "L2", includeText: true }, undefined, undefined, ctx);
@@ -1381,7 +1396,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     smLbl.appendLabelChange(lu, "checkpoint-alpha-beta-gamma-label");
     const lblView = evaluateMidTurnViewport(smLbl.getBranch(), smLbl.getEntries(), smLbl.getSessionId(), 100_000, undefined);
     const lblTree = await pi.tools.get("acm_tree")!.execute("tc-lt", {}, undefined, undefined, { sessionManager: smLbl });
-    const treeTok = (lblTree.structuredContent as { branches: Array<{ estimatedTokens: number }> }).branches[0]!.estimatedTokens;
+    const treeTok = (lblTree.structuredContent as { branches: Array<{ tokens: number }> }).branches[0]!.tokens;
     expect(lblView?.staged.baselineTokens).toBe(treeTok);
   });
   test("13. Branch calibration uses real provider usage + liveScale, isolates compaction/edit boundaries, and fires accurate 84% redline in <acm_view>", async () => {
@@ -1579,7 +1594,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // acm_path preserves state & jobId on verifiedEffects.commands
     const h = createHarness();
     const pathRes = await h.tools.get("acm_path")!.execute("tc-eff", {}, undefined, undefined, { sessionManager: sm });
-    const items = (pathRes.structuredContent as { items: Array<{ effects?: { commands?: Array<{ cmd?: string; state?: string; jobId?: string }> } }> }).items;
+    const items = (pathRes.structuredContent as { nodes: Array<{ effects?: { commands?: Array<{ cmd?: string; state?: string; jobId?: string }> } }> }).nodes;
     const bgItem = items.find((it) => it.effects?.commands?.some((c) => c.jobId === "job-77"));
     expect(bgItem).toBeDefined();
     expect(bgItem!.effects!.commands![0]).toMatchObject({ cmd: "long-server", state: "running", exitCode: null, jobId: "job-77" });
@@ -2134,7 +2149,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // acm_path exposes compact range block metadata and token accounting includes the expanded range
     const pRes = await pathTool.execute("tc-p-range", {}, undefined, undefined, { sessionManager: sm });
     const pData = pRes.structuredContent as any;
-    const sumItem = pData.items.find((it: any) => it.role === "summary");
+    const sumItem = pData.nodes.find((it: any) => it.role === "summary");
     expect(sumItem.graft.blocks[2]).toEqual({ range: [lTail1, lTrTail2], count: 3 });
     expect(sumItem.tokens).toBeGreaterThan(500); // includes image (1600) + text tokens
 
@@ -2160,7 +2175,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(redactedText).toContain("TAIL-STEP-2-ACTIVE");
 
     const pResRed = await pathTool.execute("tc-p-range-red", {}, undefined, undefined, { sessionManager: sm });
-    const sumItemRed = (pResRed.structuredContent as any).items.find((it: any) => it.role === "summary");
+    const sumItemRed = (pResRed.structuredContent as any).nodes.find((it: any) => it.role === "summary");
     expect(sumItemRed.graft.blocks[2]).toEqual({ range: [lTail1, lTrTail2], count: 3, missingCount: 1 });
 
     // Cross-session /fork renders every node in verbatim_range as missing ref (never mis-indexes by line number)
@@ -2820,29 +2835,29 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const pathTurns = (await callTool("acm_path", { view: "turns" }, { sessionManager: smComp })).structuredContent;
     const c1Ref = `L${smComp.getEntries().findIndex((e) => e.id === c1.id) + 2}`;
     const c2Ref = `L${smComp.getEntries().findIndex((e) => e.id === c2.id) + 2}`;
-    expect(pathNodes.items.some((it: any) => it.ref === c2Ref)).toBe(true);
-    expect(pathNodes.items.some((it: any) => it.ref === c1Ref)).toBe(false);
+    expect(pathNodes.nodes.some((it: any) => it.ref === c2Ref)).toBe(true);
+    expect(pathNodes.nodes.some((it: any) => it.ref === c1Ref)).toBe(false);
     expect(pathTurns.turns.some((t: any) => t.startRef === c1Ref)).toBe(false);
 
     // B. !! bashExecution (excludeFromContext) stays visible in path/tree but contributes 0 model tokens
     const smBash = createFakeSession("sess-p1-bash");
     smBash.append({ type: "message", message: { role: "user", content: "run shell" } } as any);
     const baseTree = (await callTool("acm_tree", {}, { sessionManager: smBash })).structuredContent;
-    const baseTok = baseTree.branches[0].estimatedTokens;
+    const baseTok = baseTree.branches[0].tokens;
     smBash.append({
       type: "message",
       message: { role: "bashExecution", command: "printf ok", output: "b".repeat(4096), excludeFromContext: true },
     } as any);
     const afterExclTree = (await callTool("acm_tree", {}, { sessionManager: smBash })).structuredContent;
     const afterExclPath = (await callTool("acm_path", { view: "turns" }, { sessionManager: smBash })).structuredContent;
-    expect(afterExclTree.branches[0].estimatedTokens).toBe(baseTok);
+    expect(afterExclTree.branches[0].tokens).toBe(baseTok);
     expect(afterExclPath.totalTokens).toBe(baseTok);
     smBash.append({
       type: "message",
       message: { role: "bashExecution", command: "printf ok", output: "b".repeat(4096), excludeFromContext: false },
     } as any);
     const afterInclTree = (await callTool("acm_tree", {}, { sessionManager: smBash })).structuredContent;
-    expect(afterInclTree.branches[0].estimatedTokens).toBeGreaterThan(baseTok + 900);
+    expect(afterInclTree.branches[0].tokens).toBeGreaterThan(baseTok + 900);
 
     // C. context_edit replacing assistant narration while keeping toolCall arguments preserves argument token weight
     const smEdit = createFakeSession("sess-p1-edit");
@@ -2858,7 +2873,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
         ],
       },
     } as any);
-    const beforeTok = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smEdit })).structuredContent.items[1].tokens;
+    const beforeTok = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smEdit })).structuredContent.nodes[1].tokens;
     smEdit.append({
       type: "context_edit",
       targetId: asstEdit.id,
@@ -2870,7 +2885,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
         ],
       },
     } as any);
-    const afterNode = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smEdit })).structuredContent.items[1];
+    const afterNode = (await callTool("acm_path", { view: "nodes" }, { sessionManager: smEdit })).structuredContent.nodes[1];
     expect(afterNode.preview).toContain("Short");
     expect(afterNode.tokens).toBeGreaterThan(1000);
     expect(Math.abs(beforeTok - afterNode.tokens)).toBeLessThan(50);
@@ -2899,7 +2914,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const forkTurns = (await callTool("acm_path", { view: "turns" }, { sessionManager: smFork })).structuredContent;
     const curBranch = forkTree.branches.find((b: any) => b.active);
     expect(curBranch.lastGraftTarget).toBe("L2");
-    expect(forkNodes.items.find((it: any) => it.graft)?.graft.target).toBe("L2");
+    expect(forkNodes.nodes.find((it: any) => it.graft)?.graft.target).toBe("L2");
     expect(forkTurns.turns.find((t: any) => t.graft)?.graft.target).toBe("L2");
 
     // E. Post-graft compaction keeps still-valid lastGraftOrigin on acm_tree; redacting origin omits it without falling back
@@ -3546,7 +3561,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
       // acm_path (nodes & turns) exposes post-barrier effects and @p2
       const pathNodes = await tools.get("acm_path").execute("p-nodes", {}, undefined, undefined, makeCtx());
-      const postNode = pathNodes.structuredContent.items.find((i: any) => i.role === "custom:acm:post_barrier");
+      const postNode = pathNodes.structuredContent.nodes.find((i: any) => i.role === "custom:acm:post_barrier");
       expect(postNode).toBeDefined();
       expect(postNode.pages).toContain("@p2");
       expect(postNode.effects?.writes?.some((w: any) => String(w.path).endsWith("post.txt"))).toBe(true);
@@ -3836,18 +3851,18 @@ describe("pi-context (ACM time-tree primitives)", () => {
       stopReason: "toolUse",
       content: [
         { type: "text", text: "Searching for SELF_MATCH_NEEDLE_77 in earlier turns" },
-        { type: "toolCall", id: directCallId, name: "acm_search", arguments: { query: "SELF_MATCH_NEEDLE_77" } },
+        { type: "toolCall", id: directCallId, name: "acm_search", arguments: { pattern: "SELF_MATCH_NEEDLE_77" } },
       ],
       timestamp: 3,
     });
     const resDirect = (await pi.tools.get("acm_search")!.execute(
       directCallId,
-      { query: "SELF_MATCH_NEEDLE_77", scope: "all" },
+      { pattern: "SELF_MATCH_NEEDLE_77", scope: "all" },
       undefined,
       undefined,
       ctx,
     )).structuredContent as any;
-    const directRefs = resDirect.hits.map((h: any) => h.ref);
+    const directRefs = resDirect.matches.map((h: any) => h.ref);
     const aDirectLine = `L${sm.getEntries().findIndex((e) => e.id === aDirect) + 2}`;
     expect(directRefs).not.toContain(aDirectLine);
     expect(resDirect.count).toBe(2);
@@ -3881,14 +3896,14 @@ describe("pi-context (ACM time-tree primitives)", () => {
     });
     const resNested = (await pi.tools.get("acm_search")!.execute(
       `${outerCmId}/1`,
-      { query: "ONLY_IN_CURRENT_QUERY_99", scope: "all" },
+      { pattern: "ONLY_IN_CURRENT_QUERY_99", scope: "all" },
       undefined,
       undefined,
       ctx,
     )).structuredContent as any;
     expect(resNested.count).toBe(0);
     const aCmLine = `L${sm.getEntries().findIndex((e) => e.id === aCm) + 2}`;
-    expect(resNested.hits.map((h: any) => h.ref)).not.toContain(aCmLine);
+    expect(resNested.matches.map((h: any) => h.ref)).not.toContain(aCmLine);
     expect(u1).toBeTruthy();
   });
 
@@ -3978,20 +3993,20 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const ctx = { sessionManager: sm };
 
     // Over-length regex (> 500 chars) is rejected
-    const tooLong = await searchTool.execute("r1", { query: "a".repeat(501), regex: true }, undefined, undefined, ctx);
+    const tooLong = await searchTool.execute("r1", { pattern: "a".repeat(501), regex: true }, undefined, undefined, ctx);
     expect(tooLong.isError).toBe(true);
     expect(tooLong.content[0].text).toMatch(/exceeds maximum of 500/);
 
     // Direct, indirect, lazy, and braced nested quantifiers are rejected
     for (const bad of ["(a+)+", "((a*))+", "(\\w+){2,}", "(?:a+?)+", ".*.*.*"]) {
-      const res = await searchTool.execute("r-bad", { query: bad, regex: true }, undefined, undefined, ctx);
+      const res = await searchTool.execute("r-bad", { pattern: bad, regex: true }, undefined, undefined, ctx);
       expect(res.isError).toBe(true);
       expect(res.content[0].text).toMatch(/backtracking|nested quantifier|wildcard/i);
     }
 
     // Safe regexes including char classes containing '+' and non-nested alternations still work
     for (const good of ["ARCHIVED_NEEDLE_\\d+", "(foo|bar)+", "[a+]+", "token.*42"]) {
-      const res = await searchTool.execute("r-good", { query: good, regex: true }, undefined, undefined, ctx);
+      const res = await searchTool.execute("r-good", { pattern: good, regex: true }, undefined, undefined, ctx);
       expect(res.isError).toBeUndefined();
       const payload = JSON.parse(res.content[0].text);
       expect(payload.count).toBe(1);
@@ -5369,5 +5384,93 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(latCard.user_ask).toBe("Measure queue latency.");
     expect(latCard.conclusion).toBe("结论：缓存已修复。");
     expect(latCard.touched_paths).toBeUndefined();
+  });
+
+  test("43. Unified API contracts: acm.path view=nodes + 1-based offset/nextOffset (A01 regression), acm.read lineNumbers + next continuation, acm.search pattern/matches/truncated/flags, acm.tree tokens", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-unified-api");
+    const longSingleLine = "HEAD_" + "x".repeat(45) + "_TAIL";
+    const e1 = sm.append({ type: "message", message: { role: "user", content: "Alpha case: FooBar()" } } as any);
+    const e2 = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "line1\nline2\n" + longSingleLine }] } } as any);
+    const e3 = sm.append({ type: "message", message: { role: "user", content: "Second FooBar() hit" } } as any);
+    const e4 = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Third foobar() hit" }] } } as any);
+    const ctx = { sessionManager: sm };
+
+    // 1. acm_tree exposes tokens (not estimatedTokens)
+    const treeRes = await h.tools.get("acm_tree")!.execute("u-tree", {}, undefined, undefined, ctx);
+    expect(typeof treeRes.structuredContent.branches[0].tokens).toBe("number");
+    expect(treeRes.structuredContent.branches[0].estimatedTokens).toBeUndefined();
+
+    // 2. acm_path default view returns { view: "nodes", nodes } (A01 regression: p.nodes.filter works) + 1-based offset/nextOffset
+    const pathAll = await h.tools.get("acm_path")!.execute("u-path-all", {}, undefined, undefined, ctx);
+    expect(pathAll.structuredContent.view).toBe("nodes");
+    expect(pathAll.structuredContent.offset).toBe(1);
+    expect(pathAll.structuredContent.items).toBeUndefined();
+    const userNodes = pathAll.structuredContent.nodes.filter((n: any) => n.role === "user");
+    expect(userNodes).toHaveLength(2);
+
+    const pathP1 = await h.tools.get("acm_path")!.execute("u-path-p1", { offset: 1, limit: 2 }, undefined, undefined, ctx);
+    expect(pathP1.structuredContent.nodes.map((n: any) => n.ref)).toEqual(["L2", "L3"]);
+    expect(pathP1.structuredContent.truncated).toBe(true);
+    expect(pathP1.structuredContent.nextOffset).toBe(3);
+
+    const pathP2 = await h.tools.get("acm_path")!.execute("u-path-p2", { offset: pathP1.structuredContent.nextOffset, limit: 2 }, undefined, undefined, ctx);
+    expect(pathP2.structuredContent.nodes.map((n: any) => n.ref)).toEqual(["L4", "L5"]);
+    expect(pathP2.structuredContent.truncated).toBe(false);
+    expect(pathP2.structuredContent.nextOffset).toBeUndefined();
+
+    const pathZero = await h.tools.get("acm_path")!.execute("u-path-0", { offset: 0 }, undefined, undefined, ctx);
+    expect(pathZero.isError).toBe(true);
+
+    // 3. acm_read lineNumbers + lossless next continuation over char-truncated and line-truncated slices
+    const rLineNum = await h.tools.get("acm_read")!.execute("u-read-ln", { ref: "L3", offset: 1, limit: 2, lineNumbers: true }, undefined, undefined, ctx);
+    expect(rLineNum.structuredContent.text).toBe("1: line1\n2: line2");
+    expect(rLineNum.structuredContent.truncated).toBe(true);
+    expect(rLineNum.structuredContent.next).toEqual({ offset: 3, limit: 2, lineNumbers: true });
+
+    // Char-truncated single line reassembled via next
+    let reassembled = "";
+    let cur: any = { ref: "L3", offset: 3, limit: 1, maxChars: 20 };
+    let steps = 0;
+    while (true) {
+      const r = await h.tools.get("acm_read")!.execute("u-read-c-" + steps, cur, undefined, undefined, ctx);
+      reassembled += r.structuredContent.text;
+      steps++;
+      if (!r.structuredContent.truncated) break;
+      expect(r.structuredContent.next).toBeDefined();
+      cur = { ref: "L3", ...r.structuredContent.next, maxChars: 20 };
+      expect(steps).toBeLessThan(10);
+    }
+    expect(steps).toBeGreaterThanOrEqual(3);
+    expect(reassembled).toBe(longSingleLine);
+
+    // 4. acm_search pattern/matches/truncated lookahead + literal/regex/ignoreCase/caseSensitive flags & conflicts
+    const sLit = await h.tools.get("acm_search")!.execute("u-s1", { pattern: "FooBar()" }, undefined, undefined, ctx);
+    expect(sLit.structuredContent.pattern).toBe("FooBar()");
+    expect(sLit.structuredContent.hits).toBeUndefined();
+    expect(sLit.structuredContent.count).toBe(3);
+    expect(sLit.structuredContent.truncated).toBe(false);
+    expect(sLit.structuredContent.matches).toHaveLength(3);
+
+    const sCase = await h.tools.get("acm_search")!.execute("u-s2", { pattern: "FooBar()", caseSensitive: true }, undefined, undefined, ctx);
+    expect(sCase.structuredContent.count).toBe(2);
+    expect(sCase.structuredContent.truncated).toBe(false);
+
+    // Exact-limit match must NOT report truncated=true; limit-1 match MUST report truncated=true
+    const sExact = await h.tools.get("acm_search")!.execute("u-s3", { pattern: "FooBar()", caseSensitive: true, limit: 2 }, undefined, undefined, ctx);
+    expect(sExact.structuredContent.count).toBe(2);
+    expect(sExact.structuredContent.truncated).toBe(false);
+    const sTrunc = await h.tools.get("acm_search")!.execute("u-s4", { pattern: "FooBar()", caseSensitive: true, limit: 1 }, undefined, undefined, ctx);
+    expect(sTrunc.structuredContent.count).toBe(1);
+    expect(sTrunc.structuredContent.truncated).toBe(true);
+
+    // Conflicting flags rejected
+    const sConflict1 = await h.tools.get("acm_search")!.execute("u-s5", { pattern: "Foo", literal: true, regex: true }, undefined, undefined, ctx);
+    expect(sConflict1.isError).toBe(true);
+    const sConflict2 = await h.tools.get("acm_search")!.execute("u-s6", { pattern: "Foo", ignoreCase: true, caseSensitive: true }, undefined, undefined, ctx);
+    expect(sConflict2.isError).toBe(true);
+
+    // Keep unused local vars referenced for typecheck cleanliness
+    expect([e1.id, e2.id, e3.id, e4.id].length).toBe(4);
   });
 });

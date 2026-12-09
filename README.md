@@ -75,10 +75,10 @@ pi -e ./pi-context/src/index.ts
 
 | Pi 工具 | `codemode` 调用 | 用途 |
 | :--- | :--- | :--- |
-| `acm_tree` | `acm.tree()` | 列出全树所有分支、叶节点 `L<n>`、分叉点、离去分支 `headline`、有效条目/轮数/token 估算及最近穿越来源 `lastGraftOrigin`。 |
-| `acm_path` | `acm.path(opts?)` | 沿因果 `parentId` 链查看路径（默认逐节点 `view: "nodes"`，或按回合紧凑聚合 `view: "turns"`，附带文件写入/命令效果与 `@pN` 页）。 |
-| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含附带图片），支持按行分页与 `maxChars`/`charOffset`（`maxChars: 0` 不截断）。 |
-| `acm_search` | `acm.search(query, opts?)` | 跨活跃与归档分支执行子串或正则检索（支持 `scope`、`regex`、`role`、`limit`），返回命中的 `L<n>` 坐标与片段。 |
+| `acm_tree` | `acm.tree()` | 列出全树所有分支、叶节点 `L<n>`、分叉点 `forkFrom`、离去分支 `headline`、有效条目/轮数/`tokens`（估算）及最近穿越来源 `lastGraftOrigin`。 |
+| `acm_path` | `acm.path(opts?)` | 沿因果 `parentId` 链查看路径（1-based `offset`；默认 `view: "nodes"` 返回 `nodes`，`view: "turns"` 返回 `turns`，附带 `effects`、`@pN` 与 `nextOffset`）。 |
+| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含附带图片），支持 1-based 行分页（`offset`/`limit`/`lineNumbers`）与 0-based `charOffset`/`maxChars`（截断返回 `next`）。 |
+| `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支检索（默认字面量、不区分大小写；支持 `scope`、`regex`/`literal`、`ignoreCase`/`caseSensitive`、`role`、`limit`），返回 `{ pattern, count, truncated, matches }`。 |
 | `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 格中屏障穿越到 `"root"`、`"before_current_turn"` 或任意安全 `"L<n>"`；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
 
 ### 典型用法
@@ -136,9 +136,9 @@ await acm.graft(
 **现实、屏障与堆内存。** 更早的路径不是更早的世界：文件、进程与先前副作用仍留在当下——动手前先核对现实状态。`acm.graft` 是格中屏障：既有 `codemode` VM 绑定默认清空（`preserveVm: false`）——陈旧的变量是自信的谎言；仅当屏障前绑定仍服务于新支路时才显式传 `{ preserveVm: true }`。来自 `ancestry(to)` 或直接在离去支路上创建的未脱敏 `@pN` 页保持可读（单跳有效；`page.pin("pN")` 可跨多次穿越保留）。`await acm.graft(...)` 之后的代码在同一格内立即继续运行，其输出、副作用或报错会追加到新支路上，永不中止穿越本身。
 
 **原语**（`codemode` 中的 `acm.*`；`help("acm")`）：
-- `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、token 估算、`lastGraftOrigin`
-- `acm.path({ from?, view?: "turns" })` — 祖先链路或按轮紧凑摘要（`effects`、`@pN`、原文携带坐标）
-- `acm.search(q, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索；原文文本与图片
+- `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、`tokens`（估算）、`lastGraftOrigin`
+- `acm.path({ from?, view?: "nodes" | "turns", offset?, limit? })` — 祖先链路（1-based `offset`，返回 `nodes` 或 `turns`）
+- `acm.search(pattern, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索（返回 `matches`/`truncated`）；原文文本与图片（1-based 行 `offset`、0-based `charOffset`）
 - `await acm.graft(to, headline, payload, { preserveVm? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 

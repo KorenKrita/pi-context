@@ -438,8 +438,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     pi.registerTool({
       name: "acm_tree",
       label: "ACM Tree",
-      description: "Map all branches, tips (L<n>), fork points, effective entry/turn/token estimates, and return origins in this session tree.",
-      promptSnippet: "Map branches and L<n> tips in this session tree",
+      description: "Map branches in this session tree -> { activeLeaf, branches: [{ tip, active, forkFrom, entries, userTurns, tokens, lastGraftOrigin?, headline?, preview }] } (tokens are estimated).",
+      promptSnippet: "Map branches -> { activeLeaf, branches: [{ tip, forkFrom, tokens, ... }] }",
       parameters: TreeParams,
       outputSchema: TreeOutputSchema,
       async execute(_id, _params, _sig, _upd, ctx) {
@@ -459,8 +459,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_path",
       label: "ACM Path",
       description:
-        'Walk causal parentId ancestry by node (default) or compact per-turn view ({ view: "turns" }), returning L<n> refs, effects, @pN pages, and prior graft blocks.',
-      promptSnippet: 'Walk causal ancestry by node or compact { view: "turns" } summary',
+        'Walk causal ancestry by node (default) or turn ({ view: "turns" }), 1-based offset -> { view: "nodes", nodes, nextOffset? } | { view: "turns", turns, nextOffset? } (with L<n> refs, tokens, effects, @pN pages, grafts).',
+      promptSnippet: 'Walk ancestry (1-based offset) -> { view: "nodes", nodes } | { view: "turns", turns }',
       parameters: PathParams,
       outputSchema: PathOutputSchema,
       async execute(_id, params: Static<typeof PathParams>, _sig, _upd, ctx) {
@@ -487,8 +487,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_read",
       label: "ACM Read",
       description:
-        'Read visible text from node "L<n>" (tool calls are summarized; attached images accompany the first slice) with line paging (offset/limit) and char cap (maxChars default 16000, 0 = unlimited; charOffset).',
-      promptSnippet: 'Read verbatim text and images from node "L<n>" (supports offset/limit/maxChars/charOffset)',
+        'Read verbatim text & images from node "L<n>" with 1-based line paging (offset/limit/lineNumbers) and 0-based char cap (charOffset/maxChars, default 16000) -> { ref, role, totalLines, truncated, next?, text }.',
+      promptSnippet: 'Read node "L<n>" (1-based line offset, 0-based charOffset) -> { text, truncated, next? }',
       parameters: ReadParams,
       outputSchema: ReadOutputSchema,
       async execute(_id, params: Static<typeof ReadParams>, _sig, _upd, ctx) {
@@ -518,8 +518,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_search",
       label: "ACM Search",
       description:
-        'Search active and archived session branches (excluding the calling assistant message) with optional scope, regex, role, and limit filters, returning L<n> hits with onActivePath and snippets.',
-      promptSnippet: "Search active and archived branches, returning hits with L<n> refs",
+        'Search active and archived session branches (default: literal, case-insensitive; supports regex/literal, ignoreCase/caseSensitive, scope, role, limit) -> { pattern, count, truncated, matches: [{ ref, role, onActivePath, snippet }] }.',
+      promptSnippet: "Search branches -> { pattern, count, truncated, matches: [{ ref, snippet }] }",
       parameters: SearchParams,
       outputSchema: SearchOutputSchema,
       async execute(toolCallId, params: Static<typeof SearchParams>, _sig, _upd, ctx) {

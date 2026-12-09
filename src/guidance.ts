@@ -20,17 +20,17 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
 **Reality, barrier & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. \`acm.graft\` is a mid-cell barrier: prior \`codemode\` VM bindings clear by default (\`preserveVm: false\`) — a stale variable is a confident lie; pass \`{ preserveVm: true }\` only when pre-barrier bindings still serve the new branch. Non-redacted \`@pN\` pages from \`ancestry(to)\` or created directly on the departed branch stay readable (one hop; \`page.pin("pN")\` keeps across crossings). Code after \`await acm.graft(...)\` continues immediately in the same cell, with its output, effects, or errors appended onto the new branch without aborting the graft.
 
 **Primitives** (\`acm.*\` in \`codemode\`; \`help("acm")\`):
-- \`acm.tree()\` — branches, \`L<n>\` tips/forks, tokens, \`lastGraftOrigin\`
-- \`acm.path({ from?, view?: "turns" })\` — ancestry or compact per-turn summary (\`effects\`, \`@pN\`, carried refs)
-- \`acm.search(q, opts?)\` / \`acm.read("L<n>", opts?)\` — search active & archived branches; verbatim text/images
-- \`await acm.graft(to, headline, payload, { preserveVm? }?)\` — barrier (\`headline\` labels departed branch): string or \`[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
+- \`acm.tree()\` -> \`{ branches: [{ tip, forkFrom, tokens }] }\`
+- \`acm.path({ from?, view?: "nodes" | "turns" })\` -> \`{ view, nodes | turns }\` (1-based \`offset\`)
+- \`acm.search(pattern, opts?)\` -> \`{ matches, truncated }\`; \`acm.read("L<n>", opts?)\` -> \`{ text, next? }\` (\`offset\` 1-based, \`charOffset\` 0-based)
+- \`await acm.graft(to, headline, payload, { preserveVm? }?)\` — barrier (\`headline\` = departed branch): string or \`[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
 
 /** Thin declarative codemode.toolAdapters configuration for exposing acm_* as `acm.*`. */
 export const ACM_CODEMODE_TOOL_ADAPTERS = [
   { tool: "acm_tree", namespace: "acm", method: "tree", kind: "direct", readOnly: true },
   { tool: "acm_path", namespace: "acm", method: "path", kind: "direct", readOnly: true },
   { tool: "acm_read", namespace: "acm", method: "read", kind: "direct", positionalArgs: ["ref"], readOnly: true },
-  { tool: "acm_search", namespace: "acm", method: "search", kind: "direct", positionalArgs: ["query"], readOnly: true },
+  { tool: "acm_search", namespace: "acm", method: "search", kind: "direct", positionalArgs: ["pattern"], readOnly: true },
   {
     tool: "acm_graft",
     namespace: "acm",
