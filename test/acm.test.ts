@@ -1622,7 +1622,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
         role: "toolResult",
         toolCallId: "c1",
         toolName: "codemode",
-        content: [{ type: "text", text: "x".repeat(40_000) }],
+        content: [{ type: "text", text: "x".repeat(260_000) }],
         details: { verifiedEffects: { writes: [{ path: "src/a.ts", op: "edit" }], commands: [{ cmd: "git commit -m fix", exitCode: 0 }] } },
       },
     } as any); // L4
@@ -1649,8 +1649,41 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(view200k!).toContain("prior context (~");
     expect(view200k!).toContain('-> "done repo A"');
     expect(view200k!).not.toContain("grafts:");
-    expect(view200k!).toContain("Fog carries no felt signal; judge by the trail");
+    expect(view200k!).not.toContain("Fog carries no felt signal");
     expect(view200k!).not.toContain("in fog zone");
+
+    // 2b. Incremental stepTokens bucket crossing below 48%:
+    // - Turn with 20k tool (< 60k on 1M window, even with 30k static overhead) -> compact 1-line coordinate bar
+    // - Adding another 50k tool (total 70k crosses 60k bucket) -> expands full map once without fog footer
+    // - Subsequent short follow-up turn (0 new tool, still 70k total) -> returns to compact 1-line bar (no nagging!)
+    const smInc = createFakeSession("sess-inc-bucket");
+    smInc.append({ type: "message", message: { role: "user", content: "turn 1" } } as any);
+    smInc.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 30_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 30_100 } } } as any);
+    smInc.append({ type: "message", message: { role: "toolResult", toolCallId: "i1", toolName: "codemode", content: [{ type: "text", text: "a".repeat(80_000) }] } } as any); // ~20k tool
+    smInc.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "t1 done" }], usage: { input: 50_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 50_100 } } } as any);
+    smInc.append({ type: "message", message: { role: "user", content: "turn 2" } } as any);
+    const vLight1 = buildTurnViewport(smInc.getBranch(), smInc.getEntries(), smInc.getSessionId(), 1_000_000);
+    expect(vLight1).not.toBeNull();
+    expect(vLight1!).toContain("branch: ~50k tokens (");
+    expect(vLight1!).toContain("· leaf L6");
+    expect(vLight1!).not.toContain("prior context");
+    expect(vLight1!).not.toContain("Fog carries no felt signal");
+
+    smInc.append({ type: "message", message: { role: "toolResult", toolCallId: "i2", toolName: "codemode", content: [{ type: "text", text: "b".repeat(200_000) }] } } as any); // +50k -> 70k tool (crosses 60k!)
+    smInc.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "t2 done" }], usage: { input: 100_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 100_100 } } } as any);
+    smInc.append({ type: "message", message: { role: "user", content: "turn 3" } } as any);
+    const vExpanded = buildTurnViewport(smInc.getBranch(), smInc.getEntries(), smInc.getSessionId(), 1_000_000);
+    expect(vExpanded).not.toBeNull();
+    expect(vExpanded!).toContain("prior context (~");
+    expect(vExpanded!).toContain('current ask: L9 "turn 3"');
+    expect(vExpanded!).not.toContain("Fog carries no felt signal");
+
+    smInc.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "quick answer" }], usage: { input: 101_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 101_100 } } } as any);
+    smInc.append({ type: "message", message: { role: "user", content: "turn 4 follow up" } } as any);
+    const vBackToLight = buildTurnViewport(smInc.getBranch(), smInc.getEntries(), smInc.getSessionId(), 1_000_000);
+    expect(vBackToLight).not.toBeNull();
+    expect(vBackToLight!).not.toContain("prior context");
+    expect(vBackToLight!).not.toContain("Fog carries no felt signal");
     expect(view200k!).not.toContain("HARD REDLINE");
     expect(view200k!).not.toContain("48%");
     expect(view200k!).not.toContain("84%");
@@ -1813,7 +1846,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       smComp.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `ans-${k}` }] } } as any);
     }
     smComp.append({ type: "message", message: { role: "user", content: "follow up" } } as any);
-    const compView = buildTurnViewport(smComp.getBranch(), smComp.getEntries(), smComp.getSessionId(), 1_000_000);
+    const compView = buildTurnViewport(smComp.getBranch(), smComp.getEntries(), smComp.getSessionId(), 40_000);
     expect(compView).not.toBeNull();
     expect(compView!).not.toContain("superseded summary");
     expect(compView!).toContain("latest summary");
@@ -2376,7 +2409,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(view4).toContain("tokens (");
     expect(view4).not.toContain("grafts:");
     expect(view4).toContain("codemode (edit target file)  [write]");
-    expect(view4).toContain("Fog carries no felt signal; judge by the trail");
+    expect(view4).not.toContain("Fog carries no felt signal");
     expect(view4).not.toContain("48%");
     expect(view4).not.toContain("84%");
     // Original messages array and content must NOT be mutated; re-entry is idempotent
@@ -2730,7 +2763,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     }
     const pgHit = evaluateMidTurnViewport(smPostGraft.getBranch(), smPostGraft.getEntries(), smPostGraft.getSessionId(), 1_000_000, undefined);
     expect(pgHit).not.toBeNull();
-    expect(pgHit!.text).toContain("Fog carries no felt signal; judge by the trail");
+    expect(pgHit!.text).not.toContain("Fog carries no felt signal");
     expect(pgHit!.text).not.toContain("current_user");
   });
 

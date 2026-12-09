@@ -935,12 +935,27 @@ export function buildTurnViewport(
   const hasPriorToolActivity = priorSegments.some((s) => s.toolCalls > 0 || s.toolResults > 0 || s.toolTokens > 0);
   if (!hasPriorToolActivity) return null;
 
+  const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
   const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
   const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
   const pastRedline = m.totalTokens >= redlineThreshold;
   const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
 
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
+  const priorToolTotal = priorSegments.reduce((sum, s) => sum + s.scaledTool, 0);
+  const lastPriorTool = priorSegments[priorSegments.length - 1]!.scaledTool;
+  const prevPriorToolTotal = Math.max(0, priorToolTotal - lastPriorTool);
+  const crossedToolBucket =
+    stepTokens <= 0 || Math.floor(priorToolTotal / stepTokens) > Math.floor(prevPriorToolTotal / stepTokens);
+
+  if (!pastRedline && !pastFog && !crossedToolBucket) {
+    return [
+      `<acm_view>`,
+      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+      `</acm_view>`,
+    ].join("\n");
+  }
+
   const shownPrior = compactSegments(priorSegments, 5, 2);
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
 
@@ -952,7 +967,9 @@ export function buildTurnViewport(
 
   const footer = pastRedline
     ? `HARD REDLINE: cross via acm.graft before any further tool calls or work — do not defer into host compaction.`
-    : `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`;
+    : pastFog
+      ? `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`
+      : null;
 
   const lines = [
     `<acm_view>`,
@@ -960,7 +977,7 @@ export function buildTurnViewport(
     `prior context (~${fmtK(priorTotalTokens)} tokens):`,
     ...shownPrior.map((s) => formatSegmentLine(s)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
-    footer,
+    ...(footer ? [footer] : []),
     `</acm_view>`,
   ];
   return lines.join("\n");
@@ -1075,11 +1092,13 @@ export function evaluateMidTurnViewport(
 
   lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);
   lines.push(...formatMidTurnStepLines(m.currentTurnSteps, 3, 3));
-  lines.push(
-    pastRedline
-      ? `HARD REDLINE: cross via acm.graft before any further tool calls or work (VM bindings clear by default — pass { preserveVm: true } to keep them; clearing bindings does not delete @pN pages; work resumes immediately on the lighter branch) — do not defer into host compaction.`
-      : `Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`,
-  );
+  if (pastRedline) {
+    lines.push(
+      `HARD REDLINE: cross via acm.graft before any further tool calls or work (VM bindings clear by default — pass { preserveVm: true } to keep them; clearing bindings does not delete @pN pages; work resumes immediately on the lighter branch) — do not defer into host compaction.`,
+    );
+  } else if (pastFog) {
+    lines.push(`Fog carries no felt signal; judge by the trail — remain on ${leafRef}, or cross first via acm.graft.`);
+  }
   lines.push(`</acm_view>`);
   const text = lines.join("\n");
 

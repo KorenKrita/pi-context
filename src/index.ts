@@ -198,7 +198,7 @@ const GraftParams = Type.Object({
   to: Type.String({
     minLength: 1,
     description:
-      '"before_current_turn" (shed this turn\'s scouting), safe "L<n>" (rewind/branch or leap onto another branch tip), or "root" (drop all prior turns for clean synthesis).',
+      '"before_current_turn" (mid-turn: shed this turn\'s trail while keeping prior lineage), safe "L<n>" (trim/rewind to keep path up to L<n>, or leap to another branch tip), or "root" (step back to setup when no prior path serves as a whole).',
   }),
   payload: Type.Union(
     [
