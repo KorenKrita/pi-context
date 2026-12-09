@@ -141,6 +141,11 @@ const GraftParams = Type.Object({
     description:
       '"before_current_turn" (mid-turn: shed this turn\'s trail while keeping prior lineage), safe "L<n>" (trim/rewind to keep path up to L<n>, or leap to another branch tip), or "root" (step back to setup when no prior path serves as a whole).',
   }),
+  headline: Type.String({
+    minLength: 1,
+    description:
+      "Required short one-line label describing the departed branch you are leaving behind (shown in acm.tree() and <acm_view>).",
+  }),
   payload: Type.Union(
     [
       Type.String({ minLength: 1 }),
@@ -455,8 +460,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "before_current_turn", any safe "L<n>", or "root" with a summary string or ordered { ref } / { range: [start, end] } / { text, optional refs } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
-      promptSnippet: 'Graft onto "before_current_turn", safe "L<n>", or "root" with ordered payload',
+        'Graft onto "before_current_turn", any safe "L<n>", or "root" with a required departed-branch `headline` and a summary string or ordered { ref } / { range: [start, end] } / { text, optional refs } blocks (supports "current_user" and range "leaf"). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
+      promptSnippet: 'Graft onto "before_current_turn", safe "L<n>", or "root" with departed headline and ordered payload',
       parameters: GraftParams,
       async execute(toolCallId, params: Static<typeof GraftParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
@@ -471,9 +476,17 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         }
         const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), activeBranch);
         const contextWindow = resolveContextWindow(ctx);
-        const prep = prepareGraft(index, activeBranch, params.to, params.payload as RawGraftPayload, contextWindow, {
-          activeBatchEntryId: batch.entryId,
-        });
+        const prep = prepareGraft(
+          index,
+          activeBranch,
+          params.to,
+          params.headline,
+          params.payload as RawGraftPayload,
+          contextWindow,
+          {
+            activeBatchEntryId: batch.entryId,
+          },
+        );
         if (!prep.ok) {
           return {
             content: [{ type: "text" as const, text: `acm_graft refused (${prep.code}): ${prep.message}` }],
@@ -675,6 +688,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             const details: AcmGraftDetails = {
               kind: "acm_graft",
               version: 1,
+              headline: pending.prepared.headline,
               preserveVm: pending.preserveVm,
               structuredPageHandoff: true,
               handedOffPageIds,

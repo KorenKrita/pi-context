@@ -48,6 +48,8 @@ export interface PrepareGraftOptions {
 export interface AcmGraftDetails {
   kind: "acm_graft";
   version: 1;
+  /** Short one-line label describing the departed branch (always populated on new grafts; optional on legacy entries). */
+  headline?: string;
   preserveVm: boolean;
   /** Generic structured handoff marker consumed by PageStore without hardcoding kind === "acm_graft". */
   structuredPageHandoff?: boolean;
@@ -61,9 +63,155 @@ export interface AcmGraftDetails {
 export interface PreparedGraft {
   targetDisplay: string;
   targetId: string | null;
+  headline: string;
   blocks: GraftBlock[];
   estimatedResultTokens: number;
   projectedBudgetLimit: number | null;
+}
+
+export function normalizeHeadline(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const normalized = cleanText(raw).replace(/\s+/g, " ").trim();
+  return normalized.length > 0 ? normalized : null;
+}
+
+/**
+ * Extracts a human-readable preview from an `acm_graft` `branch_summary` entry,
+ * preferring its `headline`, then the first `[synthesis]` block text. Respects
+ * `context_edit` replacements by returning `null` when replaced so callers use
+ * `extractNodeText(entry, replacements)` directly.
+ */
+export function extractGraftSummaryPreview(
+  entry: SessionEntry,
+  replacements?: ReadonlyMap<string, unknown>,
+): string | null {
+  if (entry.type !== "branch_summary" || replacements?.has(entry.id)) return null;
+  const d = entry.details as Partial<AcmGraftDetails> | undefined;
+  if (d?.kind !== "acm_graft") return null;
+  const h = normalizeHeadline(d.headline);
+  if (h) return h;
+  if (Array.isArray(d.blocks)) {
+    for (const block of d.blocks) {
+      if (block && block.kind === "synthesis" && typeof block.text === "string") {
+        const t = cleanText(block.text).trim();
+        if (t.length > 0) return t;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Identifies `toolResult` entries that only record `acm_graft` staging noise
+ * (`Graft staged -> ...`) so branch previews can walk back to real content.
+ */
+export function isGraftStagedToolResult(
+  entry: SessionEntry,
+  replacements?: ReadonlyMap<string, unknown>,
+): boolean {
+  if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
+  if (replacements?.has(entry.id)) return false;
+  const msg = entry.message as { toolName?: unknown; details?: unknown };
+  if (msg.toolName === "acm_graft") return true;
+  const details = msg.details as { status?: unknown; target?: unknown; postBarrier?: { tool?: unknown; hasContent?: unknown } } | undefined;
+  if (details?.status === "staged" && typeof details.target === "string") return true;
+  if (details?.postBarrier?.tool === "acm_graft" && details.postBarrier.hasContent !== true) return true;
+  const text = cleanText(extractNodeContentBlocks(entry, replacements).map((b) => (b.type === "text" ? b.text : "")).join("\n")).trim();
+  return text.startsWith("Graft staged -> ");
+}
+
+/**
+ * Identifies assistant messages that carry no prose and only invoke `acm_graft`
+ * (or empty tool calls alongside a staged graft), so departed-branch previews
+ * skip them in favor of the prior real message or synthesis.
+ */
+export function isGraftOnlyAssistantEntry(
+  entry: SessionEntry,
+  replacements?: ReadonlyMap<string, unknown>,
+): boolean {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return false;
+  if (replacements?.has(entry.id)) return false;
+  const content = (entry.message as { content?: unknown }).content;
+  if (!Array.isArray(content)) return false;
+  let hasProse = false;
+  let hasGraftCall = false;
+  let hasOtherToolCall = false;
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const p = part as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown };
+    if (p.type === "text" && typeof p.text === "string" && cleanText(p.text).trim().length > 0) {
+      hasProse = true;
+    } else if (p.type === "toolCall" && typeof p.name === "string") {
+      if (p.name === "acm_graft") {
+        hasGraftCall = true;
+      } else if (
+        p.name === "codemode" &&
+        p.arguments &&
+        typeof p.arguments === "object" &&
+        typeof (p.arguments as { code?: unknown }).code === "string" &&
+        /\bacm\.graft\s*\(/.test((p.arguments as { code: string }).code)
+      ) {
+        hasGraftCall = true;
+      } else {
+        hasOtherToolCall = true;
+      }
+    }
+  }
+  return !hasProse && hasGraftCall && !hasOtherToolCall;
+}
+
+export interface DepartedHeadlineMaps {
+  byFromId: Map<string, string>;
+  byOriginId: Map<string, string>;
+}
+
+/**
+ * Reverse-maps departed-branch headlines from committed, non-hidden `branch_summary`
+ * entries via both `entry.fromId` and `details.origin.entryId`. Hidden summary
+ * entries (`index.hiddenIds`) are excluded so `context_edit(null)` suppresses them.
+ */
+export function buildDepartedHeadlineMaps(index: SessionIndex): DepartedHeadlineMaps {
+  const byFromId = new Map<string, string>();
+  const byOriginId = new Map<string, string>();
+  for (const entry of index.entries) {
+    if (entry.type !== "branch_summary") continue;
+    if (index.hiddenIds.has(entry.id)) continue;
+    const d = entry.details as Partial<AcmGraftDetails> | undefined;
+    if (d?.kind !== "acm_graft") continue;
+    const h = normalizeHeadline(d.headline);
+    if (!h) continue;
+    const fromId = (entry as { fromId?: unknown }).fromId;
+    if (typeof fromId === "string" && fromId.length > 0) {
+      byFromId.set(fromId, h);
+    }
+    if (d.origin && d.origin.sessionId === index.sessionId && typeof d.origin.entryId === "string" && d.origin.entryId.length > 0) {
+      byOriginId.set(d.origin.entryId, h);
+    }
+  }
+  return { byFromId, byOriginId };
+}
+
+/**
+ * Resolves the departed-branch headline for a branch path by scanning its exclusive
+ * tail (`forkIdx + 1 .. path.length - 1`) from tip backwards, preferring `fromId`
+ * matches over `origin.entryId` matches so sibling branches never inherit each
+ * other's headlines across a shared fork ancestor.
+ */
+export function resolveBranchHeadline(
+  path: readonly SessionEntry[],
+  forkIdx: number,
+  maps: DepartedHeadlineMaps,
+): string | undefined {
+  const start = Math.max(0, forkIdx + 1);
+  for (let i = path.length - 1; i >= start; i--) {
+    const h = maps.byFromId.get(path[i]!.id);
+    if (h) return h;
+  }
+  for (let i = path.length - 1; i >= start; i--) {
+    const h = maps.byOriginId.get(path[i]!.id);
+    if (h) return h;
+  }
+  return undefined;
 }
 
 export type PrepareGraftResult =
@@ -233,16 +381,27 @@ export function prepareGraft(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
   rawTo: string,
+  rawHeadline: string,
   rawPayload: RawGraftPayload,
   contextWindowTokens?: number,
   options?: PrepareGraftOptions,
 ): PrepareGraftResult {
-  const trimmedTo = rawTo.trim();
+  const trimmedTo = typeof rawTo === "string" ? rawTo.trim() : "";
   if (!trimmedTo) {
     return {
       ok: false,
       code: "INVALID_TARGET",
       message: 'Target `to` must be "root", "before_current_turn", or a valid line ref like "L14".',
+    };
+  }
+
+  const headline = normalizeHeadline(rawHeadline);
+  if (!headline) {
+    return {
+      ok: false,
+      code: "INVALID_HEADLINE",
+      message:
+        'acm_graft requires a non-empty string `headline` labeling the departed branch: pass acm.graft(to, headline, payload, { preserveVm? }?) or acm.graft({ to, headline, payload, preserveVm? }).',
     };
   }
 
@@ -604,6 +763,7 @@ export function prepareGraft(
     prepared: {
       targetDisplay,
       targetId,
+      headline,
       blocks,
       estimatedResultTokens,
       projectedBudgetLimit,
@@ -651,6 +811,7 @@ export function formatPlainGraftSummary(
 ): string {
   const originTag = origin ? formatLine(origin.line) : "none";
   const lines: string[] = [
+    `headline: ${prepared.headline}`,
     `target: ${prepared.targetDisplay} | origin: ${originTag}`,
   ];
   for (const block of prepared.blocks) {

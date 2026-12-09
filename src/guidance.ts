@@ -23,7 +23,7 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
 - \`acm.tree()\` — branches, \`L<n>\` tips/forks, tokens, \`lastGraftOrigin\`
 - \`acm.path({ from?, view?: "turns" })\` — ancestry or compact per-turn summary (\`effects\`, \`@pN\`, carried refs)
 - \`acm.search(q, opts?)\` / \`acm.read("L<n>", opts?)\` — search active & archived branches; verbatim text/images
-- \`await acm.graft(to, payload, { preserveVm? }?)\` — mid-cell barrier (commits at \`turn_end\` if batch succeeds): string or \`[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
+- \`await acm.graft(to, headline, payload, { preserveVm? }?)\` — barrier (\`headline\` labels departed branch): string or \`[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
 
 /** Thin declarative codemode.toolAdapters configuration for exposing acm_* as `acm.*`. */
 export const ACM_CODEMODE_TOOL_ADAPTERS = [
@@ -36,10 +36,10 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     namespace: "acm",
     method: "graft",
     kind: "barrier",
-    positionalArgs: ["to", "payload"],
+    positionalArgs: ["to", "headline", "payload"],
     stateDoc:
-      '- await acm.graft(to, payload, { preserveVm? }?): mid-cell barrier control — commits branch graft at turn_end (if batch succeeds), clears prior VM bindings by default (pass { preserveVm: true } to keep them), and continues post-barrier code with output/errors appended onto the new branch; see help("acm.graft")',
+      '- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — `headline` labels the departed branch (required); commits branch graft at turn_end (if batch succeeds), clears prior VM bindings by default (pass { preserveVm: true } to keep them), and continues post-barrier code with output/errors appended onto the new branch; see help("acm.graft")',
     helpDescription:
-      'Graft onto "before_current_turn", any safe "L<n>", or "root" with a summary string or ordered { ref } / { range: [start, end] } / { text, optional refs } blocks (supports "current_user" and range "leaf"); commits atomically at turn_end if the batch succeeds and clears prior VM bindings unless preserveVm: true.',
+      'Graft onto "before_current_turn", any safe "L<n>", or "root" with a required departed-branch `headline` and a summary string or ordered { ref } / { range: [start, end] } / { text, optional refs } blocks (supports "current_user" and range "leaf"); commits atomically at turn_end if the batch succeeds and clears prior VM bindings unless preserveVm: true.',
   },
 ] as const;

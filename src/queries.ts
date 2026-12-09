@@ -21,7 +21,13 @@ import {
   type SessionIndex,
 } from "./coords.js";
 import {
+  buildDepartedHeadlineMaps,
   collectCarriedUserIdsInGraft,
+  extractGraftSummaryPreview,
+  isGraftOnlyAssistantEntry,
+  isGraftStagedToolResult,
+  normalizeHeadline,
+  resolveBranchHeadline,
   resolveCarriedUserRef,
   type AcmGraftDetails,
 } from "./graft.js";
@@ -101,6 +107,7 @@ export const TreeOutputSchema = Type.Object({
       estimatedTokens: Type.Integer(),
       lastGraftTarget: Type.Optional(Type.String()),
       lastGraftOrigin: Type.Optional(Type.String()),
+      headline: Type.Optional(Type.String()),
       preview: Type.String(),
     }),
   ),
@@ -197,6 +204,7 @@ function resolveGraftTargetDisplay(d: Partial<AcmGraftDetails>, index: SessionIn
 
 export function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEntry[], activeLeafId: string | null) {
   const activeSet = new Set(activeBranch.map((e) => e.id));
+  const headlineMaps = buildDepartedHeadlineMaps(index);
   const tips: SessionEntry[] = [];
   for (const entry of index.entries) {
     const kids = index.childrenByParent.get(entry.id);
@@ -243,24 +251,36 @@ export function buildTreePayload(index: SessionIndex, activeBranch: readonly Ses
     const turns = directUserIds.size + carriedOnlyTurns;
     // Nearest fork ancestor on this branch (node with >1 child)
     let forkRef: string | null = null;
+    let forkIdx = -1;
     for (let i = path.length - 2; i >= 0; i--) {
       const p = path[i]!;
       const kids = index.childrenByParent.get(p.id);
       if (kids && kids.length > 1) {
         forkRef = formatLine(index.lineById.get(p.id)!);
+        forkIdx = i;
         break;
       }
     }
     const tipLine = index.lineById.get(tip.id)!;
-    const tipIsContent = !branchIndex.hiddenIds.has(tip.id) && isContentBearingEntry(tip);
+    const tipHidden = branchIndex.hiddenIds.has(tip.id);
+    const rawHeadline = tipHidden ? undefined : resolveBranchHeadline(path, forkIdx, headlineMaps);
+    const headline = rawHeadline ? previewText(rawHeadline, 120) : undefined;
+    const tipIsContent = !tipHidden && isContentBearingEntry(tip);
+    const tipIsGraftNoise = tipIsContent && isGraftStagedToolResult(tip, branchIndex.replacements);
+
+    const previewForEntry = (cand: SessionEntry): string => {
+      const summaryPrev = extractGraftSummaryPreview(cand, branchIndex.replacements);
+      if (summaryPrev !== null) return summaryPrev;
+      return extractNodeText(cand, branchIndex.replacements);
+    };
 
     let tipPreview = "";
     let lastContentRef: string | undefined;
     let lastContentRole: string | undefined;
-    if (branchIndex.hiddenIds.has(tip.id)) {
+    if (tipHidden) {
       tipPreview = "[redacted]";
-    } else if (tipIsContent) {
-      tipPreview = previewText(extractNodeText(tip, branchIndex.replacements), 100);
+    } else if (tipIsContent && !tipIsGraftNoise) {
+      tipPreview = previewText(previewForEntry(tip), 100);
     } else {
       const labelPrefix =
         tip.type === "label" && typeof (tip as { label?: unknown }).label === "string" && (tip as { label: string }).label.trim()
@@ -270,14 +290,20 @@ export function buildTreePayload(index: SessionIndex, activeBranch: readonly Ses
         const cand = effective[i]!;
         if (branchIndex.hiddenIds.has(cand.id)) continue;
         if (!isContentBearingEntry(cand)) continue;
+        if (isGraftStagedToolResult(cand, branchIndex.replacements)) continue;
+        if (isGraftOnlyAssistantEntry(cand, branchIndex.replacements)) continue;
+        const candText = previewForEntry(cand);
+        if (!candText.trim()) continue;
         const candLine = index.lineById.get(cand.id);
         if (candLine !== undefined) lastContentRef = formatLine(candLine);
         lastContentRole = entryRole(cand);
-        tipPreview = previewText(`${labelPrefix}${extractNodeText(cand, branchIndex.replacements)}`, 100);
+        tipPreview = previewText(`${labelPrefix}${candText}`, 100);
         break;
       }
       if (!tipPreview && labelPrefix) {
         tipPreview = labelPrefix.trim();
+      } else if (!tipPreview && tipIsContent) {
+        tipPreview = previewText(extractNodeText(tip, branchIndex.replacements), 100);
       }
     }
 
@@ -294,6 +320,7 @@ export function buildTreePayload(index: SessionIndex, activeBranch: readonly Ses
       estimatedTokens: tokens,
       ...(lastGraftTarget ? { lastGraftTarget } : {}),
       ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
+      ...(headline ? { headline } : {}),
       preview: tipPreview,
     };
   });
@@ -371,7 +398,9 @@ export function buildPathPayload(
       const d = entry.details as Partial<AcmGraftDetails> | undefined;
       if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
         const resolvedTarget = resolveGraftTargetDisplay(d, index);
+        const graftHeadline = normalizeHeadline(d.headline);
         item.graft = {
+          ...(graftHeadline ? { headline: graftHeadline } : {}),
           ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
           origin: resolveDurableRefLine(d.origin, index),
           blocks: d.blocks.map((b) => {
@@ -525,7 +554,9 @@ export function buildTurnsPathPayload(
             }
           }
           const carriedUserRef = resolveCarriedUserRef(index, entry);
+          const graftHeadline = normalizeHeadline(d.headline);
           graftMeta = {
+            ...(graftHeadline ? { headline: graftHeadline } : {}),
             ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
             origin: resolveDurableRefLine(d.origin, index),
             blockCount: d.blocks.length,

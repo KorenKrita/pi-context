@@ -213,7 +213,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(isSafeGraftTarget(idx.byId, r1.id)).toEqual({ safe: true });
     expect(isSafeGraftTarget(idx.byId, u1.id)).toEqual({ safe: true });
 
-    const unsafePrep = prepareGraft(idx, sm.getBranch(), "L5", "try grafting mid-tool");
+    const unsafePrep = prepareGraft(idx, sm.getBranch(), "L5", "test branch", "try grafting mid-tool");
     expect(unsafePrep.ok).toBe(false);
     if (!unsafePrep.ok) expect(unsafePrep.code).toBe("UNSAFE_TARGET");
   });
@@ -248,7 +248,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // Refusing redacted ref
     const badHidden = await h.tools.get("acm_graft")!.execute(
       "tc-graft",
-      { to: "root", payload: [{ ref: "L5" }] },
+      { to: "root", headline: "test branch", payload: [{ ref: "L5" }] },
       undefined,
       undefined,
       ctx,
@@ -261,7 +261,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       "tc-graft",
       {
         to: "root",
-        payload: [
+        headline: "test branch", payload: [
           { ref: "L3" },
           { text: "User approved drafting the blueprint; implementation not yet authorized.", refs: ["L4"] },
         ],
@@ -347,7 +347,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // Budget guard refuses oversized payload (>92% of 1000 tokens)
     const bigRes = await h.tools.get("acm_graft")!.execute(
       "tc-a",
-      { to: "root", payload: "x".repeat(4000) },
+      { to: "root", headline: "test branch", payload: "x".repeat(4000) },
       undefined,
       undefined,
       ctx,
@@ -356,7 +356,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(bigRes.details.code).toBe("BUDGET_EXCEEDED");
 
     // Stage valid graft, then abort turn_end -> must NOT commit
-    await h.tools.get("acm_graft")!.execute("tc-a", { to: "root", payload: "side quest" }, undefined, undefined, ctx);
+    await h.tools.get("acm_graft")!.execute("tc-a", { to: "root", headline: "test branch", payload: "side quest" }, undefined, undefined, ctx);
     sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-a", toolName: "acm_graft", content: [{ type: "text", text: "staged" }] } } as any); // L5
     await h.emit(
       "turn_end",
@@ -371,7 +371,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tc-go", name: "acm_graft", arguments: {} }] },
     } as any); // L6
-    await h.tools.get("acm_graft")!.execute("tc-go", { to: "root", payload: "Side branch to check X" }, undefined, undefined, {
+    await h.tools.get("acm_graft")!.execute("tc-go", { to: "root", headline: "test branch", payload: "Side branch to check X" }, undefined, undefined, {
       sessionManager: sm,
       model: { contextWindow: 100_000 },
     });
@@ -395,7 +395,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tc-back", name: "acm_graft", arguments: {} }] },
     } as any);
-    await h.tools.get("acm_graft")!.execute("tc-back", { to: "L3", payload: "Side branch proved X=true" }, undefined, undefined, {
+    await h.tools.get("acm_graft")!.execute("tc-back", { to: "L3", headline: "test branch", payload: "Side branch proved X=true" }, undefined, undefined, {
       sessionManager: sm,
       model: { contextWindow: 100_000 },
     });
@@ -448,7 +448,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tg", name: "acm_graft", arguments: {} }] },
     } as any);
-    await h.tools.get("acm_graft")!.execute("tg", { to: "root", payload: [{ text: "Billing checked", refs: ["L3"] }] }, undefined, undefined, {
+    await h.tools.get("acm_graft")!.execute("tg", { to: "root", headline: "test branch", payload: [{ text: "Billing checked", refs: ["L3"] }] }, undefined, undefined, {
       sessionManager: sm,
       model: { contextWindow: 100_000 },
     });
@@ -639,7 +639,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
         `const p = await acm.path({ role: "user" });
          const req = p.items.find((i) => i.preview.includes("REQ-42"));
          if (!req) throw new Error("missing req");
-         await acm.graft("root", [{ ref: req.ref }, { text: "Loaded myData and @p1", refs: [req.ref] }], { preserveVm: true });`,
+         await acm.graft("root", "test branch", [{ ref: req.ref }, { text: "Loaded myData and @p1", refs: [req.ref] }], { preserveVm: true });`,
       );
       expect(t2.isError).toBe(false);
       expect(t2.content[0].text).toContain("Graft staged -> root");
@@ -661,7 +661,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       sm.append({ type: "message", message: { role: "user", content: "Fresh unrelated task TASK-99" } } as any);
       const tClear = await runCodemodeTurn(
         "c3b",
-        `await acm.graft("root", [{ ref: "current_user" }]);`,
+        `await acm.graft("root", "test branch", [{ ref: "current_user" }]);`,
       );
       expect(tClear.isError).toBe(false);
       expect(tClear.content[0].text).toContain("clearing VM");
@@ -744,10 +744,10 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
     // Graft verbatim multiId onto root (large window so budget passes)
     const ctx = { sessionManager: sm, model: { contextWindow: 1_000_000 } };
-    const staged = await pi.tools.get("acm_graft")!.execute("tc-g", { to: "root", payload: [{ ref: "L2" }] }, undefined, undefined, ctx);
+    const staged = await pi.tools.get("acm_graft")!.execute("tc-g", { to: "root", headline: "test branch", payload: [{ ref: "L2" }] }, undefined, undefined, ctx);
     expect(staged.isError).toBeFalsy();
     // Second graft in same batch is rejected rather than silently overwriting
-    const dup = await pi.tools.get("acm_graft")!.execute("tc-g", { to: "root", payload: "dup" }, undefined, undefined, ctx);
+    const dup = await pi.tools.get("acm_graft")!.execute("tc-g", { to: "root", headline: "test branch", payload: "dup" }, undefined, undefined, ctx);
     expect(dup.isError).toBe(true);
     expect((dup.details as { code?: string })?.code).toBe("GRAFT_ALREADY_STAGED");
 
@@ -947,7 +947,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       "tc-g",
       {
         to: "root",
-        payload: [
+        headline: "test branch", payload: [
           { text: "Topic 1 settled", refs: ["L2", "L8"] },
           { text: "Topic 2 archived", refs: ["L9"] },
         ],
@@ -1042,6 +1042,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       idx,
       sm.getBranch(),
       "before_current_turn",
+      "test branch",
       [{ ref: "current_user" }, { text: "Carry current turn", refs: ["current_user"] }],
       100_000,
     );
@@ -1071,6 +1072,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       buildSessionIndex(smUnsafe.getEntries(), smUnsafe.getSessionId()),
       smUnsafe.getBranch(),
       "before_current_turn",
+      "test branch",
       "carry",
       100_000,
     );
@@ -1087,6 +1089,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       buildSessionIndex(smFirst.getEntries(), smFirst.getSessionId()),
       smFirst.getBranch(),
       "before_current_turn",
+      "test branch",
       [{ ref: "current_user" }],
       100_000,
     );
@@ -1104,6 +1107,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       buildSessionIndex(smNoUser.getEntries(), smNoUser.getSessionId()),
       smNoUser.getBranch(),
       "root",
+      "test branch",
       [{ ref: "current_user" }],
       100_000,
     );
@@ -1134,7 +1138,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // Return to branch A: current_user resolves to u1 (not u2) and turns view excludes u2
     sm.branch(branchATip);
     const indexA = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
-    const prep = prepareGraft(indexA, sm.getBranch(), "root", [{ ref: "current_user" }]);
+    const prep = prepareGraft(indexA, sm.getBranch(), "root", "test branch", [{ ref: "current_user" }]);
     expect(prep.ok).toBe(true);
     if (prep.ok && prep.prepared.blocks[0]!.kind === "verbatim") {
       expect(prep.prepared.blocks[0]!.ref.entryId).toBe(u1);
@@ -1336,7 +1340,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     smBud.appendMessage({ role: "user", content: "P".repeat(40_000), timestamp: 3 }); // ~10k payload
     const budIdx = buildSessionIndex(smBud.getEntries(), smBud.getSessionId(), smBud.getBranch());
     const anchorRef = `L${budIdx.lineById.get(beforeEditLeaf)}`;
-    const budPrep = prepareGraft(budIdx, smBud.getBranch(), anchorRef, [{ ref: "current_user" }], 50_000);
+    const budPrep = prepareGraft(budIdx, smBud.getBranch(), anchorRef, "test branch", [{ ref: "current_user" }], 50_000);
     expect(budPrep.ok).toBe(false);
     if (!budPrep.ok) expect(budPrep.code).toBe("BUDGET_EXCEEDED");
     const badRole = await pi.tools.get("acm_path")!.execute("tc-br", { view: "turns", role: "user" }, undefined, undefined, ctx);
@@ -1556,7 +1560,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(cal.overheadTokens).toBeGreaterThanOrEqual(39_000);
 
     // Calibrated prepareGraft accounts for ~40k system/tools overhead + 1.5x liveScale
-    const refused = prepareGraft(idx, sm.getBranch(), "root", "x".repeat(200_000), 120_000);
+    const refused = prepareGraft(idx, sm.getBranch(), "root", "test branch", "x".repeat(200_000), 120_000);
     expect(refused.ok).toBe(false);
     if (!refused.ok) {
       expect(refused.code).toBe("BUDGET_EXCEEDED");
@@ -1620,7 +1624,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       message: { role: "assistant", content: [{ type: "text", text: "done" }], usage: { input: 3_000, cacheRead: 35_000, cacheWrite: 2_000, output: 100, totalTokens: 40_100 } },
     } as any);
     const bashIdx = buildSessionIndex(smBash.getEntries(), smBash.getSessionId(), smBash.getBranch());
-    const bashPrep = prepareGraft(bashIdx, smBash.getBranch(), "root", "x".repeat(400), 200_000);
+    const bashPrep = prepareGraft(bashIdx, smBash.getBranch(), "root", "test branch", "x".repeat(400), 200_000);
     expect(bashPrep.ok).toBe(true);
     if (bashPrep.ok) {
       expect(bashPrep.prepared.estimatedResultTokens).toBeGreaterThanOrEqual(40_000);
@@ -1893,7 +1897,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     } as any); // L3 (~20k excluded)
     smExcl.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } } as any); // L4
     const exclIdx = buildSessionIndex(smExcl.getEntries(), smExcl.getSessionId(), smExcl.getBranch());
-    const exclPrep = prepareGraft(exclIdx, smExcl.getBranch(), `L${exclIdx.lineById.get(exclTarget.id)}`, "short", 10_000);
+    const exclPrep = prepareGraft(exclIdx, smExcl.getBranch(), `L${exclIdx.lineById.get(exclTarget.id)}`, "test branch", "short", 10_000);
     expect(exclPrep.ok).toBe(true);
     if (exclPrep.ok) {
       expect(exclPrep.prepared.estimatedResultTokens).toBeLessThan(1_000);
@@ -1988,7 +1992,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
             name: "acm_graft",
             arguments: {
               to: "before_current_turn",
-              payload: [
+              headline: "test branch", payload: [
                 { ref: "current_user" },
                 { text: "Repo A settled: 0 blockers.", refs: [lU1] },
                 { range: [lTail1, "leaf"] },
@@ -2001,38 +2005,38 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
     // Validation errors before committing the valid graft
     const idxWithBatch = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
-    const badCross = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTail1, lArch2] }], 200_000, {
+    const badCross = prepareGraft(idxWithBatch, sm.getBranch(), "root", "test branch", [{ range: [lTail1, lArch2] }], 200_000, {
       activeBatchEntryId: graftBatch.id,
     });
     expect(badCross.ok).toBe(false);
     if (!badCross.ok) expect(badCross.code).toBe("INVALID_RANGE");
 
-    const badReversed = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTrTail2, lTail1] }], 200_000, {
+    const badReversed = prepareGraft(idxWithBatch, sm.getBranch(), "root", "test branch", [{ range: [lTrTail2, lTail1] }], 200_000, {
       activeBatchEntryId: graftBatch.id,
     });
     expect(badReversed.ok).toBe(false);
     if (!badReversed.ok) expect(badReversed.code).toBe("INVALID_RANGE");
 
     // "leaf" is strictly an end-position semantic alias (rejected as start, to, ref, or provenance refs)
-    const badLeafStart = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: ["leaf", lTrTail2] }], 200_000, {
+    const badLeafStart = prepareGraft(idxWithBatch, sm.getBranch(), "root", "test branch", [{ range: ["leaf", lTrTail2] }], 200_000, {
       activeBatchEntryId: graftBatch.id,
     });
     expect(badLeafStart.ok).toBe(false);
     if (!badLeafStart.ok) expect(badLeafStart.code).toBe("INVALID_RANGE");
 
-    const badRedactedEnd = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTail1, lMidSecret] }], 200_000, {
+    const badRedactedEnd = prepareGraft(idxWithBatch, sm.getBranch(), "root", "test branch", [{ range: [lTail1, lMidSecret] }], 200_000, {
       activeBatchEntryId: graftBatch.id,
     });
     expect(badRedactedEnd.ok).toBe(false);
     if (!badRedactedEnd.ok) expect(badRedactedEnd.code).toBe("REF_NOT_FOUND");
 
-    const badMetaEnd = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lMeta, lTail1] }], 200_000, {
+    const badMetaEnd = prepareGraft(idxWithBatch, sm.getBranch(), "root", "test branch", [{ range: [lMeta, lTail1] }], 200_000, {
       activeBatchEntryId: graftBatch.id,
     });
     expect(badMetaEnd.ok).toBe(false);
     if (!badMetaEnd.ok) expect(badMetaEnd.code).toBe("REF_NOT_CONTENT");
 
-    const badEmpty = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lExcluded, lExcluded] }], 200_000, {
+    const badEmpty = prepareGraft(idxWithBatch, sm.getBranch(), "root", "test branch", [{ range: [lExcluded, lExcluded] }], 200_000, {
       activeBatchEntryId: graftBatch.id,
     });
     expect(badEmpty.ok).toBe(false);
@@ -2042,18 +2046,19 @@ describe("pi-context (ACM time-tree primitives)", () => {
       idxWithBatch,
       sm.getBranch(),
       "root",
+      "test branch",
       [{ ref: lTail1, range: [lTail1, lTrTail2] } as any],
       200_000,
     );
     expect(badMixed.ok).toBe(false);
     if (!badMixed.ok) expect(badMixed.code).toBe("INVALID_BLOCK");
 
-    const badShape = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lTail1] as any }], 200_000);
+    const badShape = prepareGraft(idxWithBatch, sm.getBranch(), "root", "test branch", [{ range: [lTail1] as any }], 200_000);
     expect(badShape.ok).toBe(false);
     if (!badShape.ok) expect(badShape.code).toBe("INVALID_RANGE");
 
     // Archived branch range works cleanly without pulling active branch nodes
-    const archPrep = prepareGraft(idxWithBatch, sm.getBranch(), "root", [{ range: [lArch1, lArch2] }], 200_000);
+    const archPrep = prepareGraft(idxWithBatch, sm.getBranch(), "root", "test branch", [{ range: [lArch1, lArch2] }], 200_000);
     expect(archPrep.ok).toBe(true);
     if (archPrep.ok) {
       expect(archPrep.prepared.blocks).toHaveLength(1);
@@ -2069,7 +2074,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       "tc-graft-range",
       {
         to: "before_current_turn",
-        payload: [
+        headline: "test branch", payload: [
           { ref: "current_user" },
           { text: "Repo A settled: 0 blockers.", refs: [lU1] },
           { range: [lTail1, "leaf"] },
@@ -2180,7 +2185,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const idxBig = buildSessionIndex(smBig.getEntries(), smBig.getSessionId(), smBig.getBranch());
     const lBig1 = `L${idxBig.lineById.get(big1.id)!}`;
     const lBig2 = `L${idxBig.lineById.get(big2.id)!}`;
-    const overBudget = prepareGraft(idxBig, smBig.getBranch(), "root", [{ range: [lBig1, lBig2] }], 5_000);
+    const overBudget = prepareGraft(idxBig, smBig.getBranch(), "root", "test branch", [{ range: [lBig1, lBig2] }], 5_000);
     expect(overBudget.ok).toBe(false);
     if (!overBudget.ok) expect(overBudget.code).toBe("BUDGET_EXCEEDED");
 
@@ -2196,6 +2201,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       idxHuge,
       smHuge.getBranch(),
       "root",
+      "test branch",
       [{ range: [`L${idxHuge.lineById.get(firstHuge.id)!}`, `L${idxHuge.lineById.get(lastHuge.id)!}`] }],
       1_000_000,
     );
@@ -2288,7 +2294,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       const res = await runCodemodeTurn(
         "cm-range-1",
         `const kept = 42;
-         await acm.graft("before_current_turn", [
+         await acm.graft("before_current_turn", "test branch", [
            { ref: "current_user" },
            { text: "Part 1 done." },
            { range: [${JSON.stringify(lHotStart)}, "leaf"] }
@@ -2930,7 +2936,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     } as any);
     const rCall = await h.tools.get("acm_graft")!.execute(
       "tc-g1",
-      { to: "root", payload: [{ ref: "current_user" }] },
+      { to: "root", headline: "test branch", payload: [{ ref: "current_user" }] },
       undefined,
       undefined,
       { sessionManager: smTurn },
@@ -2966,7 +2972,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const sLine = `L${smArch.getEntries().findIndex((e) => e.id === shared1.id) + 2}`;
     const eLine = `L${smArch.getEntries().findIndex((e) => e.id === branchAEnd.id) + 2}`;
     const idxB = buildSessionIndex(smArch.getEntries(), smArch.getSessionId(), smArch.getBranch());
-    const prepArch = prepareGraft(idxB, smArch.getBranch(), "root", [{ range: [sLine, eLine] }], undefined, {
+    const prepArch = prepareGraft(idxB, smArch.getBranch(), "root", "test branch", [{ range: [sLine, eLine] }], undefined, {
       activeBatchEntryId: bAsst.id,
     });
     expect(prepArch.ok).toBe(true);
@@ -2993,7 +2999,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // so only evaluating payload under targetIndex (~10k restored, total ~20k) triggers BUDGET_EXCEEDED.
     const budRes = await h.tools.get("acm_graft")!.execute(
       "tc-g3",
-      { to: bigLine, payload: [{ ref: bigLine }] },
+      { to: bigLine, headline: "test branch", payload: [{ ref: bigLine }] },
       undefined,
       undefined,
       { sessionManager: smBud, model: { contextWindow: 16_000 } },
@@ -3181,7 +3187,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     } as any);
     const graftRes = await h.tools.get("acm_graft")!.execute(
       "tc-g-inc1",
-      { to: postLine, payload: "resume here" },
+      { to: postLine, headline: "test branch", payload: "resume here" },
       undefined,
       undefined,
       { sessionManager: sm },
@@ -3252,7 +3258,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // pricing by projected content (~100 tokens) allows the follow-on graft cleanly.
     const res = await h.tools.get("acm_graft")!.execute(
       "tc-g-a12",
-      { to: priorGraftLine, payload: [{ ref: specLine }] },
+      { to: priorGraftLine, headline: "test branch", payload: [{ ref: specLine }] },
       undefined,
       undefined,
       { sessionManager: sm, model: { contextWindow: 6_000 } },
@@ -3295,7 +3301,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const midAsst = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "batch 2 done" }] } } as any);
 
     const idx2 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
-    const prep2 = prepareGraft(idx2, sm.getBranch(), "before_current_turn", [
+    const prep2 = prepareGraft(idx2, sm.getBranch(), "before_current_turn", "test branch", [
       { text: "batch 1+2 findings", refs: ["current_user"] },
       { ref: "current_user" },
       { range: ["current_user", "leaf"] },
@@ -3359,7 +3365,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     smB.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "more scouting" }] } } as any);
 
     const idxB3 = buildSessionIndex(smB.getEntries(), smB.getSessionId(), smB.getBranch());
-    const prepB = prepareGraft(idxB3, smB.getBranch(), "before_current_turn", [{ ref: "current_user" }]);
+    const prepB = prepareGraft(idxB3, smB.getBranch(), "before_current_turn", "test branch", [{ ref: "current_user" }]);
     expect(prepB.ok).toBe(true);
     if (prepB.ok) {
       expect(prepB.prepared.targetId).toBe(t1Asst.id);
@@ -3388,12 +3394,12 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     smC.append({ type: "context_edit", targetId: cUser.id, replacement: null } as any);
     const idxC2 = buildSessionIndex(smC.getEntries(), smC.getSessionId(), smC.getBranch());
-    const prepC = prepareGraft(idxC2, smC.getBranch(), "root", [{ ref: "current_user" }]);
+    const prepC = prepareGraft(idxC2, smC.getBranch(), "root", "test branch", [{ ref: "current_user" }]);
     expect(prepC.ok).toBe(false);
     if (!prepC.ok) expect(prepC.code).toBe("REF_NOT_FOUND");
 
     // Case D: L1/L0 invalid ref/target gives clear header hint (L2+)
-    const prepL1Ref = prepareGraft(idx2, sm.getBranch(), "root", [{ text: "x", refs: ["L1"] }]);
+    const prepL1Ref = prepareGraft(idx2, sm.getBranch(), "root", "test branch", [{ text: "x", refs: ["L1"] }]);
     expect(prepL1Ref.ok).toBe(false);
     if (!prepL1Ref.ok) {
       expect(prepL1Ref.code).toBe("INVALID_REFS");
@@ -3401,7 +3407,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       expect(prepL1Ref.message).toContain("L2");
       expect(prepL1Ref.message).toContain("acm.path()");
     }
-    const prepL1Target = prepareGraft(idx2, sm.getBranch(), "L1", "summary");
+    const prepL1Target = prepareGraft(idx2, sm.getBranch(), "L1", "test branch", "summary");
     expect(prepL1Target.ok).toBe(false);
     if (!prepL1Target.ok) {
       expect(prepL1Target.code).toBe("INVALID_TARGET");
@@ -3501,7 +3507,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
         "b1",
         `const preCellLocal = 123;
          await page.put({ origin: "pre" }, "pre");
-         await acm.graft("before_current_turn", [{ ref: "current_user" }, { text: "Phase 1 done." }]);
+         await acm.graft("before_current_turn", "test branch", [{ ref: "current_user" }, { text: "Phase 1 done." }]);
          const postVar = "fresh-after-barrier";
          await write("post.txt", "hello-post");
          const postPage = await page.put({ origin: "post" }, "post");
@@ -3577,7 +3583,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       // 2. Post-barrier throw: outer codemode succeeds, graft STILL commits, post-barrier error committed as custom_message
       const t3 = await runCodemodeTurn(
         "b3",
-        `await acm.graft("root", [{ text: "Fresh start before risky post-barrier step." }]);
+        `await acm.graft("root", "test branch", [{ text: "Fresh start before risky post-barrier step." }]);
          await write("before-boom.txt", "saved");
          throw new Error("post-boom");`,
       );
@@ -3593,7 +3599,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       expect(postErrMsg.details.ok).toBe(false);
 
       // 3. Pure graft (no post-barrier content) appends NO acm:post_barrier message
-      const t4 = await runCodemodeTurn("b4", `await acm.graft("root", [{ text: "Quiet crossing" }]);`);
+      const t4 = await runCodemodeTurn("b4", `await acm.graft("root", "test branch", [{ text: "Quiet crossing" }]);`);
       expect(t4.isError).toBe(false);
       expect(sm.getBranch().map((e) => e.type)).toEqual(["model_change", "branch_summary"]);
 
@@ -3601,7 +3607,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       const t5 = await runCodemodeTurn(
         "b5",
         `const keepMe = 777;
-         await acm.graft("root", [{ text: "Carry VM forward" }], { preserveVm: true });
+         await acm.graft("root", "test branch", [{ text: "Carry VM forward" }], { preserveVm: true });
          const derived = keepMe + 1;
          return { keepMe, derived };`,
       );
@@ -3619,7 +3625,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       const leafBeforeFail = sm.getLeafId();
       const t7 = await runCodemodeTurn(
         "b7",
-        `await acm.graft("L999999", [{ text: "bad target" }]);
+        `await acm.graft("L999999", "test branch", [{ text: "bad target" }]);
          return "unreachable";`,
       );
       expect(t7.isError).toBe(true);
@@ -3638,7 +3644,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       } as any);
       const resA18 = await tools.get("codemode").execute(
         "b9",
-        { code: `await acm.graft("root", [{ text: "Redacted batch graft" }]); return "HIDDEN_POST_MARKER_99";` },
+        { code: `await acm.graft("root", "test branch", [{ text: "Redacted batch graft" }]); return "HIDDEN_POST_MARKER_99";` },
         undefined,
         undefined,
         makeCtx(),
@@ -3708,7 +3714,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const a2Ref = `L${idx0.lineById.get(a2)!}`;
 
     // 1. Root graft carrying verbatim u1 + synthesis -> branch has userTurns=1, carriedUserTurns=1
-    const prep1 = prepareGraft(idx0, sm.getBranch(), "root", [{ text: "Carried summary" }, { ref: u1Ref }], 100_000);
+    const prep1 = prepareGraft(idx0, sm.getBranch(), "root", "test branch", [{ text: "Carried summary" }, { ref: u1Ref }], 100_000);
     expect(prep1.ok).toBe(true);
     if (!prep1.ok) throw new Error(prep1.message);
     const g1Id = sm.branchWithSummary(
@@ -3748,6 +3754,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       idx1,
       sm.getBranch(),
       "root",
+      "test branch",
       [{ ref: g1Ref }, { range: [u2Ref, a2Ref] }],
       100_000,
     );
@@ -3996,12 +4003,12 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: {
         role: "assistant",
-        content: [{ type: "toolCall", id: "tc-g", name: "acm_graft", arguments: { to: "root", payload: "clean handoff" } }],
+        content: [{ type: "toolCall", id: "tc-g", name: "acm_graft", arguments: { to: "root", headline: "test branch", payload: "clean handoff" } }],
       },
     } as any);
     const graftRes = await h.tools.get("acm_graft")!.execute(
       "tc-g",
-      { to: "root", payload: "clean handoff" },
+      { to: "root", headline: "test branch", payload: "clean handoff" },
       undefined,
       undefined,
       { sessionManager: sm },
@@ -4021,5 +4028,308 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const graftAdapter = ACM_CODEMODE_TOOL_ADAPTERS.find((a) => a.tool === "acm_graft") as { helpDescription?: string } | undefined;
     expect(typeof graftAdapter?.helpDescription).toBe("string");
     expect(graftAdapter!.helpDescription!.length).toBeGreaterThan(20);
+  });
+
+  test("32. acm.graft requires non-empty headline, persists on details/summary, and supports positional + named calls in codemode", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-headline");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "Investigate auth timeout" } } as any);
+    const a1 = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Checking logs." }] } } as any);
+    const aGraft = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-hl", name: "acm_graft", arguments: {} }] },
+    } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    // Reject empty, whitespace, and non-string headline
+    const emptyPrep = prepareGraft(idx, sm.getBranch(), "root", "", "summary");
+    expect(emptyPrep.ok).toBe(false);
+    if (!emptyPrep.ok) {
+      expect(emptyPrep.code).toBe("INVALID_HEADLINE");
+      expect(emptyPrep.message).toContain("headline");
+    }
+    const wsPrep = prepareGraft(idx, sm.getBranch(), "root", "   \n\t  ", "summary");
+    expect(wsPrep.ok).toBe(false);
+    if (!wsPrep.ok) expect(wsPrep.code).toBe("INVALID_HEADLINE");
+
+    const missingPrep = prepareGraft(idx, sm.getBranch(), "root", undefined as unknown as string, "summary");
+    expect(missingPrep.ok).toBe(false);
+    if (!missingPrep.ok) expect(missingPrep.code).toBe("INVALID_HEADLINE");
+
+    // Long headline is accepted (never rejected for length; truncated only on display)
+    const longHeadline = "Investigated OAuth token refresh timeout in gateway middleware across " + "detail ".repeat(40);
+    const longRes = await h.tools.get("acm_graft")!.execute(
+      "tc-hl",
+      { to: "root", headline: longHeadline, payload: [{ ref: `L${idx.lineById.get(u1.id)!}` }, { text: "Found 5s upstream timeout." }] },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(longRes.isError).toBeUndefined();
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-hl", toolName: "acm_graft", content: longRes.content, details: longRes.details },
+    } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: aGraft.id, toolResults: [{ isError: false }] }, { sessionManager: sm });
+
+    const summaryEntry = sm.getBranch().at(-1) as any;
+    expect(summaryEntry.type).toBe("branch_summary");
+    expect(summaryEntry.details.headline).toBe(longHeadline.replace(/\s+/g, " ").trim());
+    expect(summaryEntry.summary).toContain(`headline: ${summaryEntry.details.headline}`);
+    // Verbatim source text is still NOT statically baked into summary (preserves context_edit(null) redaction)
+    expect(summaryEntry.summary).not.toContain("Investigate auth timeout");
+
+    // Verify ACM_CODEMODE_TOOL_ADAPTERS declares positionalArgs: ["to", "headline", "payload"]
+    const graftAdapter = ACM_CODEMODE_TOOL_ADAPTERS.find((a) => a.tool === "acm_graft") as { positionalArgs?: readonly string[] } | undefined;
+    expect(graftAdapter?.positionalArgs).toEqual(["to", "headline", "payload"]);
+
+    // End-to-end QuickJS test with named object { to, headline, payload, preserveVm }
+    const { createPiCodemodeExtension } = await loadSiblingPiCodemode();
+    const dir = mkdtempSync(join(tmpdir(), "acm-hl-e2e-"));
+    try {
+      const smCm = createFakeSession("sess-hl-cm");
+      const toolsCm = new Map<string, any>();
+      const handlersCm = new Map<string, Array<(...args: any[]) => any>>();
+      const piCm: any = {
+        registerTool: (def: any) => toolsCm.set(def.name, def),
+        on: (ev: string, fn: any) => {
+          const list = handlersCm.get(ev) ?? [];
+          list.push(fn);
+          handlersCm.set(ev, list);
+        },
+        appendEntry: (customType: string, data: unknown) => smCm.append({ type: "custom", customType, data } as any),
+        sendMessage: () => {},
+        getActiveTools: () => [...toolsCm.keys()],
+        setActiveTools: () => {},
+      };
+      const cm = createPiCodemodeExtension({
+        settings: {
+          codemode: {
+            baseDir: join(dir, "cm"),
+            jobRunDir: join(dir, "run"),
+            toolAdapters: [...ACM_CODEMODE_TOOL_ADAPTERS],
+          },
+        },
+      })(piCm);
+      try {
+        createAcmExtension({ disableTelemetry: true })(piCm);
+        const makeCtxCm = (): any => ({
+          cwd: dir,
+          model: { contextWindow: 1_000_000 },
+          tools: [...toolsCm.values()].map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })),
+          sessionManager: smCm,
+          executeTool: async (name: string, args: any) => {
+            const t = toolsCm.get(name);
+            if (!t) throw new Error(`Unknown tool: ${name}`);
+            return t.execute("cm-n1", args, undefined, undefined, makeCtxCm());
+          },
+        });
+        smCm.append({ type: "message", message: { role: "user", content: "Test named graft" } } as any);
+        const asstNamed = smCm.append({
+          type: "message",
+          message: { role: "assistant", content: [{ type: "toolCall", id: "cm-n1", name: "codemode", arguments: {} }] },
+        } as any);
+        const resNamed = await toolsCm.get("codemode")!.execute(
+          "cm-n1",
+          {
+            code: `const x = 99; await acm.graft({ to: "root", headline: "Named object branch", payload: [{ ref: "current_user" }, { text: "Kept x" }], preserveVm: true });`,
+          },
+          undefined,
+          undefined,
+          makeCtxCm(),
+        );
+        expect(resNamed.isError).toBe(false);
+        smCm.append({
+          type: "message",
+          message: { role: "toolResult", toolCallId: "cm-n1", toolName: "codemode", content: resNamed.content, details: resNamed.details },
+        } as any);
+        for (const fn of handlersCm.get("turn_end") ?? []) {
+          await fn({ outcome: "completed", messageEntryId: asstNamed.id, toolResults: [{ toolCallId: "cm-n1", isError: false, details: resNamed.details }] }, makeCtxCm());
+        }
+        const sumNamed = smCm.getBranch().at(-1) as any;
+        expect(sumNamed.type).toBe("branch_summary");
+        expect(sumNamed.details.headline).toBe("Named object branch");
+        expect(sumNamed.details.preserveVm).toBe(true);
+      } finally {
+        await cm.controller.shutdown();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(a1.id).toBeTruthy();
+  });
+
+  test("33. acm.tree() reverse-maps departed headlines via fromId & origin.entryId, respects hiddenIds, isolates sibling branches, and skips Graft staged noise", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-tree-hl");
+
+    // Branch A: user -> real assistant reply -> assistant acm_graft call -> toolResult "Graft staged -> ..."
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "Audit billing retries" } } as any); // L2
+    const a1 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Found exponential backoff missing jitter in RetryPolicy." }] },
+    } as any); // L3
+    const aGraftA = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-ga", name: "acm_graft", arguments: {} }] },
+    } as any); // L4
+    const resA = await h.tools.get("acm_graft")!.execute(
+      "tc-ga",
+      { to: "root", headline: "Billing retry audit (backoff jitter)", payload: "Carried billing retry findings" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(resA.isError).toBeUndefined();
+    const trA = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-ga", toolName: "acm_graft", content: resA.content, details: resA.details },
+    } as any); // L5
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: aGraftA.id, toolResults: [{ isError: false }] }, { sessionManager: sm });
+    const summaryA = sm.getBranch().at(-1)!; // L6
+
+    // Branch B (active): user -> assistant -> graft to L2 (shared fork with Branch A)
+    sm.append({ type: "message", message: { role: "user", content: "Now check webhook signing" } } as any);
+    const aB1 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "HMAC verification uses timingSafeEqual." }] },
+    } as any);
+
+    // Branch C: synthetic branch_summary without fromId (origin.entryId-only fallback)
+    const savedLeaf = sm.leafId;
+    sm.leafId = u1.id;
+    const c1 = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Dead end: Redis cache not used." }] } } as any);
+    const idxBeforeC = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const c1Line = idxBeforeC.lineById.get(c1.id)!;
+    // Restore active leaf and create a branch_summary on an archived sibling referencing c1 via origin.entryId only
+    sm.leafId = savedLeaf;
+    const originOnlySummary = sm.append({
+      type: "branch_summary",
+      fromId: "unrelated-node-id",
+      summary: "headline: Redis dead end\ntarget: root | origin: L" + c1Line,
+      details: {
+        kind: "acm_graft",
+        version: 1,
+        headline: "Redis dead end (origin-only)",
+        preserveVm: false,
+        target: "root",
+        targetId: null,
+        origin: { sessionId: sm.getSessionId(), entryId: c1.id, line: c1Line },
+        blocks: [{ kind: "synthesis", text: "Redis not used." }],
+      },
+      fromHook: true,
+    } as any);
+    // Keep active leaf after originOnlySummary
+    sm.append({ type: "message", message: { role: "user", content: "Continue webhook work" } } as any);
+
+    const tree1 = await h.tools.get("acm_tree")!.execute("t1", {}, undefined, undefined, { sessionManager: sm });
+    const branches1 = tree1.structuredContent.branches as Array<Record<string, any>>;
+
+    const idxNow = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const tipARef = `L${idxNow.lineById.get(trA.id)!}`;
+    const tipCRef = `L${idxNow.lineById.get(c1.id)!}`;
+    const branchA = branches1.find((b) => b.tip === tipARef)!;
+    const branchC = branches1.find((b) => b.tip === tipCRef)!;
+    const activeBr = branches1.find((b) => b.active)!;
+
+    expect(branchA.headline).toBe("Billing retry audit (backoff jitter)");
+    // Preview skips "Graft staged -> ..." and bare acm_graft assistant call, landing on real assistant reply a1
+    expect(branchA.preview).toContain("Found exponential backoff missing jitter");
+    expect(branchA.preview).not.toContain("Graft staged");
+    expect(branchA.lastContentRef).toBe(`L${idxNow.lineById.get(a1.id)!}`);
+
+    // Origin-only reverse map works for Branch C
+    expect(branchC.headline).toBe("Redis dead end (origin-only)");
+    // Active branch does not inherit Branch A's or C's departed headline
+    expect(activeBr.headline).toBeUndefined();
+
+    // Redacting summaryA via context_edit(null) suppresses Branch A's headline!
+    sm.appendContextEdit(summaryA.id, null);
+    const tree2 = await h.tools.get("acm_tree")!.execute("t2", {}, undefined, undefined, { sessionManager: sm });
+    const branchAAfter = (tree2.structuredContent.branches as Array<Record<string, any>>).find((b) => b.tip === tipARef)!;
+    expect(branchAAfter.headline).toBeUndefined();
+    // Still skips Graft staged noise even without headline
+    expect(branchAAfter.preview).toContain("Found exponential backoff missing jitter");
+    expect(aB1.id).toBeTruthy();
+    expect(originOnlySummary.id).toBeTruthy();
+  });
+
+  test("34. <acm_view> boundary branch_summary preview prefers details.headline, falls back to synthesis text on legacy grafts, and respects replacements", () => {
+    const sm = createFakeSession("sess-view-hl");
+    // 1. New graft with headline
+    sm.branchWithSummary(
+      null,
+      "headline: Phase 1 CPA plugin\ntarget: root | origin: L99\n\n[synthesis] Plugin built and verified.",
+      {
+        kind: "acm_graft",
+        version: 1,
+        headline: "Phase 1 CPA plugin",
+        preserveVm: false,
+        target: "root",
+        targetId: null,
+        origin: null,
+        blocks: [{ kind: "synthesis", text: "Plugin built and verified." }],
+      },
+      true,
+    );
+    sm.append({ type: "message", message: { role: "user", content: "Run phase 2" } } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "bash", arguments: {} }] },
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-1", toolName: "bash", content: [{ type: "text", text: "x".repeat(90_000) }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Done." }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Next step" } } as any);
+
+    const view1 = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 40_000);
+    expect(view1).not.toBeNull();
+    expect(view1!).toContain('"Phase 1 CPA plugin"');
+    expect(view1!).not.toContain("target: root | origin:");
+
+    // 2. Legacy graft without headline -> prefers first [synthesis] body instead of "target: root | origin:"
+    const smLegacy = createFakeSession("sess-view-legacy");
+    const legacySumId = smLegacy.branchWithSummary(
+      null,
+      "target: root | origin: L173\n\n[verbatim L144 · user]\n\n[synthesis] Legacy synthesis body here",
+      {
+        kind: "acm_graft",
+        version: 1,
+        preserveVm: false,
+        target: "root",
+        targetId: null,
+        origin: null,
+        blocks: [
+          { kind: "verbatim", ref: { sessionId: "other", entryId: "x", line: 144 } },
+          { kind: "synthesis", text: "Legacy synthesis body here" },
+        ],
+      },
+      true,
+    );
+    smLegacy.append({ type: "message", message: { role: "user", content: "Work on legacy" } } as any);
+    smLegacy.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-l", name: "bash", arguments: {} }] },
+    } as any);
+    smLegacy.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-l", toolName: "bash", content: [{ type: "text", text: "x".repeat(90_000) }] },
+    } as any);
+    smLegacy.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Done." }] } } as any);
+    smLegacy.append({ type: "message", message: { role: "user", content: "Check next" } } as any);
+
+    const viewLegacy = buildTurnViewport(smLegacy.getBranch(), smLegacy.getEntries(), smLegacy.getSessionId(), 40_000);
+    expect(viewLegacy).not.toBeNull();
+    expect(viewLegacy!).toContain('"Legacy synthesis body here"');
+    expect(viewLegacy!).not.toContain("target: root | origin:");
+
+    // 3. context_edit replacement on the branch_summary still wins over details.headline / synthesis
+    smLegacy.appendContextEdit(legacySumId, { content: "Redacted summary replacement" });
+    const viewReplaced = buildTurnViewport(smLegacy.getBranch(), smLegacy.getEntries(), smLegacy.getSessionId(), 40_000);
+    expect(viewReplaced).not.toBeNull();
+    expect(viewReplaced!).toContain('"Redacted summary replacement"');
+    expect(viewReplaced!).not.toContain("Legacy synthesis body here");
   });
 });

@@ -694,7 +694,26 @@ function collectBranchMetrics(
       line < curSeg.endLine;
 
     if (startsNewSegment || curSeg === null) {
-      const rawText = cleanText(extractNodeText(e, index.replacements));
+      let summaryText: string | null = null;
+      if (e.type === "branch_summary" && !index.replacements.has(e.id)) {
+        const d = e.details as { kind?: unknown; headline?: unknown; blocks?: unknown } | undefined;
+        if (d?.kind === "acm_graft") {
+          if (typeof d.headline === "string" && cleanText(d.headline).replace(/\s+/g, " ").trim().length > 0) {
+            summaryText = cleanText(d.headline).replace(/\s+/g, " ").trim();
+          } else if (Array.isArray(d.blocks)) {
+            for (const b of d.blocks) {
+              if (b && typeof b === "object" && (b as { kind?: unknown }).kind === "synthesis") {
+                const t = typeof (b as { text?: unknown }).text === "string" ? cleanText((b as { text: string }).text).trim() : "";
+                if (t.length > 0) {
+                  summaryText = t;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      const rawText = cleanText(summaryText ?? extractNodeText(e, index.replacements));
       const preview = previewText(rawText, 46);
       curSeg = {
         startLine: line,
