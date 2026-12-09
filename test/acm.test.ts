@@ -3736,4 +3736,76 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(turnsG2Red.turns[0].graft.carriedRefs).toEqual([g1Ref, a2Ref]);
     expect(turnsG2Red.turns[0].graft.carriedUserRef).toBeUndefined();
   });
+
+  test("27. acm_search skips the currently executing assistant toolCall entry (direct and nested codemode) while preserving prior hits", async () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const pi = createHarness();
+    const ctx = { sessionManager: sm };
+
+    // Earlier turn with a real historical hit
+    const u1 = sm.appendMessage({ role: "user", content: "Old mention of SELF_MATCH_NEEDLE_77", timestamp: 1 });
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "Acknowledged SELF_MATCH_NEEDLE_77" }],
+      timestamp: 2,
+    });
+
+    // Current in-flight assistant turn invoking acm_search directly (with assistant prose mentioning the needle)
+    const directCallId = "tc-direct-search";
+    const aDirect = sm.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "Searching for SELF_MATCH_NEEDLE_77 in earlier turns" },
+        { type: "toolCall", id: directCallId, name: "acm_search", arguments: { query: "SELF_MATCH_NEEDLE_77" } },
+      ],
+      timestamp: 3,
+    });
+    const resDirect = (await pi.tools.get("acm_search")!.execute(
+      directCallId,
+      { query: "SELF_MATCH_NEEDLE_77", scope: "all" },
+      undefined,
+      undefined,
+      ctx,
+    )).structuredContent as any;
+    const directRefs = resDirect.hits.map((h: any) => h.ref);
+    const aDirectLine = `L${sm.getEntries().findIndex((e) => e.id === aDirect) + 2}`;
+    expect(directRefs).not.toContain(aDirectLine);
+    expect(resDirect.count).toBe(2);
+
+    // Finish direct call and start a new in-flight codemode batch whose description mentions the needle (reproduces E2E L580)
+    sm.appendMessage({
+      role: "toolResult",
+      toolCallId: directCallId,
+      toolName: "acm_search",
+      content: [{ type: "text", text: "ok" }],
+      timestamp: 4,
+    });
+    const outerCmId = "tc-cm-outer";
+    const aCm = sm.appendMessage({
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: outerCmId,
+          name: "codemode",
+          arguments: {
+            description: "Search branches for ONLY_IN_CURRENT_QUERY_99",
+            code: 'return await acm.search("ONLY_IN_CURRENT_QUERY_99");',
+          },
+        },
+      ],
+      timestamp: 5,
+    });
+    const resNested = (await pi.tools.get("acm_search")!.execute(
+      `${outerCmId}/1`,
+      { query: "ONLY_IN_CURRENT_QUERY_99", scope: "all" },
+      undefined,
+      undefined,
+      ctx,
+    )).structuredContent as any;
+    expect(resNested.count).toBe(0);
+    const aCmLine = `L${sm.getEntries().findIndex((e) => e.id === aCm) + 2}`;
+    expect(resNested.hits.map((h: any) => h.ref)).not.toContain(aCmLine);
+    expect(u1).toBeTruthy();
+  });
 });

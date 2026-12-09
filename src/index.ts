@@ -823,6 +823,7 @@ function buildSearchPayload(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
   params: Static<typeof SearchParams>,
+  excludeEntryId?: string,
 ) {
   const scope = params.scope ?? "all";
   const ignoreCase = params.ignoreCase !== false;
@@ -846,6 +847,7 @@ function buildSearchPayload(
   const hits: Array<Record<string, unknown>> = [];
   for (let i = index.entries.length - 1; i >= 0; i--) {
     const entry = index.entries[i]!;
+    if (excludeEntryId && entry.id === excludeEntryId) continue;
     if (index.hiddenIds.has(entry.id)) continue;
     if (!isContentBearingEntry(entry)) continue;
 
@@ -1061,11 +1063,12 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       promptSnippet: "Search active and archived branches, returning hits with L<n> refs",
       parameters: SearchParams,
       outputSchema: SearchOutputSchema,
-      async execute(_id, params: Static<typeof SearchParams>, _sig, _upd, ctx) {
+      async execute(toolCallId, params: Static<typeof SearchParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
         const activeBranch = sm.getBranch();
+        const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), activeBranch);
-        const res = buildSearchPayload(index, activeBranch, params);
+        const res = buildSearchPayload(index, activeBranch, params, batch?.entryId);
         if ("error" in res) {
           return {
             content: [{ type: "text" as const, text: res.error ?? "Invalid acm_search request" }],
