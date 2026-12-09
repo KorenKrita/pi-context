@@ -138,7 +138,7 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 - `acm.tree()` — branches, `L<n>` tips/forks, tokens, `lastGraftOrigin`
 - `acm.path({ from?, view?: "turns" })` — ancestry or compact per-turn summary (`effects`, `@pN`, carried refs)
 - `acm.search(q, opts?)` / `acm.read("L<n>", opts?)` — search active & archived branches; verbatim text/images
-- `await acm.graft(to, payload, { preserveVm? }?)` — mid-cell barrier (commits at `turn_end` if batch succeeds): string or `[{ ref }, { range: [start, end] }, { text, refs? }]`
+- `await acm.graft(to, payload, { preserveVm? }?)` — mid-cell barrier (commits at `turn_end` if batch succeeds): string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---

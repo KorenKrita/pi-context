@@ -138,7 +138,7 @@ await acm.graft(
 - `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、token 估算、`lastGraftOrigin`
 - `acm.path({ from?, view?: "turns" })` — 祖先链路或按轮紧凑摘要（`effects`、`@pN`、原文携带坐标）
 - `acm.search(q, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索；原文文本与图片
-- `await acm.graft(to, payload, { preserveVm? }?)` — 格中屏障（若同批全部成功，于 `turn_end` 原子提交）：字符串或 `[{ ref }, { range: [start, end] }, { text, refs? }]`
+- `await acm.graft(to, payload, { preserveVm? }?)` — 格中屏障（若同批全部成功，于 `turn_end` 原子提交）：字符串或 `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---
