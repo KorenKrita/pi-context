@@ -11,7 +11,6 @@ import {
   buildArchiveCandidates,
   buildTurnViewport,
   evaluateArchiveHints,
-  resolveEffectiveThreshold,
   selectArchiveHints,
   createBranchIndexView,
   computeBranchCalibration,
@@ -4337,7 +4336,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(viewReplaced!).not.toContain("Legacy synthesis body here");
   });
 
-  test("35. L1 archive terrain reminder triggers only on user runs, enforces redaction, surfaces top 2 neutral lines in <acm_view>, and caches/clears cleanly", async () => {
+  test("35. L1 archive terrain reminder triggers only on user runs, enforces redaction, surfaces neutral coordinate lines in <acm_view>, and caches/clears cleanly", async () => {
     const sm = createFakeSession("sess-l1-e2e");
     const u1 = sm.append({ type: "message", message: { role: "user", content: "Design payment retry policy; never touch legacy billing table" } } as any);
     const a1 = sm.append({
@@ -4382,12 +4381,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
           stopReason: "stop",
           model: "jev-latest",
           answers: {
-            b0_has_binding_constraint: { type: "bool", probability: 0.91 },
-            b0_has_reusable_fact: { type: "bool", probability: 0.40 },
-            b0_is_resumable_draft: { type: "bool", probability: 0.85 },
-            b0_is_falsified_premise: { type: "bool", probability: 0.10 },
-            b0_already_carried_on_active_branch: { type: "bool", probability: 0.12 },
-            b0_generic_keyword_overlap_only: { type: "bool", probability: 0.15 },
+            resumes_archived: { type: "bool", probability: 0.91 },
+            recalls_archived: { type: "bool", probability: 0.40 },
+            repeats_dead_end: { type: "bool", probability: 0.10 },
           },
         };
       },
@@ -4403,7 +4399,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(classifyCalls).toBe(0);
 
-    // 2. User run invokes classifier ONCE with 6 parallel bool questions and strictly redacted state
+    // 2. User run invokes classifier ONCE with 3 atomic bool questions (no choice needed when only 1 archived branch) and strictly redacted state
     const promptText = "Now let's resume payment retry policy and update billing";
     await h.emit(
       "before_agent_start",
@@ -4412,12 +4408,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(classifyCalls).toBe(1);
     expect(Object.keys(seenQuestions).sort()).toEqual([
-      "b0_already_carried_on_active_branch",
-      "b0_generic_keyword_overlap_only",
-      "b0_has_binding_constraint",
-      "b0_has_reusable_fact",
-      "b0_is_falsified_premise",
-      "b0_is_resumable_draft",
+      "recalls_archived",
+      "repeats_dead_end",
+      "resumes_archived",
     ]);
     expect(seenPayloadJson).toContain("Payment retry draft & billing constraint");
     expect(seenPayloadJson).not.toContain("TOP_SECRET_API_KEY_999");
@@ -4430,7 +4423,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(classifyCalls).toBe(1);
 
-    // 4. Append user message (as Pi does after before_agent_start) and run context_with_system -> renders neutral terrain line in <acm_view> even with 0 prior tool calls!
+    // 4. Append user message (as Pi does after before_agent_start) and run context_with_system -> renders neutral coordinate line in <acm_view> even with 0 prior tool calls!
     const uNext = sm.append({ type: "message", message: { role: "user", content: promptText } } as any);
     const msgs = [{ role: "user", content: promptText }];
     const projected = await h.emit("context_with_system", { messages: msgs }, baseCtx);
@@ -4438,8 +4431,10 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const userOut = (projected.messages[0] as { content: string }).content;
     expect(userOut).toContain("<acm_view>");
     expect(userOut).toContain("archived branches:");
-    expect(userOut).toContain('[constraint] "Payment retry draft & billing constraint"');
-    // Neutral terrain only: no imperative action command
+    expect(userOut).toContain('"Payment retry draft & billing constraint"');
+    // Neutral coordinate only: no subjective bracket tag or imperative action command
+    expect(userOut).not.toContain("[constraint]");
+    expect(userOut).not.toContain("[draft]");
     expect(userOut).not.toContain("acm.read");
 
     // 5. Mid-turn toolResult must NEVER trigger archive hints
@@ -4480,114 +4475,135 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(u1.id && a1.id && uNext.id).toBeTruthy();
   });
 
-  test("36. L1 archive hints apply per-provider calibrated threshold (0.65 Jev/Gemini vs 0.80 Azure 1.0 via header or model) and enforce display gates", async () => {
-    // Unit check resolveEffectiveThreshold
-    const cfg = { threshold: 0.65, azureThreshold: 0.80 };
-    expect(resolveEffectiveThreshold("jev-latest", cfg)).toBe(0.65);
-    expect(resolveEffectiveThreshold("gemini-decision-1", cfg)).toBe(0.65);
-    expect(resolveEffectiveThreshold("azure-decision-1.1", cfg)).toBe(0.65);
-    expect(resolveEffectiveThreshold("microsoft-decision-1", cfg)).toBe(0.80);
-    expect(resolveEffectiveThreshold("azure-decision-1", cfg)).toBe(0.80);
-
-    // Unit check selectArchiveHints gating & binding-constraint exception & top-2 cap
+  test("36. L1 archive hints apply uniform 0.65 gate across 3 atomic Nouls, select top-1 via pure Choice, and emit top-2 only on clear dual-peak split", async () => {
     const candidates = [
-      { tip: "L10", tipLine: 10, displayLabel: "Carried branch", synthesis: [], recentExcerpts: [] },
-      { tip: "L20", tipLine: 20, displayLabel: "Generic overlap fact", synthesis: [], recentExcerpts: [] },
-      { tip: "L30", tipLine: 30, displayLabel: "Binding constraint despite overlap", synthesis: [], recentExcerpts: [] },
-      { tip: "L40", tipLine: 40, displayLabel: "Resumable draft", synthesis: [], recentExcerpts: [] },
-      { tip: "L50", tipLine: 50, displayLabel: "Falsified premise", synthesis: [], recentExcerpts: [] },
+      { tip: "L10", tipLine: 10, forkTip: "L4", semanticKey: "L10_config_sort", displayLabel: "Config sorting analysis", touchedPaths: ["src/config.ts"], errors: [] },
+      { tip: "L20", tipLine: 20, forkTip: "L4", semanticKey: "L20_ws_disconnect", displayLabel: "WS disconnect pitfalls", touchedPaths: ["src/ws.ts"], errors: [] },
+      { tip: "L30", tipLine: 30, forkTip: "L15", semanticKey: "L30_css_hmr_draft", displayLabel: "CSS HMR draft", touchedPaths: ["src/css.ts"], errors: [] },
     ];
-    const answers: Record<string, any> = {
-      // b0: high constraint, but already carried -> MUST BE SUPPRESSED
-      b0_has_binding_constraint: { type: "bool", probability: 0.99 },
-      b0_already_carried_on_active_branch: { type: "bool", probability: 0.72 },
-      b0_generic_keyword_overlap_only: { type: "bool", probability: 0.10 },
-      // b1: high fact, but generic overlap >= 0.60 -> MUST BE SUPPRESSED
-      b1_has_reusable_fact: { type: "bool", probability: 0.90 },
-      b1_already_carried_on_active_branch: { type: "bool", probability: 0.10 },
-      b1_generic_keyword_overlap_only: { type: "bool", probability: 0.65 },
-      // b2: high constraint + generic overlap >= 0.60 + NOT carried -> EXCEPTION: MUST SURFACE!
-      b2_has_binding_constraint: { type: "bool", probability: 0.82 },
-      b2_already_carried_on_active_branch: { type: "bool", probability: 0.20 },
-      b2_generic_keyword_overlap_only: { type: "bool", probability: 0.70 },
-      // b3: resumable draft 0.91 -> passes, #1
-      b3_is_resumable_draft: { type: "bool", probability: 0.91 },
-      b3_already_carried_on_active_branch: { type: "bool", probability: 0.10 },
-      b3_generic_keyword_overlap_only: { type: "bool", probability: 0.15 },
-      // b4: falsified premise 0.75 -> passes at 0.65, would be #3 (trimmed by maxHints=2)
-      b4_is_falsified_premise: { type: "bool", probability: 0.75 },
-      b4_already_carried_on_active_branch: { type: "bool", probability: 0.10 },
-      b4_generic_keyword_overlap_only: { type: "bool", probability: 0.10 },
-    };
 
-    const picked = selectArchiveHints(candidates, answers, 0.65, 2);
-    expect(picked.map((x) => [x.tip, x.tag])).toEqual([
-      ["L40", "draft"],
-      ["L30", "constraint"],
+    // 1. Below uniform threshold (0.64 < 0.65) -> suppressed even if Choice is 1.00
+    expect(
+      selectArchiveHints(
+        candidates,
+        {
+          resumes_archived: { type: "bool", probability: 0.64 },
+          recalls_archived: { type: "bool", probability: 0.20 },
+          repeats_dead_end: { type: "bool", probability: 0.10 },
+          which_archived_branch: {
+            type: "choice",
+            choice: "L30_css_hmr_draft",
+            probabilities: { L10_config_sort: 0, L20_ws_disconnect: 0, L30_css_hmr_draft: 1 },
+            confidence: 1,
+          },
+        },
+        0.65,
+        2,
+      ),
+    ).toEqual([]);
+
+    // 2. Clear single winner -> emits ONLY top-1 with deterministic forkTip
+    const single = selectArchiveHints(
+      candidates,
+      {
+        resumes_archived: { type: "bool", probability: 0.10 },
+        recalls_archived: { type: "bool", probability: 0.88 },
+        repeats_dead_end: { type: "bool", probability: 0.05 },
+        which_archived_branch: {
+          type: "choice",
+          choice: "L10_config_sort",
+          probabilities: { L10_config_sort: 0.78, L20_ws_disconnect: 0.18, L30_css_hmr_draft: 0.04 },
+          confidence: 0.78,
+        },
+      },
+      0.65,
+      2,
+    );
+    expect(single).toEqual([{ tip: "L10", forkTip: "L4", label: "Config sorting analysis", score: 0.88 }]);
+
+    // 3. Clear dual-peak split (p1 + p2 = 0.94 >= 0.85 and p2 = 0.36 >= 0.30) -> emits both top-2
+    const dual = selectArchiveHints(
+      candidates,
+      {
+        resumes_archived: { type: "bool", probability: 0.05 },
+        recalls_archived: { type: "bool", probability: 0.95 },
+        repeats_dead_end: { type: "bool", probability: 0.02 },
+        which_archived_branch: {
+          type: "choice",
+          choice: "L20_ws_disconnect",
+          probabilities: { L20_ws_disconnect: 0.58, L10_config_sort: 0.36, L30_css_hmr_draft: 0.06 },
+          confidence: 0.58,
+        },
+      },
+      0.65,
+      2,
+    );
+    expect(dual.map((h) => [h.tip, h.forkTip])).toEqual([
+      ["L20", "L4"],
+      ["L10", "L4"],
     ]);
 
-    // End-to-end failover header detection: requested jev-latest, response header reports microsoft-decision-1 -> 0.74 rejected, 0.84 accepted
-    const sm = createFakeSession("sess-azure-cal");
-    sm.append({ type: "message", message: { role: "user", content: "Old branch A" } } as any);
-    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Finding A" }] } } as any);
-    sm.branchWithSummary(null, "headline: Old branch A\ntarget: root | origin: L3", {
-      kind: "acm_graft",
-      version: 1,
-      headline: "Old branch A",
-      preserveVm: false,
-      target: "root",
-      targetId: null,
-      origin: null,
-      blocks: [{ kind: "synthesis", text: "New branch" }],
-    }, true);
+    // 4. End-to-end: uniform threshold applies identically regardless of model id (no azureThreshold drift)
+    const sm = createFakeSession("sess-uniform-thr");
+    const u0 = sm.append({ type: "message", message: { role: "user", content: "Root topic" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Branch A findings about config.ts" }] } } as any);
+    sm.leafId = u0.id;
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Branch B findings about ws.ts" }] } } as any);
+    sm.leafId = u0.id;
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Active branch work" }] } } as any);
 
-    const runWithScore = async (prob: number, headerModel?: string) =>
-      evaluateArchiveHints({
-        allEntries: sm.getEntries(),
-        activeBranch: sm.getBranch(),
-        sessionId: sm.getSessionId(),
-        activeLeafId: sm.getLeafId(),
-        userPrompt: "Check finding A",
-        config: {
-          enabled: true,
-          provider: "typesafe",
-          model: "jev-latest",
-          threshold: 0.65,
-          azureThreshold: 0.80,
-          timeoutMs: 2500,
-          maxHints: 2,
-          maxCandidates: 6,
-        },
-        ctx: {
-          modelRegistry: {
-            findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
-            classify: async (_m: any, _c: any, opts: any) => {
-              if (headerModel) {
-                await opts?.onResponse?.({ status: 200, headers: { "x-systemone-upstream-model": headerModel } }, _m);
-              }
-              return {
-                stopReason: "stop",
-                model: "jev-latest",
-                answers: {
-                  b0_has_reusable_fact: { type: "bool", probability: prob },
-                  b0_already_carried_on_active_branch: { type: "bool", probability: 0.1 },
-                  b0_generic_keyword_overlap_only: { type: "bool", probability: 0.1 },
+    let capturedQuestions: Record<string, any> = {};
+    const hints = await evaluateArchiveHints({
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(),
+      activeLeafId: sm.getLeafId(),
+      userPrompt: "Check Branch A findings",
+      config: {
+        enabled: true,
+        provider: "typesafe",
+        model: "jev-latest",
+        threshold: 0.65,
+        timeoutMs: 4000,
+        maxHints: 2,
+        maxCandidates: 60,
+      },
+      ctx: {
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            capturedQuestions = ctx.questions;
+            const keys = Object.keys(ctx.questions.which_archived_branch.criteria);
+            return {
+              stopReason: "stop",
+              model: "microsoft-decision-1",
+              answers: {
+                resumes_archived: { type: "bool", probability: 0.1 },
+                recalls_archived: { type: "bool", probability: 0.72 },
+                repeats_dead_end: { type: "bool", probability: 0.05 },
+                which_archived_branch: {
+                  type: "choice",
+                  choice: keys[0]!,
+                  probabilities: { [keys[0]!]: 0.96, [keys[1]!]: 0.04 },
+                  confidence: 0.96,
                 },
-              };
-            },
+              },
+            };
           },
-        } as any,
-      });
-
-    // 0.74 passes on jev-latest (threshold 0.65)
-    expect((await runWithScore(0.74)).length).toBe(1);
-    // 0.74 rejected on Azure 1.0 failover header (threshold 0.80)
-    expect((await runWithScore(0.74, "microsoft-decision-1")).length).toBe(0);
-    // 0.84 passes on Azure 1.0 failover header (threshold 0.80)
-    expect((await runWithScore(0.84, "microsoft-decision-1")).length).toBe(1);
+        },
+      } as any,
+    });
+    expect(Object.keys(capturedQuestions).sort()).toEqual([
+      "recalls_archived",
+      "repeats_dead_end",
+      "resumes_archived",
+      "which_archived_branch",
+    ]);
+    expect(hints.length).toBe(1);
+    expect(hints[0]!.forkTip).toBe("L2");
   });
 
-  test("37. L1 archive hints fail open on missing classifier/timeout/error, cap state size under 32k budget, and exclude fully redacted archived branches", async () => {
+  test("37. L1 archive hints fail open on missing classifier/timeout/error, cap state size under budget, and exclude fully redacted archived branches", async () => {
     const sm = createFakeSession("sess-failopen");
     const u0 = sm.append({ type: "message", message: { role: "user", content: "Shared root question" } } as any);
     // Archived branch 1: completely redacted exclusive tail -> MUST be excluded from candidates!
@@ -4616,10 +4632,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
       provider: "typesafe",
       model: "jev-latest",
       threshold: 0.65,
-      azureThreshold: 0.80,
       timeoutMs: 60,
       maxHints: 2,
-      maxCandidates: 6,
+      maxCandidates: 60,
     };
 
     // 2. Missing classifier fails open silently
@@ -4655,7 +4670,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       }),
     ).toEqual([]);
 
-    // 4. Slow classifier respects timeoutMs, aborts signal, and caps state well under 32k tokens
+    // 4. Slow classifier respects timeoutMs, aborts signal, and caps state well under budget
     let aborted = false;
     let stateChars = 0;
     const t0 = Date.now();
@@ -4684,7 +4699,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(aborted).toBe(true);
     expect(elapsed).toBeLessThan(1500);
     expect(stateChars).toBeGreaterThan(0);
-    expect(stateChars).toBeLessThan(20_000);
+    expect(stateChars).toBeLessThan(75_000);
   });
 
   test("38. A10/A17/A26 E2E regressions: pre-barrier codemode output survives tree preview, active verbatim refs enter classifier summary, and host system patch / image dimension notes preserve archive hints", async () => {
@@ -4728,20 +4743,20 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(departed.preview).toContain("Queue measurements: p95=143ms");
     expect(departed.preview).not.toContain("Graft staged ->");
 
-    // 2. A17 & A26: active branch carried { ref: "current_user" } verbatim -> classifier active_branch_summary MUST include NEVER_TOUCH_BILLING_V1;
+    // 2. A17 & A26: active branch carried { ref: "current_user" } verbatim -> classifier active_branch MUST include NEVER_TOUCH_BILLING_V1;
     //    AND when Pi inserts a host tool-set update system message OR appends a resized-image dimension note, hints MUST still attach!
     let capturedActiveSummary = "";
     const mockRegistry = {
       findOfType: (_t: string, p: string, id: string) => ({ id, provider: p, type: "classifier" }),
       classify: async (_m: any, context: any) => {
-        capturedActiveSummary = String(context.state.active_branch_summary ?? "");
+        capturedActiveSummary = JSON.stringify(context.state.active_branch ?? {});
         return {
           stopReason: "stop",
           model: "jev-latest",
           answers: {
-            b0_has_reusable_fact: { type: "bool", probability: 0.91 },
-            b0_already_carried_on_active_branch: { type: "bool", probability: 0.10 },
-            b0_generic_keyword_overlap_only: { type: "bool", probability: 0.10 },
+            resumes_archived: { type: "bool", probability: 0.10 },
+            recalls_archived: { type: "bool", probability: 0.91 },
+            repeats_dead_end: { type: "bool", probability: 0.05 },
           },
         };
       },
@@ -4751,7 +4766,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // A26a: host inserts a tool-set update system message between leafIdBeforeUser and the user message
     const askA = "Check queue latency screenshot";
     await h.emit("before_agent_start", { messageType: "user", prompt: askA, systemPrompt: "base", systemPromptOptions: { sections: {} } }, baseCtx);
-    // A17 assertion: active_branch_summary includes verbatim carried user constraint!
+    // A17 assertion: active_branch includes verbatim carried user constraint!
     expect(capturedActiveSummary).toContain("NEVER_TOUCH_BILLING_V1");
 
     sm.append({ type: "message", message: { role: "system", content: "Tools updated", toolsAdded: ["extra_tool"] } } as any);
@@ -4767,10 +4782,10 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const injectedParts = (projected.messages[0] as { content: Array<{ type: string; text?: string }> }).content;
     const combinedText = injectedParts.filter((p) => p.type === "text").map((p) => p.text ?? "").join("\n");
     expect(combinedText).toContain("archived branches:");
-    expect(combinedText).toContain('Queue latency measurements');
+    expect(combinedText).toContain("Queue latency measurements");
   });
 
-  test("39. A5/A6 E2E regressions: ordinary read/image/error toolResults preserve text & [image], while mixed barrier toolResult strips staging receipt in archive classifier excerpts", async () => {
+  test("39. A5/A6 E2E regressions: ordinary read/image/error toolResults preserve text & [image], while mixed barrier toolResult strips staging receipt in archive classifier cards", async () => {
     const h = createHarness();
     const sm = createFakeSession("sess-r2-e2e");
 
@@ -4845,7 +4860,8 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(byTip.get(`L${idx.lineById.get(trErr.id)!}`)!.preview).toContain("TARGET_NOT_FOUND");
 
     // A6 check via before_agent_start -> modelRegistry.classify payload
-    let mixCandidate: any = null;
+    const mixTip = `L${idx.lineById.get(trMix.id)!}`;
+    let mixCard: any = null;
     await h.emit(
       "before_agent_start",
       { messageType: "user", prompt: "What was the queue p95 latency?", systemPrompt: "base", systemPromptOptions: { sections: {} } },
@@ -4855,16 +4871,503 @@ describe("pi-context (ACM time-tree primitives)", () => {
         modelRegistry: {
           findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
           classify: async (_m: any, context: any) => {
-            const branches = context.state.archived_branches as Array<any>;
-            mixCandidate = branches.find((b) => b.tip === `L${idx.lineById.get(trMix.id)!}`);
+            const branches = context.state.archived_branches as Record<string, any>;
+            const foundKey = Object.keys(branches).find((k) => k === mixTip || k.startsWith(`${mixTip}_`));
+            mixCard = foundKey ? branches[foundKey] : null;
             return { stopReason: "stop", model: "jev-latest", answers: {} };
           },
         },
       },
     );
-    expect(mixCandidate).not.toBeNull();
-    const excerptsText = (mixCandidate.recent_excerpts as string[]).join("\n");
-    expect(excerptsText).toContain("PRE p95=42ms");
-    expect(excerptsText).not.toContain("Graft staged ->");
+    expect(mixCard).not.toBeNull();
+    expect(String(mixCard.excerpt ?? "")).toContain("PRE p95=42ms");
+    expect(JSON.stringify(mixCard)).not.toContain("Graft staged ->");
+  });
+
+  test("40. Exclusive work cards retain >6 archived branches, extract codemode/native paths, ignore benign search-command exits, keep real command errors, and omit carried synthesis", () => {
+    const sm = createFakeSession("sess-rich-cards");
+    const rootU = sm.append({ type: "message", message: { role: "user", content: "Session root" } } as any);
+
+    // Create 10 archived branches (exceeding old maxCandidates=6 cap)
+    for (let i = 1; i <= 10; i++) {
+      sm.leafId = rootU.id;
+      sm.append({ type: "message", message: { role: "user", content: `Investigate module_${i}` } } as any);
+      if (i === 1) {
+        // Branch 1: codemode read + benign rg exit=1/exit=2 + real alembic exit=1 error + redacted toolCall
+        sm.append({
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: "cm-1",
+                name: "codemode",
+                arguments: { code: "await read('src/server/bundledDev.ts'); await edit('src/server/hmr.ts', 'a', 'b');" },
+              },
+            ],
+          },
+        } as any);
+        sm.append({
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: "cm-1",
+            toolName: "codemode",
+            content: [{ type: "text", text: "ok" }],
+            details: {
+              verifiedEffects: {
+                writes: [{ path: "src/server/hmr.ts", op: "edit" }],
+                commands: [
+                  { cmd: 'rg -n "foo" src/', exitCode: 1, errTail: "no matches" },
+                  { cmd: 'rg -n "(unclosed" src/', exitCode: 2, errTail: "regex parse error" },
+                  { cmd: "fd --type f nonexistent", exitCode: 1, errTail: "none" },
+                  { cmd: "alembic upgrade head", exitCode: 1, errTail: "DeadlockDetected on user_sessions" },
+                ],
+              },
+            },
+          },
+        } as any);
+        const secretCall = sm.append({
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "cm-sec", name: "read", arguments: { path: "secrets/prod.env" } }],
+          },
+        } as any);
+        sm.appendContextEdit(secretCall.id, null);
+      }
+      sm.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: `Let me inspect module_${i} first before drawing conclusions.\n\nChecked call sites and helper wiring across three files in detail.\n\nFinal conclusion for module_${i}: verified the null-guard edge case, added regression coverage, and confirmed all unit suites pass cleanly.` }],
+        },
+      } as any);
+    }
+
+    // Active branch with a carried synthesis rule that must NOT leak into archived cards
+    sm.leafId = rootU.id;
+    sm.branchWithSummary(
+      rootU.id,
+      "Carried standing rule: NEVER_TOUCH_CLIENT_DIR",
+      {
+        kind: "acm_graft",
+        version: 1,
+        headline: "Active graft",
+        preserveVm: false,
+        target: "L2",
+        targetId: rootU.id,
+        origin: null,
+        blocks: [{ kind: "synthesis", text: "Carried standing rule: NEVER_TOUCH_CLIENT_DIR" }],
+      },
+      true,
+    );
+
+    const { candidates } = buildArchiveCandidates(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.getLeafId());
+    // All 10 archived branches retained (not capped at 6!)
+    expect(candidates.length).toBe(10);
+    // Branch 1 (oldest) is still present with deterministic paths, terminal conclusion, real error, no benign rg/fd exits, and no redacted path
+    const b1 = candidates[0]!;
+    expect(b1.forkTip).toBe("L2");
+    expect(b1.touchedPaths).toContain("src/server/bundledDev.ts");
+    expect(b1.touchedPaths).toContain("src/server/hmr.ts");
+    expect(b1.touchedPaths).not.toContain("secrets/prod.env");
+    expect(b1.errors.length).toBe(1);
+    expect(b1.errors[0]).toContain("alembic upgrade head");
+    expect(b1.errors[0]).toContain("DeadlockDetected");
+    expect(b1.conclusion).toContain("Final conclusion for module_1");
+    expect(b1.conclusion).not.toContain("Let me inspect");
+    expect(JSON.stringify(candidates)).not.toContain("NEVER_TOUCH_CLIENT_DIR");
+  });
+
+  test("41. Review regressions (A5/A6/A9/A11/A12/A19/A20/A22): E2E classifier state handles hidden-cap contention, exact 72k JSON budget + compact fallback, rewind/graft exclusive tails, short CJK conclusions, batch/barrier paths, post-graft active turns, multi-graft refs, and CJK disambiguated choice keys", async () => {
+    const h = createHarness({ archiveHints: { maxCandidates: 3 } });
+    const sm = createFakeSession("sess-review-e2e");
+
+    // 1. A19 & A20: two chained grafts where the second keeps the first summary as ancestor,
+    //    followed by a post-graft assistant reply with no ordinary user entry after the summary.
+    const uRule = sm.append({ type: "message", message: { role: "user", content: "RULE_A20: never re-sort by amount" } } as any);
+    const g1 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "g1", name: "acm_graft", arguments: {} }] },
+    } as any);
+    await h.tools.get("acm_graft")!.execute(
+      "g1",
+      { to: "root", headline: "阶段小结", payload: [{ ref: `L${buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch()).lineById.get(uRule.id)!}` }, { text: "Carry FIFO rule." }] },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "g1", toolName: "acm_graft", content: [{ type: "text", text: "Graft staged -> root" }] } } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: g1.id, toolResults: [{ isError: false }] }, { sessionManager: sm });
+    const firstSummaryId = sm.getLeafId()!;
+
+    // 2. A9 (confirm prose + graft), A11 (short Chinese conclusion + trailing toolCall), A12 (batch map read), A22 (CJK duplicate title)
+    sm.append({ type: "message", message: { role: "user", content: "检查订单重复扣款" } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "先检查支付回调。\n\n结论：缓存已修复。" },
+          {
+            type: "toolCall",
+            id: "cm-batch",
+            name: "codemode",
+            arguments: {
+              description: "Cross-check batch files",
+              code: 'const reviewFiles = ["src/a.ts", "src/b.ts"]; await Promise.all(reviewFiles.map((f) => read(f, { lineNumbers: true })));',
+            },
+          },
+        ],
+      },
+    } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "cm-batch", toolName: "codemode", content: [{ type: "text", text: "ok" }] } } as any);
+    // Trailing tool-call-only assistant entry must NOT overwrite the real conclusion
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "cm-check", name: "codemode", arguments: { description: "Synthetic tool description noise", code: 'await read("src/c.ts");' } }],
+      },
+    } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "cm-check", toolName: "codemode", content: [{ type: "text", text: "ok" }] } } as any);
+    // Graft-triggering user turn with assistant confirmation prose -> must be stripped from user_ask
+    sm.append({ type: "message", message: { role: "user", content: "切回上面继续" } } as any);
+    const g2 = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "好的，这就把当前进度打包切回到前面的共享节点继续处理下一项任务。" },
+          { type: "toolCall", id: "g2", name: "acm_graft", arguments: {} },
+        ],
+      },
+    } as any);
+    const firstSummaryLine = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch()).lineById.get(firstSummaryId)!;
+    await h.tools.get("acm_graft")!.execute(
+      "g2",
+      { to: `L${firstSummaryLine}`, headline: "阶段小结", payload: [{ ref: "current_user" }, { text: "Continue after checkpoint." }] },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "g2", toolName: "acm_graft", content: [{ type: "text", text: "Graft staged -> L" + firstSummaryLine }] } } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: g2.id, toolResults: [{ isError: false }] }, { sessionManager: sm });
+
+    // 3. A12 mixed-barrier branch: single codemode cell reads "src/barrier-guide.txt" then calls acm.graft
+    const activeLeafAfterG2 = sm.getLeafId()!;
+    sm.leafId = firstSummaryId;
+    sm.append({ type: "message", message: { role: "user", content: "诊断图片缓存失效" } } as any);
+    const gMix = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "cm-barrier",
+            name: "codemode",
+            arguments: { code: 'await read("src/barrier-guide.txt"); await acm.graft("root", "混合屏障排查", "Carry");' },
+          },
+        ],
+      },
+    } as any);
+    await h.tools.get("acm_graft")!.execute(
+      "cm-barrier",
+      { to: "root", headline: "混合屏障排查", payload: "Carry" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "cm-barrier",
+        toolName: "codemode",
+        content: [{ type: "text", text: "Guide loaded\nGraft staged -> root (1 block(s), ~100 tokens, clearing VM)." }],
+        details: { postBarrier: { tool: "acm_graft", ok: true, hasContent: false } },
+      },
+    } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: gMix.id, toolResults: [{ toolCallId: "cm-barrier", isError: false }] }, { sessionManager: sm });
+
+    // Restore active branch back to g2's summary and add a post-graft assistant reply (A19)
+    sm.leafId = activeLeafAfterG2;
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Measured retry interval is 47 seconds." }] },
+    } as any);
+
+    // 4. A5 cap contention (maxCandidates=3): we already have 3 visible archived branches (g1's departed branch,
+    //    g2's departed order branch, gMix's departed barrier branch). Now add a NEWER 4th sibling branch whose
+    //    exclusive tail is fully hidden -> it MUST NOT steal a slot from the oldest visible branch!
+    const activeLeafFinal = sm.getLeafId()!;
+    sm.leafId = firstSummaryId;
+    const hMsg = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "HIDDEN_ONLY" }] } } as any);
+    sm.appendContextEdit(hMsg.id, null);
+    sm.leafId = activeLeafFinal;
+
+    let capturedState: any = null;
+    let capturedQuestions: any = null;
+    const mockRegistry = {
+      findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+      classify: async (_m: any, ctx: any) => {
+        capturedState = ctx.state;
+        capturedQuestions = ctx.questions;
+        return { stopReason: "stop", model: "jev-latest", answers: {} };
+      },
+    };
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "继续排查", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      { sessionManager: sm, model: { contextWindow: 200_000 }, modelRegistry: mockRegistry },
+    );
+
+    expect(capturedState).not.toBeNull();
+    // A19 & A20: active_branch carries both earlier graft verbatim ref AND post-graft assistant reply
+    expect(JSON.stringify(capturedState.active_branch)).toContain("RULE_A20: never re-sort by amount");
+    expect(JSON.stringify(capturedState.active_branch)).toContain("47 seconds");
+
+    const archEntries = Object.entries<any>(capturedState.archived_branches);
+    // A5: maxCandidates=3 retains all 3 visible branches despite newer hidden sibling!
+    expect(archEntries.length).toBe(3);
+    expect(JSON.stringify(archEntries)).not.toContain("HIDDEN_ONLY");
+    expect(archEntries.some(([, card]) => card.user_ask === "RULE_A20: never re-sort by amount")).toBe(true);
+
+    // A9 + A11 + A12 (batch map) + A22 (duplicate CJK disambiguation)
+    const orderEntry = archEntries.find(([, card]) => card.user_ask === "检查订单重复扣款");
+    expect(orderEntry).toBeDefined();
+    expect(orderEntry![0]).toContain("阶段小结");
+    expect(orderEntry![0]).toContain("检查订单重复扣款");
+    expect(orderEntry![1].conclusion).toBe("结论：缓存已修复。");
+    expect(orderEntry![1].touched_paths).toEqual(["src/a.ts", "src/b.ts", "src/c.ts"]);
+    expect(capturedQuestions.which_archived_branch.criteria[orderEntry![0]]).toContain("检查订单重复扣款");
+
+    // A12 (mixed-barrier pre-graft read) + A22 (Chinese semantic key)
+    const barrierEntry = archEntries.find(([, card]) => card.headline === "混合屏障排查");
+    expect(barrierEntry).toBeDefined();
+    expect(barrierEntry![0]).toContain("混合屏障排查");
+    expect(barrierEntry![1].touched_paths).toContain("src/barrier-guide.txt");
+
+    // 5. A6 exact 72_000 serialized budget + compact card degradation under heavy JSON escaping
+    const hBudget = createHarness();
+    const smBudget = createFakeSession("sess-a6-budget");
+    const rootB = smBudget.append({ type: "message", message: { role: "user", content: "Root" } } as any);
+    for (let i = 1; i <= 60; i++) {
+      smBudget.leafId = rootB.id;
+      smBudget.append({ type: "message", message: { role: "user", content: `Branch ${i}: ${"x".repeat(220)}` } } as any);
+      smBudget.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: `Conclusion ${i}: ${"y".repeat(220)}` },
+            {
+              type: "toolCall",
+              id: `tc-${i}`,
+              name: "codemode",
+              arguments: {
+                code: `const fs = [${Array.from({ length: 12 }, (_, j) => `"packages/svc_${i}/src/mod_${j}/file_${j}.ts"`).join(",")}]; await Promise.all(fs.map((f) => read(f)));`,
+              },
+            },
+          ],
+        },
+      } as any);
+      smBudget.append({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: `tc-${i}`,
+          toolName: "codemode",
+          content: [{ type: "text", text: "ok" }],
+          details: {
+            verifiedEffects: {
+              commands: [
+                { cmd: `pnpm test suite_${i}`, exitCode: 1, errTail: `AssertionError in module_${i}: ${"z".repeat(80)}` },
+                { cmd: `pnpm build pkg_${i}`, exitCode: 1, errTail: `TypeError in pkg_${i}: ${"w".repeat(80)}` },
+                { cmd: `pnpm lint pkg_${i}`, exitCode: 1, errTail: `LintError in pkg_${i}: ${"v".repeat(80)}` },
+              ],
+            },
+          },
+        },
+      } as any);
+    }
+    smBudget.leafId = rootB.id;
+    smBudget.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Active" }] } } as any);
+
+    let budgetState: any = null;
+    await hBudget.emit(
+      "before_agent_start",
+      {
+        messageType: "user",
+        prompt: "Inspect escaped log: " + JSON.stringify({ payload: '"\\n\\\\"'.repeat(210) }),
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      },
+      {
+        sessionManager: smBudget,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            budgetState = ctx.state;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+    expect(budgetState).not.toBeNull();
+    const serializedLen = JSON.stringify(budgetState).length;
+    expect(serializedLen).toBeGreaterThan(68_000);
+    expect(serializedLen).toBeLessThanOrEqual(72_000);
+    const budgetCards = Object.values<any>(budgetState.archived_branches);
+    expect(budgetCards.length).toBeLessThan(60);
+    expect(budgetCards.some((c) => typeof c.label === "string" && c.conclusion === undefined)).toBe(true);
+  });
+
+  test("42. Round-2 review regressions (A6/A7/A10/A14): pre-barrier-only paths, post-barrier-error pure handoff stripping, toolCall-only replacement conclusion isolation, and non-root ancestor recent_turns retention", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-r2-review-e2e");
+
+    // Ancestor work turn that will stay on active path after non-root graft (A14)
+    sm.append({ type: "message", message: { role: "user", content: "Establish queue drain policy." } } as any);
+    const ancAsst = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Quiescent drains require 83 seconds." }] },
+    } as any);
+    const ancLine = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch()).lineById.get(ancAsst.id)!;
+
+    // Branch A (A10 + A6): mixed barrier cell reads README.md before acm.graft and README.en.md after acm.graft -> departed card keeps ONLY README.md
+    sm.append({ type: "message", message: { role: "user", content: "Check Chinese docs then switch to English docs." } } as any);
+    const gMix = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "cm-split",
+            name: "codemode",
+            arguments: { code: 'await read("README.md"); await acm.graft("L' + ancLine + '", "Chinese docs branch", "Carry"); await read("README.en.md");' },
+          },
+        ],
+      },
+    } as any);
+    await h.tools.get("acm_graft")!.execute(
+      "cm-split",
+      { to: `L${ancLine}`, headline: "Chinese docs branch", payload: "Carry" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "cm-split",
+        toolName: "codemode",
+        content: [{ type: "text", text: "SOURCE CN\nGraft staged -> L" + ancLine }],
+        details: { postBarrier: { tool: "acm_graft", ok: true, hasContent: true, text: "DEST EN" } },
+      },
+    } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: gMix.id, toolResults: [{ toolCallId: "cm-split", isError: false }] }, { sessionManager: sm });
+
+    // Branch B (A6 post-barrier error + A7 toolCall-only replacement): work turn with conclusion, followed by replaced toolCall-only entry,
+    // followed by pure handoff turn whose post-barrier code failed (postBarrier.ok=false)
+    sm.leafId = ancAsst.id;
+    sm.append({ type: "message", message: { role: "user", content: "Measure queue latency." } } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "结论：缓存已修复。" }] },
+    } as any);
+    const repAsst = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Verbose preamble" },
+          { type: "toolCall", id: "cm-rep", name: "codemode", arguments: { description: "复核缓存", code: 'return 1;' } },
+        ],
+      },
+    } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "cm-rep", toolName: "codemode", content: [{ type: "text", text: "1" }] } } as any);
+    // context_edit strips prose and leaves only the toolCall block -> must NOT overwrite conclusion with "[toolCall: ...]"
+    sm.appendContextEdit(repAsst.id, {
+      content: [{ type: "toolCall", id: "cm-rep", name: "codemode", arguments: { description: "复核缓存", code: "return 1;" } }],
+    });
+    sm.append({ type: "message", message: { role: "user", content: "Return to checkpoint with brief handoff." } } as any);
+    const gPostErr = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "cm-pe",
+            name: "codemode",
+            arguments: { code: 'await acm.graft("L' + ancLine + '", "Latency branch", "Carry"); await read("next-stage-report.txt");' },
+          },
+        ],
+      },
+    } as any);
+    await h.tools.get("acm_graft")!.execute(
+      "cm-pe",
+      { to: `L${ancLine}`, headline: "Latency branch", payload: "Carry" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "cm-pe",
+        toolName: "codemode",
+        content: [{ type: "text", text: "Graft staged -> L" + ancLine }],
+        details: { postBarrier: { tool: "acm_graft", ok: false, hasContent: true, text: "ENOENT next-stage-report.txt" } },
+      },
+    } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: gPostErr.id, toolResults: [{ toolCallId: "cm-pe", isError: false }] }, { sessionManager: sm });
+
+    // Post-graft reply on active branch (sits after non-root branch_summary over ancAsst)
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "收到。" }] } } as any);
+
+    let capturedState: any = null;
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "Next check", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: sm,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            capturedState = ctx.state;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+
+    expect(capturedState).not.toBeNull();
+    // A14: ancestor turn before non-root branch_summary AND post-graft reply are BOTH in active_branch.recent_turns
+    const activeJson = JSON.stringify(capturedState.active_branch.recent_turns);
+    expect(activeJson).toContain("83 seconds");
+    expect(activeJson).toContain("收到。");
+
+    const cards = Object.values<any>(capturedState.archived_branches);
+    // A10: mixed barrier card includes README.md (pre-barrier) and excludes README.en.md (post-barrier)
+    const docsCard = cards.find((c) => c.headline === "Chinese docs branch");
+    expect(docsCard).toBeDefined();
+    expect(docsCard.touched_paths).toEqual(["README.md"]);
+
+    // A6 (postBarrier.ok=false pure handoff stripped & no post-barrier path) + A7 (toolCall-only replacement does not overwrite conclusion)
+    const latCard = cards.find((c) => c.headline === "Latency branch");
+    expect(latCard).toBeDefined();
+    expect(latCard.user_ask).toBe("Measure queue latency.");
+    expect(latCard.conclusion).toBe("结论：缓存已修复。");
+    expect(latCard.touched_paths).toBeUndefined();
   });
 });

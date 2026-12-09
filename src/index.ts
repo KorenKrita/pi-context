@@ -67,12 +67,10 @@ export {
   buildArchiveCandidates,
   DEFAULT_ARCHIVE_HINTS_CONFIG,
   evaluateArchiveHints,
-  resolveEffectiveThreshold,
   selectArchiveHints,
   type ArchiveCandidate,
   type ArchiveHint,
   type ArchiveHintsConfig,
-  type ArchiveHintTag,
 } from "./archive-hints.js";
 export {
   buildTurnViewport,

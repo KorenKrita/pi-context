@@ -16,7 +16,7 @@
 | `src/coords.ts` | 会话索引（`buildSessionIndex`、`createBranchIndexView`）与 `L<n>`（1-indexed `.jsonl` 行号，`n >= 2`）坐标解析；`resolveSetupRootId`、`sliceEffectiveBranch`、`isSafeGraftTarget`、`findNearestSafeEntry`、效果/页/图文提取与 token 估算 |
 | `src/graft.ts` | `prepareGraft`（校验目标、语义别名、payload 块与 92% 预算保护）、`collectDepartedPageIds`、`formatPlainGraftSummary`、`projectAcmContext`（相邻 `TextContent` 以 `"\n\n"` 合并、保留图文交错顺序、校验 `context_edit(null)` 与跨会话 `/fork` 缺失引用） |
 | `src/telemetry.ts` | 共享分支拓扑计算、用户回合边界临时 `<acm_view>` 视口（含 `branch_summary` 标题/摘要预览与归档地形提示渲染）与单轮中段步骤拆解临时 `<acm_view>`（纯内存基准、4 步冷却下限、`min(60k, max(20k, 12% window))` 步长 / 10 步兜底 / 48% 起雾线 / 84% 红线豁免） |
-| `src/archive-hints.ts` | 单次 L1 归档分支地形提示（在 `before_agent_start` 仅针对 `messageType === "user"` 调用 Pi 分类器注册表，6 路并行布尔判定、按提供商校准阈值、`context_edit(null)` 脱敏隔离、2500ms 共享超时 fail-open） |
+| `src/archive-hints.ts` | 单次 L1 全树归档坐标提示（在 `before_agent_start` 仅针对 `messageType === "user"` 调用 Pi 分类器注册表，独占工作卡、3 道原子是非门控 + 纯多选分支路由、统一 0.65 门槛、`context_edit(null)` 脱敏隔离、4000ms 超时 fail-open） |
 | `src/guidance.ts` | 注入给模型的英文 `<acm_core>` 引导文案（`ACM_DAO_GUIDANCE`）与导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS` |
 | `test/acm.test.ts` | 核心单测与端到端集成测试（含对相邻 `../pi-codemode` 的 QuickJS 集成用例） |
 
@@ -26,7 +26,7 @@
 
 - `disableTelemetry?: boolean`：关闭临时 `<acm_view>` 与 L1 归档地形提示注入（适用于短生命周期子 agent）。
 - `telemetry?: Partial<TelemetryConfig>`：覆盖 `DEFAULT_TELEMETRY_CONFIG`（默认 `fogRatio: 0.48`、`redlineRatio: 0.84`、`minMidTurnSteps: 4`、`maxMidTurnSteps: 10` 等）。
-- `archiveHints?: ArchiveHintsConfig`：覆盖 `DEFAULT_ARCHIVE_HINTS_CONFIG`（默认 `enabled: true`、`provider: "typesafe"`、`model: "jev-latest"`、`threshold: 0.65`、`azureThreshold: 0.80`、`timeoutMs: 2500`、`maxHints: 2`、`maxCandidates: 6`）。
+- `archiveHints?: ArchiveHintsConfig`：覆盖 `DEFAULT_ARCHIVE_HINTS_CONFIG`（默认 `enabled: true`、`provider: "typesafe"`、`model: "jev-latest"`、`threshold: 0.65`、`timeoutMs: 4000`、`maxHints: 2`、`maxCandidates: 60`）。
 
 ## 5 个原语
 

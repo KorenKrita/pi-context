@@ -169,11 +169,9 @@ export function computeBranchCalibration(
   return { liveScale, overheadTokens, hasUsage: firstSegUsage !== null };
 }
 
-export type ArchiveHintTag = "constraint" | "draft" | "falsified" | "fact";
-
 export interface ArchiveHint {
   tip: string;
-  tag: ArchiveHintTag;
+  forkTip?: string;
   label: string;
   score: number;
 }
@@ -948,7 +946,10 @@ function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[
   if (!archiveHints || archiveHints.length === 0) return [];
   return [
     `archived branches:`,
-    ...archiveHints.map((h) => `  ${h.tip} [${h.tag}] "${previewText(h.label, 72)}"`),
+    ...archiveHints.map((h) => {
+      const forkPart = h.forkTip ? ` (fork ${h.forkTip})` : "";
+      return `  ${h.tip}${forkPart} "${previewText(h.label, 72)}"`;
+    }),
   ];
 }
 
