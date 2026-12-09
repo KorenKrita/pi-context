@@ -3949,4 +3949,39 @@ describe("pi-context (ACM time-tree primitives)", () => {
       expect(payload.count).toBe(1);
     }
   });
+
+  test("31. AcmGraftDetails emits generic structuredPageHandoff + explicit handedOffPageIds and ACM_CODEMODE_TOOL_ADAPTERS declares helpDescription", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-structured-handoff");
+    sm.append({ type: "message", message: { role: "user", content: "hello" } } as any);
+    const asst = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-g", name: "acm_graft", arguments: { to: "root", payload: "clean handoff" } }],
+      },
+    } as any);
+    const graftRes = await h.tools.get("acm_graft").execute(
+      "tc-g",
+      { to: "root", payload: "clean handoff" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(graftRes.isError).toBeUndefined();
+    await h.emit(
+      "turn_end",
+      { outcome: "completed", messageEntryId: asst.id, toolResults: [{ toolCallId: "tc-g", isError: false }] },
+      { sessionManager: sm },
+    );
+
+    const summaryEntry = sm.getEntries().find((e) => e.type === "branch_summary") as any;
+    expect(summaryEntry).toBeDefined();
+    expect(summaryEntry.details.structuredPageHandoff).toBe(true);
+    expect(summaryEntry.details.handedOffPageIds).toEqual([]);
+
+    const graftAdapter = ACM_CODEMODE_TOOL_ADAPTERS.find((a) => a.tool === "acm_graft") as { helpDescription?: string } | undefined;
+    expect(typeof graftAdapter?.helpDescription).toBe("string");
+    expect(graftAdapter!.helpDescription!.length).toBeGreaterThan(20);
+  });
 });

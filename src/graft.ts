@@ -49,6 +49,8 @@ export interface AcmGraftDetails {
   kind: "acm_graft";
   version: 1;
   preserveVm: boolean;
+  /** Generic structured handoff marker consumed by PageStore without hardcoding kind === "acm_graft". */
+  structuredPageHandoff?: boolean;
   handedOffPageIds?: string[];
   target: string;
   targetId: string | null;
