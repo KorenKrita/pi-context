@@ -10,8 +10,8 @@
   ],
   "scripts": {
     "test": "bun test",
-    "typecheck": "tsc --noEmit",
-    "verify": "bun test && tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "verify": "bun test && bun run typecheck"
   },
   "keywords": [
     "pi-agent",
