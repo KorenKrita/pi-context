@@ -2,13 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSessionContext, SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, SessionManager, type ExtensionAPI, type SessionEntry, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
   ACM_CODEMODE_TOOL_ADAPTERS,
   ACM_CORE_MARKER,
   ACM_DAO_GUIDANCE,
   buildSessionIndex,
   buildTurnViewport,
+  createBranchIndexView,
   computeBranchCalibration,
   createAcmExtension,
   DEFAULT_TELEMETRY_CONFIG,
@@ -22,18 +23,39 @@ import {
 } from "../src/index.js";
 import { collectDepartedPageIds } from "../src/graft.js";
 
-interface FakeSession {
+type HostSessionManagerSurface = Pick<
+  SessionManager,
+  "getSessionId" | "getEntries" | "getBranch" | "getLeafId" | "branchWithSummary"
+>;
+
+interface FakeSession extends HostSessionManagerSurface {
   sessionId: string;
   entries: SessionEntry[];
   leafId: string | null;
   append(entry: Omit<SessionEntry, "id" | "parentId" | "timestamp"> & { id?: string }): SessionEntry;
-  getSessionId(): string;
-  getEntries(): SessionEntry[];
-  getBranch(leafId?: string): SessionEntry[];
-  getLeafId(): string | null;
-  branchWithSummary(branchFromId: string | null, summary: string, details?: Record<string, unknown>, fromHook?: boolean): string;
   appendCustomMessageEntry(customType: string, content: unknown, display?: boolean, details?: unknown): string;
   appendContextEdit(targetId: string, replacement: unknown): string;
+}
+
+type FakeExtensionApiSurface = Pick<ExtensionAPI, "registerTool" | "on" | "sendMessage">;
+
+interface RegisteredToolEntry {
+  name: string;
+  label?: string;
+  description?: string;
+  promptSnippet?: string;
+  parameters?: unknown;
+  outputSchema?: unknown;
+  execute: (...args: any[]) => Promise<any>;
+}
+
+interface SiblingPiCodemodeModule {
+  createPiCodemodeExtension: (opts?: Record<string, unknown>) => (pi: ExtensionAPI) => { controller: { shutdown(): Promise<void> } };
+}
+
+async function loadSiblingPiCodemode(): Promise<SiblingPiCodemodeModule> {
+  const relPath = ["..", "..", "pi-codemode", "src", "index.js"].join("/");
+  return (await import(relPath)) as SiblingPiCodemodeModule;
 }
 
 function createFakeSession(sessionId = "sess-1"): FakeSession {
@@ -120,19 +142,24 @@ function createFakeSession(sessionId = "sess-1"): FakeSession {
 }
 
 function createHarness(opts?: Parameters<typeof createAcmExtension>[0]) {
-  const tools = new Map<string, any>();
+  const tools = new Map<string, RegisteredToolEntry>();
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
-  const sentMessages: Array<{ msg: any; opts: any }> = [];
-  const pi: any = {
-    registerTool: (def: any) => tools.set(def.name, def),
-    on: (ev: string, fn: any) => {
+  const sentMessages: Array<{ msg: unknown; opts: unknown }> = [];
+  const pi: FakeExtensionApiSurface = {
+    registerTool: ((def: ToolDefinition) => {
+      tools.set(def.name, def as unknown as RegisteredToolEntry);
+    }) as ExtensionAPI["registerTool"],
+    on: ((ev: string, fn: (...args: unknown[]) => unknown) => {
       const list = handlers.get(ev) ?? [];
       list.push(fn);
       handlers.set(ev, list);
-    },
-    sendMessage: (msg: any, sendOpts: any) => sentMessages.push({ msg, opts: sendOpts }),
+      return () => {};
+    }) as ExtensionAPI["on"],
+    sendMessage: ((msg: unknown, sendOpts?: unknown) => {
+      sentMessages.push({ msg, opts: sendOpts });
+    }) as ExtensionAPI["sendMessage"],
   };
-  createAcmExtension(opts)(pi);
+  createAcmExtension(opts)(pi as ExtensionAPI);
   return {
     tools,
     handlers,
@@ -219,7 +246,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const ctx = { sessionManager: sm, model: { contextWindow: 1_000_000 } };
 
     // Refusing redacted ref
-    const badHidden = await h.tools.get("acm_graft").execute(
+    const badHidden = await h.tools.get("acm_graft")!.execute(
       "tc-graft",
       { to: "root", payload: [{ ref: "L5" }] },
       undefined,
@@ -230,7 +257,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(badHidden.details.code).toBe("REF_NOT_FOUND");
 
     // Staging valid ordered mixed payload: verbatim L3 (with image) -> synthesis citing L4
-    const staged = await h.tools.get("acm_graft").execute(
+    const staged = await h.tools.get("acm_graft")!.execute(
       "tc-graft",
       {
         to: "root",
@@ -318,7 +345,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const ctx = { sessionManager: sm, model: { contextWindow: 1000 } };
 
     // Budget guard refuses oversized payload (>92% of 1000 tokens)
-    const bigRes = await h.tools.get("acm_graft").execute(
+    const bigRes = await h.tools.get("acm_graft")!.execute(
       "tc-a",
       { to: "root", payload: "x".repeat(4000) },
       undefined,
@@ -329,7 +356,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(bigRes.details.code).toBe("BUDGET_EXCEEDED");
 
     // Stage valid graft, then abort turn_end -> must NOT commit
-    await h.tools.get("acm_graft").execute("tc-a", { to: "root", payload: "side quest" }, undefined, undefined, ctx);
+    await h.tools.get("acm_graft")!.execute("tc-a", { to: "root", payload: "side quest" }, undefined, undefined, ctx);
     sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-a", toolName: "acm_graft", content: [{ type: "text", text: "staged" }] } } as any); // L5
     await h.emit(
       "turn_end",
@@ -344,7 +371,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tc-go", name: "acm_graft", arguments: {} }] },
     } as any); // L6
-    await h.tools.get("acm_graft").execute("tc-go", { to: "root", payload: "Side branch to check X" }, undefined, undefined, {
+    await h.tools.get("acm_graft")!.execute("tc-go", { to: "root", payload: "Side branch to check X" }, undefined, undefined, {
       sessionManager: sm,
       model: { contextWindow: 100_000 },
     });
@@ -359,7 +386,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
 
     // Inspect tree: sees both side branch (active) and suspended main line tip L7
-    const treeRes = await h.tools.get("acm_tree").execute("tc-tree", {}, undefined, undefined, { sessionManager: sm });
+    const treeRes = await h.tools.get("acm_tree")!.execute("tc-tree", {}, undefined, undefined, { sessionManager: sm });
     expect(treeRes.structuredContent.branchCount).toBe(2);
     expect(treeRes.structuredContent.branches.some((b: any) => b.tip === "L7" && !b.active)).toBe(true);
 
@@ -368,7 +395,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tc-back", name: "acm_graft", arguments: {} }] },
     } as any);
-    await h.tools.get("acm_graft").execute("tc-back", { to: "L3", payload: "Side branch proved X=true" }, undefined, undefined, {
+    await h.tools.get("acm_graft")!.execute("tc-back", { to: "L3", payload: "Side branch proved X=true" }, undefined, undefined, {
       sessionManager: sm,
       model: { contextWindow: 100_000 },
     });
@@ -411,7 +438,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     sm.append({ type: "context_edit", targetId: secret.id, replacement: null } as any); // L5
 
     // Path sees effects & @p3, hides L4
-    const pRes = await h.tools.get("acm_path").execute("tp", {}, undefined, undefined, { sessionManager: sm });
+    const pRes = await h.tools.get("acm_path")!.execute("tp", {}, undefined, undefined, { sessionManager: sm });
     expect(pRes.structuredContent.items.map((i: any) => i.ref)).toEqual(["L2", "L3"]);
     expect(pRes.structuredContent.items[1].pages).toEqual(["@p3"]);
     expect(pRes.structuredContent.items[1].effects.writes).toEqual([{ path: "bill.ts", op: "write" }]);
@@ -421,7 +448,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tg", name: "acm_graft", arguments: {} }] },
     } as any);
-    await h.tools.get("acm_graft").execute("tg", { to: "root", payload: [{ text: "Billing checked", refs: ["L3"] }] }, undefined, undefined, {
+    await h.tools.get("acm_graft")!.execute("tg", { to: "root", payload: [{ text: "Billing checked", refs: ["L3"] }] }, undefined, undefined, {
       sessionManager: sm,
       model: { contextWindow: 100_000 },
     });
@@ -429,24 +456,24 @@ describe("pi-context (ACM time-tree primitives)", () => {
     await h.emit("turn_end", { type: "turn_end", messageEntryId: a1.id, toolResults: [{ isError: false }], outcome: "completed" }, { sessionManager: sm });
 
     // New branch's acm_path exposes structured prior graft blocks & handedOffPageIds
-    const pAfter = await h.tools.get("acm_path").execute("tp2", {}, undefined, undefined, { sessionManager: sm });
+    const pAfter = await h.tools.get("acm_path")!.execute("tp2", {}, undefined, undefined, { sessionManager: sm });
     expect(pAfter.structuredContent.items[0].graft.blocks).toEqual([{ text: "Billing checked", refs: ["L3"] }]);
     expect(pAfter.structuredContent.items[0].pages).toEqual(["@p3"]);
 
     // acm_search finds archived L3, never finds redacted L4
-    const sArch = await h.tools.get("acm_search").execute("ts1", { query: "ARCHIVED_NEEDLE_\\d+", regex: true, scope: "archive" }, undefined, undefined, { sessionManager: sm });
+    const sArch = await h.tools.get("acm_search")!.execute("ts1", { query: "ARCHIVED_NEEDLE_\\d+", regex: true, scope: "archive" }, undefined, undefined, { sessionManager: sm });
     expect(sArch.structuredContent.count).toBe(1);
     expect(sArch.structuredContent.hits[0].ref).toBe("L3");
     expect(sArch.structuredContent.hits[0].onActivePath).toBe(false);
 
-    const sRed = await h.tools.get("acm_search").execute("ts2", { query: "REDACTED_TOKEN", scope: "all" }, undefined, undefined, { sessionManager: sm });
+    const sRed = await h.tools.get("acm_search")!.execute("ts2", { query: "REDACTED_TOKEN", scope: "all" }, undefined, undefined, { sessionManager: sm });
     expect(sRed.structuredContent.count).toBe(0);
 
     // acm_read reads L3 verbatim & refuses redacted L4
-    const rOk = await h.tools.get("acm_read").execute("tr1", { ref: "L3", offset: 1, limit: 1 }, undefined, undefined, { sessionManager: sm });
+    const rOk = await h.tools.get("acm_read")!.execute("tr1", { ref: "L3", offset: 1, limit: 1 }, undefined, undefined, { sessionManager: sm });
     expect(rOk.structuredContent.text).toBe("ARCHIVED_NEEDLE_99");
     expect(rOk.structuredContent.truncated).toBe(true);
-    const rBad = await h.tools.get("acm_read").execute("tr2", { ref: "L4" }, undefined, undefined, { sessionManager: sm });
+    const rBad = await h.tools.get("acm_read")!.execute("tr2", { ref: "L4" }, undefined, undefined, { sessionManager: sm });
     expect(rBad.isError).toBe(true);
   });
 
@@ -520,7 +547,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
   });
 
   test("6. End-to-end integration with pi-codemode thin toolAdapters: same-cell acm.path()+acm.graft(), VM heap stays alive, @pN stays readable, /tree still resets VM", async () => {
-    const { createPiCodemodeExtension } = await import("../../pi-codemode/src/index.js");
+    const { createPiCodemodeExtension } = await loadSiblingPiCodemode();
     const dir = mkdtempSync(join(tmpdir(), "acm-cm-e2e-"));
     const sm = createFakeSession("sess-e2e");
     const tools = new Map<string, any>();
@@ -585,7 +612,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       } as any);
       for (const fn of handlers.get("turn_end") ?? []) {
         await fn(
-          { type: "turn_end", messageEntryId: asst.id, toolResultEntryIds: [tr.id], toolResults: [tr.message], outcome: "completed" },
+          { type: "turn_end", messageEntryId: asst.id, toolResultEntryIds: [tr.id], toolResults: tr.type === "message" ? [tr.message] : [], outcome: "completed" },
           makeCtx(),
         );
       }
@@ -868,7 +895,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     } as any); // L10
 
     // Before graft: compact turns view shows 2 turns
-    const beforeTurns = await h.tools.get("acm_path").execute(
+    const beforeTurns = await h.tools.get("acm_path")!.execute(
       "tp-turns-1",
       { view: "turns" },
       undefined,
@@ -904,7 +931,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     });
 
     // Pagination on turns view
-    const paged = await h.tools.get("acm_path").execute(
+    const paged = await h.tools.get("acm_path")!.execute(
       "tp-turns-page",
       { view: "turns", offset: 1, limit: 1 },
       undefined,
@@ -916,7 +943,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(paged.structuredContent.truncated).toBe(false);
 
     // Graft two consecutive synthesis blocks to root -> verify clear "\n\n" separation and post-graft summary group
-    await h.tools.get("acm_graft").execute(
+    await h.tools.get("acm_graft")!.execute(
       "tc-g",
       {
         to: "root",
@@ -957,7 +984,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     } as any);
     sm.append({ type: "message", message: { role: "user", content: "Start topic 3." } } as any);
 
-    const afterTurns = await h.tools.get("acm_path").execute(
+    const afterTurns = await h.tools.get("acm_path")!.execute(
       "tp-turns-after",
       { view: "turns" },
       undefined,
@@ -971,13 +998,13 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(afterTurns.structuredContent.turns[1]).toMatchObject({ turn: 1, kind: "turn", preview: "Start topic 3." });
 
     // Default nodes view stays unchanged
-    const defaultNodes = await h.tools.get("acm_path").execute("tp-nodes", {}, undefined, undefined, { sessionManager: sm });
+    const defaultNodes = await h.tools.get("acm_path")!.execute("tp-nodes", {}, undefined, undefined, { sessionManager: sm });
     expect(Array.isArray(defaultNodes.structuredContent.items)).toBe(true);
 
     // Guidance documents four-way navigation, hinge delta, turns view, semantic aliases, barrier crossing, and preserveVm default false
     const ev = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } };
     await h.emit("before_agent_start", ev, { sessionManager: sm });
-    const g = ev.systemPromptOptions.sections.acm_core;
+    const g = ev.systemPromptOptions.sections.acm_core ?? "";
     expect(g.length).toBeLessThan(4200);
     expect(g).toMatch(/leap forward/i);
     expect(g).toContain("ancestry(to) + payload");
@@ -1154,7 +1181,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const ctx = { sessionManager: sm };
 
     const hugeLine = "X".repeat(25_000);
-    const uHuge = sm.appendMessage({ role: "user", content: hugeLine, timestamp: 1 });
+    sm.appendMessage({ role: "user", content: hugeLine, timestamp: 1 });
     // Default maxChars (16000) caps a single huge line and flags truncated: true
     const r1 = await pi.tools.get("acm_read")!.execute("tc-r1", { ref: "L2" }, undefined, undefined, ctx);
     const d1 = r1.structuredContent as { totalChars: number; returnedChars: number; charOffset: number; truncated: boolean; text: string };
@@ -1178,7 +1205,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const u1 = smTree.appendMessage({ role: "user", content: "Inspect ioctl handlers", timestamp: 10 });
     smTree.appendCustomEntry("token-stats", { total: 123 });
     smTree.branch(u1);
-    const lblId = smTree.appendLabelChange(u1, "checkpoint-A");
+    smTree.appendLabelChange(u1, "checkpoint-A");
     const tRes = await pi.tools.get("acm_tree")!.execute("tc-t", {}, undefined, undefined, { sessionManager: smTree });
     const tData = tRes.structuredContent as { branches: Array<{ role: string; preview: string; lastContentRef?: string }> };
     const customBranch = tData.branches.find((b) => b.role === "custom")!;
@@ -2177,7 +2204,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
   });
 
   test("17. End-to-end pi-codemode execution of acm.graft with { range: [start, 'leaf'] } keeps VM alive and projects hot tail", async () => {
-    const { createPiCodemodeExtension } = await import("../../pi-codemode/src/index.js");
+    const { createPiCodemodeExtension } = await loadSiblingPiCodemode();
     const dir = mkdtempSync(join(tmpdir(), "acm-cm-range-e2e-"));
     const sm = createFakeSession("sess-cm-range");
     const tools = new Map<string, any>();
@@ -2241,7 +2268,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       } as any);
       for (const fn of handlers.get("turn_end") ?? []) {
         await fn(
-          { type: "turn_end", messageEntryId: asst.id, toolResultEntryIds: [tr.id], toolResults: [tr.message], outcome: "completed" },
+          { type: "turn_end", messageEntryId: asst.id, toolResultEntryIds: [tr.id], toolResults: tr.type === "message" ? [tr.message] : [], outcome: "completed" },
           makeCtx(),
         );
       }
@@ -2490,7 +2517,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
         desc: `grind ${s}`,
         resultText: heavy,
         multiTools: s === 4 ? 3 : 1,
-        commands: s === 6 ? [{ cmd: "git commit -m ok", exitCode: 0 }] : undefined,
+        ...(s === 6 ? { commands: [{ cmd: "git commit -m ok", exitCode: 0 }] } : {}),
       });
       const r = await hSteps.emit(
         "context_with_system",
@@ -2893,8 +2920,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
   test("20. Panoramic audit (graft/projection/turn_end): preserves turn_end redaction drafts, enforces source-path range redaction, and budgets payload under target view", async () => {
     const h = createHarness();
-    const callTool = (name: string, params: Record<string, unknown>, ctx: any) =>
-      h.tools.get(name)!.execute(`tc-${name}`, params, undefined, undefined, ctx);
 
     // A. Same-turn context_edit(null) hiding an exposed graft ref cancels graft so host keeps redaction
     const smTurn = createFakeSession("sess-p2-turn");
@@ -3240,7 +3265,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const sm = createFakeSession("sess-repeat-graft");
     const setup = sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
     const oldUser = sm.append({ type: "message", message: { role: "user", content: "turn 1 standing rule" } } as any);
-    const oldAsst = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "noted" }] } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "noted" }] } } as any);
     const curUser = sm.append({ type: "message", message: { role: "user", content: "turn 2 read 10 files" } } as any);
     sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "batch 1 done" }] } } as any);
 
@@ -3385,7 +3410,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
   });
 
   test("25. End-to-end barrier continuation with pi-codemode: mid-cell clean scope, post-barrier output/effects/pages commit, error isolation, preserveVm opt-in, and failed-barrier abort", async () => {
-    const { createPiCodemodeExtension } = await import("../../pi-codemode/src/index.js");
+    const { createPiCodemodeExtension } = await loadSiblingPiCodemode();
     const dir = mkdtempSync(join(tmpdir(), "acm-barrier-e2e-"));
     const sm = createFakeSession("sess-barrier-e2e");
     const tools = new Map<string, any>();
@@ -3454,7 +3479,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
             type: "turn_end",
             messageEntryId: asst.id,
             toolResultEntryIds: [tr.id],
-            toolResults: [tr.message],
+            toolResults: tr.type === "message" ? [tr.message] : [],
             outcome: "completed",
           },
           makeCtx(),
@@ -3630,7 +3655,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
             type: "turn_end",
             messageEntryId: asstA18.id,
             toolResultEntryIds: [trA18.id],
-            toolResults: [trA18.message],
+            toolResults: trA18.type === "message" ? [trA18.message] : [],
             entries: [
               { type: "context_edit", targetId: asstA18.id, replacement: null },
               { type: "context_edit", targetId: trA18.id, replacement: null },
@@ -3655,7 +3680,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const ctx = { sessionManager: sm };
 
     const u1 = sm.appendMessage({ role: "user", content: "Original draft prompt for CSS HMR diagnostics", timestamp: 1 });
-    const a1 = sm.appendMessage({
+    sm.appendMessage({
       role: "assistant",
       content: [{ type: "text", text: "Draft outline v1" }],
       api: "openai-responses",
@@ -3776,10 +3801,19 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const pi = createHarness();
     const ctx = { sessionManager: sm };
 
+    const asstBase = {
+      api: "openai-responses" as const,
+      provider: "test",
+      model: "test",
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop" as const,
+    };
+
     // Earlier turn with a real historical hit
     const u1 = sm.appendMessage({ role: "user", content: "Old mention of SELF_MATCH_NEEDLE_77", timestamp: 1 });
     sm.appendMessage({
       role: "assistant",
+      ...asstBase,
       content: [{ type: "text", text: "Acknowledged SELF_MATCH_NEEDLE_77" }],
       timestamp: 2,
     });
@@ -3788,6 +3822,8 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const directCallId = "tc-direct-search";
     const aDirect = sm.appendMessage({
       role: "assistant",
+      ...asstBase,
+      stopReason: "toolUse",
       content: [
         { type: "text", text: "Searching for SELF_MATCH_NEEDLE_77 in earlier turns" },
         { type: "toolCall", id: directCallId, name: "acm_search", arguments: { query: "SELF_MATCH_NEEDLE_77" } },
@@ -3812,11 +3848,14 @@ describe("pi-context (ACM time-tree primitives)", () => {
       toolCallId: directCallId,
       toolName: "acm_search",
       content: [{ type: "text", text: "ok" }],
+      isError: false,
       timestamp: 4,
     });
     const outerCmId = "tc-cm-outer";
     const aCm = sm.appendMessage({
       role: "assistant",
+      ...asstBase,
+      stopReason: "toolUse",
       content: [
         {
           type: "toolCall",
@@ -3886,5 +3925,101 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const idx2 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
     const handed2 = collectDepartedPageIds(idx2, sm.getBranch(), null);
     expect(handed2).toEqual(["p2", "p3"]);
+  });
+
+  test("29. createBranchIndexView reuses shared base maps and matches full buildSessionIndex edits per branch", () => {
+    const sm = createFakeSession("sess-branch-view");
+    const root = sm.append({ type: "message", message: { role: "user", content: "shared root" } } as any);
+    const aMsg = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "branch A secret" }] } } as any);
+    sm.appendContextEdit(aMsg.id, null);
+    const aTip = sm.append({ type: "message", message: { role: "user", content: "branch A tip" } } as any);
+
+    // Fork branch B from root: branch B does not carry branch A's context_edit,
+    // while off-branch archive A still retains session-level redaction.
+    sm.leafId = root.id;
+    const bMsg = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "branch B body" }] } } as any);
+    sm.appendContextEdit(bMsg.id, { content: "archived-b-replaced" });
+    const bTip = sm.append({ type: "message", message: { role: "user", content: "branch B tip" } } as any);
+
+    const base = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch(bTip.id));
+    const pathA = sm.getBranch(aTip.id);
+    const viewA = createBranchIndexView(base, pathA);
+    const fullA = buildSessionIndex(sm.getEntries(), sm.getSessionId(), pathA);
+
+    // Shared maps must be identical object references (no O(N) rebuild)
+    expect(viewA.byId).toBe(base.byId);
+    expect(viewA.lineById).toBe(base.lineById);
+    expect(viewA.idByLine).toBe(base.idByLine);
+    expect(viewA.childrenByParent).toBe(base.childrenByParent);
+    expect(viewA.globalEdits).toBe(base.globalEdits);
+
+    // Per-branch hiddenIds & replacements must match full buildSessionIndex exactly
+    expect([...viewA.hiddenIds].sort()).toEqual([...fullA.hiddenIds].sort());
+    expect([...viewA.replacements.entries()]).toEqual([...fullA.replacements.entries()]);
+    expect(viewA.hiddenIds.has(aMsg.id)).toBe(true);
+    expect(viewA.replacements.get(bMsg.id)).toBe("archived-b-replaced");
+  });
+
+  test("30. acm_search rejects overly long regexes and nested quantifiers while allowing safe regex patterns", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-regex-guard");
+    sm.append({ type: "message", message: { role: "user", content: "token ARCHIVED_NEEDLE_42 foo bar" } } as any);
+    const searchTool = h.tools.get("acm_search")!;
+    const ctx = { sessionManager: sm };
+
+    // Over-length regex (> 500 chars) is rejected
+    const tooLong = await searchTool.execute("r1", { query: "a".repeat(501), regex: true }, undefined, undefined, ctx);
+    expect(tooLong.isError).toBe(true);
+    expect(tooLong.content[0].text).toMatch(/exceeds maximum of 500/);
+
+    // Direct, indirect, lazy, and braced nested quantifiers are rejected
+    for (const bad of ["(a+)+", "((a*))+", "(\\w+){2,}", "(?:a+?)+", ".*.*.*"]) {
+      const res = await searchTool.execute("r-bad", { query: bad, regex: true }, undefined, undefined, ctx);
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toMatch(/backtracking|nested quantifier|wildcard/i);
+    }
+
+    // Safe regexes including char classes containing '+' and non-nested alternations still work
+    for (const good of ["ARCHIVED_NEEDLE_\\d+", "(foo|bar)+", "[a+]+", "token.*42"]) {
+      const res = await searchTool.execute("r-good", { query: good, regex: true }, undefined, undefined, ctx);
+      expect(res.isError).toBeUndefined();
+      const payload = JSON.parse(res.content[0].text);
+      expect(payload.count).toBe(1);
+    }
+  });
+
+  test("31. AcmGraftDetails emits generic structuredPageHandoff + explicit handedOffPageIds and ACM_CODEMODE_TOOL_ADAPTERS declares helpDescription", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-structured-handoff");
+    sm.append({ type: "message", message: { role: "user", content: "hello" } } as any);
+    const asst = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-g", name: "acm_graft", arguments: { to: "root", payload: "clean handoff" } }],
+      },
+    } as any);
+    const graftRes = await h.tools.get("acm_graft")!.execute(
+      "tc-g",
+      { to: "root", payload: "clean handoff" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(graftRes.isError).toBeUndefined();
+    await h.emit(
+      "turn_end",
+      { outcome: "completed", messageEntryId: asst.id, toolResults: [{ toolCallId: "tc-g", isError: false }] },
+      { sessionManager: sm },
+    );
+
+    const summaryEntry = sm.getEntries().find((e) => e.type === "branch_summary") as any;
+    expect(summaryEntry).toBeDefined();
+    expect(summaryEntry.details.structuredPageHandoff).toBe(true);
+    expect(summaryEntry.details.handedOffPageIds).toEqual([]);
+
+    const graftAdapter = ACM_CODEMODE_TOOL_ADAPTERS.find((a) => a.tool === "acm_graft") as { helpDescription?: string } | undefined;
+    expect(typeof graftAdapter?.helpDescription).toBe("string");
+    expect(graftAdapter!.helpDescription!.length).toBeGreaterThan(20);
   });
 });

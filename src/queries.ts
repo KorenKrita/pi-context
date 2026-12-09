@@ -1,0 +1,885 @@
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { Type, type Static } from "typebox";
+import {
+  cleanText,
+  createBranchIndexView,
+  entryRole,
+  estimateEntryTokens,
+  extractNodeEffects,
+  extractNodeImages,
+  extractNodePageIds,
+  extractNodeText,
+  formatLine,
+  getAssistantToolCallIds,
+  getPathToEntry,
+  isContentBearingEntry,
+  parseLineRef,
+  previewText,
+  resolveDurableRefLine,
+  sliceEffectiveBranch,
+  type NodeEffectSummary,
+  type SessionIndex,
+} from "./coords.js";
+import {
+  collectCarriedUserIdsInGraft,
+  resolveCarriedUserRef,
+  type AcmGraftDetails,
+} from "./graft.js";
+import { isExcludedBashExecution } from "./telemetry.js";
+export const TreeParams = Type.Object({});
+
+export const PathParams = Type.Object({
+  from: Type.Optional(Type.String({ description: 'Optional tip coordinate "L<n>" (defaults to active leaf).' })),
+  view: Type.Optional(
+    Type.Union([Type.Literal("nodes"), Type.Literal("turns")], {
+      description: 'View granularity: "nodes" (default per-entry walk) or "turns" (compact per-user-turn summary).',
+    }),
+  ),
+  role: Type.Optional(
+    Type.Union(
+      [
+        Type.Literal("all"),
+        Type.Literal("user"),
+        Type.Literal("assistant"),
+        Type.Literal("toolResult"),
+        Type.Literal("summary"),
+      ],
+      { description: 'Role filter for view="nodes" ("all", "user", "assistant", "toolResult", "summary").' },
+    ),
+  ),
+  offset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based item or turn offset (default 0)." })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Max items or turns to return (default 100)." })),
+  includeText: Type.Optional(Type.Boolean({ description: "Include full text instead of compact previews (default false)." })),
+});
+
+export const DEFAULT_READ_MAX_CHARS = 16_000;
+
+export const ReadParams = Type.Object({
+  ref: Type.String({ minLength: 2, description: 'Node coordinate "L<n>" in this session.' }),
+  offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line offset (default 1)." })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Max lines to return (default 200)." })),
+  charOffset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based char offset within the line-sliced text (default 0)." })),
+  maxChars: Type.Optional(
+    Type.Integer({ minimum: 0, description: "Max chars to return (default 16000; pass 0 for unlimited)." }),
+  ),
+});
+
+export const SearchParams = Type.Object({
+  query: Type.String({ minLength: 1, description: "Literal substring or regex pattern to search." }),
+  scope: Type.Optional(
+    Type.Union([Type.Literal("all"), Type.Literal("active"), Type.Literal("archive")], {
+      description: 'Search scope: "all" (default), "active", or "archive".',
+    }),
+  ),
+  role: Type.Optional(
+    Type.String({
+      description: 'Optional role filter ("all", "user", "assistant", "toolResult", "summary", "compaction", "bashExecution", or "custom:<type>").',
+    }),
+  ),
+  regex: Type.Optional(Type.Boolean({ description: "Treat query as regular expression (default false)." })),
+  ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default true)." })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max hits to return (default 30)." })),
+});
+
+export const TreeOutputSchema = Type.Object({
+  sessionId: Type.String(),
+  activeLeaf: Type.Union([Type.String(), Type.Null()]),
+  totalEntries: Type.Integer(),
+  branchCount: Type.Integer(),
+  branches: Type.Array(
+    Type.Object({
+      tip: Type.String(),
+      active: Type.Boolean(),
+      onActivePath: Type.Boolean(),
+      role: Type.String(),
+      lastContentRef: Type.Optional(Type.String()),
+      lastContentRole: Type.Optional(Type.String()),
+      forkFrom: Type.Union([Type.String(), Type.Null()]),
+      entries: Type.Integer(),
+      userTurns: Type.Integer(),
+      carriedUserTurns: Type.Optional(Type.Integer()),
+      estimatedTokens: Type.Integer(),
+      lastGraftTarget: Type.Optional(Type.String()),
+      lastGraftOrigin: Type.Optional(Type.String()),
+      preview: Type.String(),
+    }),
+  ),
+});
+
+export const PathOutputSchema = Type.Union([
+  Type.Object({
+    leaf: Type.Union([Type.String(), Type.Null()]),
+    total: Type.Integer(),
+    offset: Type.Integer(),
+    truncated: Type.Boolean(),
+    items: Type.Array(
+      Type.Object({
+        ref: Type.String(),
+        role: Type.String(),
+        tokens: Type.Integer(),
+        preview: Type.Optional(Type.String()),
+        text: Type.Optional(Type.String()),
+        images: Type.Optional(Type.Integer()),
+        effects: Type.Optional(Type.Any()),
+        pages: Type.Optional(Type.Array(Type.String())),
+        graft: Type.Optional(Type.Any()),
+      }),
+    ),
+  }),
+  Type.Object({
+    view: Type.Literal("turns"),
+    leaf: Type.Union([Type.String(), Type.Null()]),
+    total: Type.Integer(),
+    totalEntries: Type.Integer(),
+    totalTokens: Type.Integer(),
+    offset: Type.Integer(),
+    truncated: Type.Boolean(),
+    turns: Type.Array(
+      Type.Object({
+        turn: Type.Optional(Type.Integer()),
+        kind: Type.Union([Type.Literal("turn"), Type.Literal("summary"), Type.Literal("compaction"), Type.Literal("preamble")]),
+        startRef: Type.String(),
+        endRef: Type.String(),
+        entries: Type.Integer(),
+        tokens: Type.Integer(),
+        toolCalls: Type.Integer(),
+        preview: Type.Optional(Type.String()),
+        text: Type.Optional(Type.String()),
+        replyPreview: Type.Optional(Type.String()),
+        images: Type.Optional(Type.Integer()),
+        effects: Type.Optional(Type.Any()),
+        pages: Type.Optional(Type.Array(Type.String())),
+        graft: Type.Optional(Type.Any()),
+      }),
+    ),
+  }),
+]);
+
+export const ReadOutputSchema = Type.Object({
+  ref: Type.String(),
+  role: Type.String(),
+  totalLines: Type.Integer(),
+  offset: Type.Integer(),
+  returnedLines: Type.Integer(),
+  totalChars: Type.Integer(),
+  charOffset: Type.Integer(),
+  returnedChars: Type.Integer(),
+  truncated: Type.Boolean(),
+  imageCount: Type.Integer(),
+  effects: Type.Optional(Type.Any()),
+  pages: Type.Optional(Type.Array(Type.String())),
+  text: Type.String(),
+});
+
+export const SearchOutputSchema = Type.Object({
+  query: Type.String(),
+  scope: Type.String(),
+  count: Type.Integer(),
+  hits: Type.Array(
+    Type.Object({
+      ref: Type.String(),
+      role: Type.String(),
+      onActivePath: Type.Boolean(),
+      snippet: Type.String(),
+    }),
+  ),
+});
+
+function resolveGraftTargetDisplay(d: Partial<AcmGraftDetails>, index: SessionIndex): string | undefined {
+  if (typeof d.target !== "string") return undefined;
+  if (parseLineRef(d.target) === null) return d.target;
+  if (typeof d.targetId === "string" && !index.hiddenIds.has(d.targetId)) {
+    const line = index.lineById.get(d.targetId);
+    if (line !== undefined) return formatLine(line);
+  }
+  return undefined;
+}
+
+export function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEntry[], activeLeafId: string | null) {
+  const activeSet = new Set(activeBranch.map((e) => e.id));
+  const tips: SessionEntry[] = [];
+  for (const entry of index.entries) {
+    const kids = index.childrenByParent.get(entry.id);
+    if (!kids || kids.length === 0) tips.push(entry);
+  }
+
+  const branches = tips.map((tip) => {
+    const path = getPathToEntry(index.byId, tip.id);
+    const branchIndex = createBranchIndexView(index, path);
+    const effective = sliceEffectiveBranch(path);
+    let entriesCount = 0;
+    let tokens = 0;
+    const directUserIds = new Set<string>();
+    const carriedUserIds = new Set<string>();
+    let lastGraftOrigin: string | undefined;
+    let lastGraftTarget: string | undefined;
+    for (const e of path) {
+      if (branchIndex.hiddenIds.has(e.id)) continue;
+      if (e.type === "branch_summary") {
+        const d = e.details as Partial<AcmGraftDetails> | undefined;
+        if (d?.kind === "acm_graft") {
+          lastGraftTarget = resolveGraftTargetDisplay(d, branchIndex);
+          lastGraftOrigin = resolveDurableRefLine(d.origin, branchIndex) ?? undefined;
+        }
+      }
+    }
+    for (const e of effective) {
+      if (branchIndex.hiddenIds.has(e.id)) continue;
+      if (!isContentBearingEntry(e)) continue;
+      entriesCount++;
+      if (!isExcludedBashExecution(e)) {
+        tokens += estimateEntryTokens(e, branchIndex);
+      }
+      if (e.type === "message" && e.message.role === "user") {
+        directUserIds.add(e.id);
+      } else if (e.type === "branch_summary") {
+        collectCarriedUserIdsInGraft(branchIndex, e, carriedUserIds);
+      }
+    }
+    let carriedOnlyTurns = 0;
+    for (const id of carriedUserIds) {
+      if (!directUserIds.has(id)) carriedOnlyTurns++;
+    }
+    const turns = directUserIds.size + carriedOnlyTurns;
+    // Nearest fork ancestor on this branch (node with >1 child)
+    let forkRef: string | null = null;
+    for (let i = path.length - 2; i >= 0; i--) {
+      const p = path[i]!;
+      const kids = index.childrenByParent.get(p.id);
+      if (kids && kids.length > 1) {
+        forkRef = formatLine(index.lineById.get(p.id)!);
+        break;
+      }
+    }
+    const tipLine = index.lineById.get(tip.id)!;
+    const tipIsContent = !branchIndex.hiddenIds.has(tip.id) && isContentBearingEntry(tip);
+
+    let tipPreview = "";
+    let lastContentRef: string | undefined;
+    let lastContentRole: string | undefined;
+    if (branchIndex.hiddenIds.has(tip.id)) {
+      tipPreview = "[redacted]";
+    } else if (tipIsContent) {
+      tipPreview = previewText(extractNodeText(tip, branchIndex.replacements), 100);
+    } else {
+      const labelPrefix =
+        tip.type === "label" && typeof (tip as { label?: unknown }).label === "string" && (tip as { label: string }).label.trim()
+          ? `[label: ${(tip as { label: string }).label.trim()}] `
+          : "";
+      for (let i = effective.length - 1; i >= 0; i--) {
+        const cand = effective[i]!;
+        if (branchIndex.hiddenIds.has(cand.id)) continue;
+        if (!isContentBearingEntry(cand)) continue;
+        const candLine = index.lineById.get(cand.id);
+        if (candLine !== undefined) lastContentRef = formatLine(candLine);
+        lastContentRole = entryRole(cand);
+        tipPreview = previewText(`${labelPrefix}${extractNodeText(cand, branchIndex.replacements)}`, 100);
+        break;
+      }
+      if (!tipPreview && labelPrefix) {
+        tipPreview = labelPrefix.trim();
+      }
+    }
+
+    return {
+      tip: formatLine(tipLine),
+      active: tip.id === activeLeafId,
+      onActivePath: activeSet.has(tip.id),
+      role: entryRole(tip),
+      ...(lastContentRef ? { lastContentRef, lastContentRole } : {}),
+      forkFrom: forkRef,
+      entries: entriesCount,
+      userTurns: turns,
+      ...(carriedOnlyTurns > 0 ? { carriedUserTurns: carriedOnlyTurns } : {}),
+      estimatedTokens: tokens,
+      ...(lastGraftTarget ? { lastGraftTarget } : {}),
+      ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
+      preview: tipPreview,
+    };
+  });
+
+  const activeLeafLine = activeLeafId ? index.lineById.get(activeLeafId) : undefined;
+  return {
+    sessionId: index.sessionId,
+    activeLeaf: activeLeafLine ? formatLine(activeLeafLine) : null,
+    totalEntries: index.entries.length,
+    branchCount: branches.length,
+    branches,
+  };
+}
+
+export function buildPathPayload(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  params: Static<typeof PathParams>,
+) {
+  let rawPath: readonly SessionEntry[] = activeBranch;
+  if (params.from !== undefined) {
+    const fromLine = parseLineRef(params.from);
+    if (fromLine === null) {
+      return { error: `Invalid from coordinate ${JSON.stringify(params.from)}; expected "L<n>".` };
+    }
+    const fromId = index.idByLine.get(fromLine);
+    if (!fromId || index.hiddenIds.has(fromId)) {
+      return { error: `Node ${formatLine(fromLine)} not found or redacted.` };
+    }
+    rawPath = getPathToEntry(index.byId, fromId);
+  }
+
+  const targetPath = sliceEffectiveBranch(rawPath);
+  const leafEntry = rawPath.at(-1);
+  const includeText = params.includeText === true;
+  if (params.view === "turns") {
+    if (params.role && params.role !== "all") {
+      return { error: 'Parameter "role" is only supported with view="nodes" (omit role or use view="nodes").' };
+    }
+    return buildTurnsPathPayload(index, targetPath, leafEntry, params, includeText);
+  }
+
+  const roleFilter = params.role ?? "all";
+  const allItems: Array<Record<string, unknown>> = [];
+
+  for (const entry of targetPath) {
+    if (index.hiddenIds.has(entry.id)) continue;
+    if (!isContentBearingEntry(entry)) continue;
+
+    const role = entryRole(entry);
+    if (roleFilter !== "all") {
+      if (roleFilter === "summary") {
+        if (role !== "summary" && role !== "compaction") continue;
+      } else if (role !== roleFilter) {
+        continue;
+      }
+    }
+
+    const line = index.lineById.get(entry.id)!;
+    const rawText = cleanText(extractNodeText(entry, index.replacements));
+    const images = extractNodeImages(entry, index.replacements);
+    const effects = extractNodeEffects(entry);
+    const pages = extractNodePageIds(entry);
+    const item: Record<string, unknown> = {
+      ref: formatLine(line),
+      role,
+      tokens: isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index),
+      ...(includeText ? { text: rawText } : { preview: previewText(rawText, 180) }),
+      ...(images.length > 0 ? { images: images.length } : {}),
+      ...(effects ? { effects } : {}),
+      ...(pages.length > 0 ? { pages: pages.map((p) => `@${p}`) } : {}),
+    };
+
+    if (entry.type === "branch_summary") {
+      const d = entry.details as Partial<AcmGraftDetails> | undefined;
+      if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+        const resolvedTarget = resolveGraftTargetDisplay(d, index);
+        item.graft = {
+          ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
+          origin: resolveDurableRefLine(d.origin, index),
+          blocks: d.blocks.map((b) => {
+            if (b.kind === "verbatim") {
+              const resolved = resolveDurableRefLine(b.ref, index);
+              return {
+                ref: resolved ?? `${formatLine(b.ref.line)} (missing)`,
+                ...(resolved ? {} : { missing: true }),
+              };
+            }
+            if (b.kind === "verbatim_range") {
+              const startLine = resolveDurableRefLine(b.start, index) ?? `${formatLine(b.start.line)} (missing)`;
+              const endLine = resolveDurableRefLine(b.end, index) ?? `${formatLine(b.end.line)} (missing)`;
+              const missingCount = b.refs.filter((r) => !resolveDurableRefLine(r, index)).length;
+              return {
+                range: [startLine, endLine],
+                count: b.refs.length,
+                ...(missingCount > 0 ? { missingCount } : {}),
+              };
+            }
+            return {
+              text: b.text,
+              ...(b.refs?.length
+                ? {
+                    refs: b.refs.map(
+                      (r) => resolveDurableRefLine(r, index) ?? `${formatLine(r.line)} (missing)`,
+                    ),
+                  }
+                : {}),
+            };
+          }),
+        };
+      }
+    }
+    allItems.push(item);
+  }
+
+  const offset = params.offset ?? 0;
+  const limit = params.limit ?? 100;
+  const items = allItems.slice(offset, offset + limit);
+  const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
+  return {
+    leaf: leafLine ? formatLine(leafLine) : null,
+    total: allItems.length,
+    offset,
+    truncated: offset + items.length < allItems.length,
+    items,
+  };
+}
+
+function extractAssistantPlainText(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): string {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return "";
+  const raw = replacements?.has(entry.id)
+    ? replacements.get(entry.id)
+    : (entry.message as { content?: unknown }).content;
+  if (typeof raw === "string") return cleanText(raw).trim();
+  if (!Array.isArray(raw)) return "";
+  const parts: string[] = [];
+  for (const part of raw) {
+    if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
+      const text = (part as { text?: unknown }).text;
+      if (typeof text === "string" && text.trim()) parts.push(text);
+    }
+  }
+  return cleanText(parts.join("\n")).trim();
+}
+
+export function buildTurnsPathPayload(
+  index: SessionIndex,
+  targetPath: readonly SessionEntry[],
+  leafEntry: SessionEntry | undefined,
+  params: Static<typeof PathParams>,
+  includeText: boolean,
+) {
+  interface TurnAccumulator {
+    turn?: number;
+    kind: "turn" | "summary" | "compaction" | "preamble";
+    startRef: string;
+    endRef: string;
+    entries: number;
+    tokens: number;
+    toolCalls: number;
+    toolResults: number;
+    images: number;
+    preview: string;
+    text?: string;
+    replyPreview?: string;
+    writeKeys: Set<string>;
+    writes: NonNullable<NodeEffectSummary["writes"]>;
+    commands: NonNullable<NodeEffectSummary["commands"]>;
+    pages: Set<string>;
+    graft?: {
+      target?: string;
+      origin?: string | null;
+      blockCount: number;
+      carriedRefs?: string[];
+      carriedUserRef?: string;
+    };
+  }
+
+  const accs: TurnAccumulator[] = [];
+  let current: TurnAccumulator | null = null;
+  let turnCounter = 0;
+  let totalEntries = 0;
+  let totalTokens = 0;
+
+  for (const entry of targetPath) {
+    if (index.hiddenIds.has(entry.id)) continue;
+    if (!isContentBearingEntry(entry)) continue;
+
+    const line = index.lineById.get(entry.id)!;
+    const ref = formatLine(line);
+    const role = entryRole(entry);
+    const tok = isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index);
+    totalEntries++;
+    totalTokens += tok;
+
+    if (role === "user" || role === "summary" || role === "compaction" || current === null) {
+      const rawText = cleanText(extractNodeText(entry, index.replacements));
+      const kind: TurnAccumulator["kind"] =
+        role === "user"
+          ? "turn"
+          : role === "summary"
+            ? "summary"
+            : role === "compaction"
+              ? "compaction"
+              : "preamble";
+      let graftMeta: TurnAccumulator["graft"];
+      if (entry.type === "branch_summary") {
+        const d = entry.details as Partial<AcmGraftDetails> | undefined;
+        if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+          const resolvedTarget = resolveGraftTargetDisplay(d, index);
+          const carriedRefs: string[] = [];
+          const seenCarried = new Set<string>();
+          const pushCarried = (label: string) => {
+            if (!seenCarried.has(label)) {
+              seenCarried.add(label);
+              carriedRefs.push(label);
+            }
+          };
+          for (const b of d.blocks) {
+            if (b.kind === "verbatim") {
+              const r = resolveDurableRefLine(b.ref, index);
+              if (r) pushCarried(r);
+            } else if (b.kind === "verbatim_range") {
+              const resolved = b.refs
+                .map((r) => resolveDurableRefLine(r, index))
+                .filter((r): r is string => r !== null);
+              if (resolved.length === 1) pushCarried(resolved[0]!);
+              else if (resolved.length > 1) pushCarried(`${resolved[0]}..${resolved[resolved.length - 1]}`);
+            }
+          }
+          const carriedUserRef = resolveCarriedUserRef(index, entry);
+          graftMeta = {
+            ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
+            origin: resolveDurableRefLine(d.origin, index),
+            blockCount: d.blocks.length,
+            ...(carriedRefs.length > 0 ? { carriedRefs } : {}),
+            ...(carriedUserRef ? { carriedUserRef } : {}),
+          };
+        }
+      }
+      current = {
+        ...(kind === "turn" ? { turn: ++turnCounter } : {}),
+        kind,
+        startRef: ref,
+        endRef: ref,
+        entries: 0,
+        tokens: 0,
+        toolCalls: 0,
+        toolResults: 0,
+        images: 0,
+        preview: previewText(rawText, 180),
+        ...(includeText ? { text: rawText } : {}),
+        writeKeys: new Set<string>(),
+        writes: [],
+        commands: [],
+        pages: new Set<string>(),
+        ...(graftMeta ? { graft: graftMeta } : {}),
+      };
+      accs.push(current);
+    } else {
+      current.endRef = ref;
+    }
+
+    current.entries++;
+    current.tokens += tok;
+    current.images += extractNodeImages(entry, index.replacements).length;
+
+    if (entry.type === "message" && entry.message.role === "assistant") {
+      current.toolCalls += getAssistantToolCallIds(entry, index.replacements).length;
+      const reply = extractAssistantPlainText(entry, index.replacements);
+      if (reply) current.replyPreview = previewText(reply, 140);
+    } else if (role === "bashExecution") {
+      current.toolCalls += 1;
+    } else if (role === "toolResult") {
+      current.toolResults += 1;
+    }
+
+    const effects = extractNodeEffects(entry);
+    if (effects?.writes) {
+      for (const w of effects.writes) {
+        const key = `${w.op ?? ""}\0${w.path}`;
+        if (!current.writeKeys.has(key)) {
+          current.writeKeys.add(key);
+          current.writes.push(w);
+        }
+      }
+    }
+    if (effects?.commands) {
+      for (const c of effects.commands) current.commands.push(c);
+    }
+    for (const pid of extractNodePageIds(entry)) {
+      current.pages.add(`@${pid}`);
+    }
+  }
+
+  const allTurns: Array<Record<string, unknown>> = accs.map((a) => {
+    const effects: NodeEffectSummary | undefined =
+      a.writes.length > 0 || a.commands.length > 0
+        ? {
+            ...(a.writes.length > 0 ? { writes: a.writes } : {}),
+            ...(a.commands.length > 0 ? { commands: a.commands } : {}),
+          }
+        : undefined;
+    return {
+      ...(a.turn !== undefined ? { turn: a.turn } : {}),
+      kind: a.kind,
+      startRef: a.startRef,
+      endRef: a.endRef,
+      entries: a.entries,
+      tokens: a.tokens,
+      toolCalls: a.toolCalls > 0 ? a.toolCalls : a.toolResults,
+      ...(includeText ? { text: a.text } : { preview: a.preview }),
+      ...(a.replyPreview ? { replyPreview: a.replyPreview } : {}),
+      ...(a.images > 0 ? { images: a.images } : {}),
+      ...(effects ? { effects } : {}),
+      ...(a.pages.size > 0 ? { pages: [...a.pages] } : {}),
+      ...(a.graft ? { graft: a.graft } : {}),
+    };
+  });
+
+  const offset = params.offset ?? 0;
+  const limit = params.limit ?? 100;
+  const turns = allTurns.slice(offset, offset + limit);
+  const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
+  return {
+    view: "turns" as const,
+    leaf: leafLine ? formatLine(leafLine) : null,
+    total: allTurns.length,
+    totalEntries,
+    totalTokens,
+    offset,
+    truncated: offset + turns.length < allTurns.length,
+    turns,
+  };
+}
+
+export function buildReadPayload(index: SessionIndex, params: Static<typeof ReadParams>) {
+  const line = parseLineRef(params.ref);
+  if (line === null) {
+    return { error: `Invalid ref ${JSON.stringify(params.ref)}; expected "L<n>".` };
+  }
+  const entryId = index.idByLine.get(line);
+  if (!entryId || index.hiddenIds.has(entryId)) {
+    return { error: `Node ${formatLine(line)} not found or redacted.` };
+  }
+  const entry = index.byId.get(entryId)!;
+  const fullText = cleanText(extractNodeText(entry, index.replacements));
+  const allLines = fullText.split("\n");
+  const offset = params.offset ?? 1;
+  const limit = params.limit ?? 200;
+  const startIdx = Math.max(0, offset - 1);
+  const sliced = allLines.slice(startIdx, startIdx + limit);
+  const lineSlicedText = sliced.join("\n");
+  const lineTruncated = startIdx + sliced.length < allLines.length;
+
+  const charOffset = params.charOffset ?? 0;
+  const maxChars = params.maxChars ?? DEFAULT_READ_MAX_CHARS;
+  const totalChars = lineSlicedText.length;
+  const text =
+    maxChars > 0
+      ? lineSlicedText.slice(charOffset, charOffset + maxChars)
+      : lineSlicedText.slice(charOffset);
+  const charTruncated = charOffset + text.length < totalChars;
+
+  const images = offset === 1 && charOffset === 0 ? extractNodeImages(entry, index.replacements) : [];
+  const effects = extractNodeEffects(entry);
+  const pages = extractNodePageIds(entry);
+
+  return {
+    data: {
+      ref: formatLine(line),
+      role: entryRole(entry),
+      totalLines: allLines.length,
+      offset,
+      returnedLines: sliced.length,
+      totalChars,
+      charOffset,
+      returnedChars: text.length,
+      truncated: lineTruncated || charTruncated,
+      imageCount: images.length,
+      ...(effects ? { effects } : {}),
+      ...(pages.length > 0 ? { pages: pages.map((p) => `@${p}`) } : {}),
+      text,
+    },
+    images,
+  };
+}
+
+export const MAX_SEARCH_REGEX_LENGTH = 500;
+
+/**
+ * Inspects a search regex pattern for length limits and catastrophic-backtracking
+ * constructs (nested quantifiers or excessive unbounded wildcard runs).
+ * Returns an error message when rejected, or null when safe to compile.
+ */
+export function validateSearchRegex(pattern: string): string | null {
+  if (pattern.length > MAX_SEARCH_REGEX_LENGTH) {
+    return `Invalid regex: pattern length (${pattern.length}) exceeds maximum of ${MAX_SEARCH_REGEX_LENGTH} characters.`;
+  }
+
+  interface GroupFrame {
+    hasQuantifier: boolean;
+  }
+
+  const stack: GroupFrame[] = [];
+  let inCharClass = false;
+  let lastAtomWasGroup = false;
+  let lastClosedGroupHadQuantifier = false;
+  let lastAtomWasUnescapedDot = false;
+  let unboundedWildcardRuns = 0;
+
+  const readQuantifierAt = (idx: number): { end: number; repeated: boolean; unbounded: boolean } | null => {
+    const ch = pattern[idx];
+    if (ch === "+" || ch === "*") {
+      const next = pattern[idx + 1] === "?" ? idx + 2 : idx + 1;
+      return { end: next, repeated: true, unbounded: true };
+    }
+    if (ch === "?") {
+      const next = pattern[idx + 1] === "?" ? idx + 2 : idx + 1;
+      return { end: next, repeated: false, unbounded: false };
+    }
+    if (ch === "{") {
+      const m = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(idx));
+      if (m) {
+        const min = Number(m[1]);
+        const hasComma = m[2] !== undefined;
+        const max = m[3] ? Number(m[3]) : undefined;
+        const after = idx + m[0].length + (pattern[idx + m[0].length] === "?" ? 1 : 0);
+        const repeated = hasComma ? max === undefined || max > 1 : min > 1;
+        const unbounded = hasComma && max === undefined;
+        return { end: after, repeated, unbounded };
+      }
+    }
+    return null;
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i++; // skip escaped character
+      lastAtomWasGroup = false;
+      lastClosedGroupHadQuantifier = false;
+      lastAtomWasUnescapedDot = false;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") {
+        inCharClass = false;
+        lastAtomWasGroup = false;
+        lastClosedGroupHadQuantifier = false;
+        lastAtomWasUnescapedDot = false;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      lastAtomWasGroup = false;
+      lastClosedGroupHadQuantifier = false;
+      lastAtomWasUnescapedDot = false;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasQuantifier: false });
+      // Skip non-capturing / lookaround / named-group headers without treating "?" as a quantifier
+      if (pattern[i + 1] === "?") {
+        const rest = pattern.slice(i + 2);
+        if (rest.startsWith("<=") || rest.startsWith("<!")) {
+          i += 3;
+        } else if (rest.startsWith(":") || rest.startsWith("=") || rest.startsWith("!")) {
+          i += 2;
+        } else if (rest.startsWith("<")) {
+          const closeAngle = pattern.indexOf(">", i + 3);
+          if (closeAngle > 0) i = closeAngle;
+        }
+      }
+      lastAtomWasGroup = false;
+      lastClosedGroupHadQuantifier = false;
+      lastAtomWasUnescapedDot = false;
+      continue;
+    }
+    if (ch === ")") {
+      const frame = stack.pop();
+      lastAtomWasGroup = true;
+      lastClosedGroupHadQuantifier = Boolean(frame?.hasQuantifier);
+      lastAtomWasUnescapedDot = false;
+      if (frame?.hasQuantifier && stack.length > 0) {
+        stack[stack.length - 1]!.hasQuantifier = true;
+      }
+      continue;
+    }
+
+    const q = readQuantifierAt(i);
+    if (q) {
+      if (q.repeated) {
+        if (lastAtomWasGroup && lastClosedGroupHadQuantifier) {
+          return "Invalid regex: nested quantifier detected (potential catastrophic backtracking).";
+        }
+        if (stack.length > 0) {
+          stack[stack.length - 1]!.hasQuantifier = true;
+        }
+      }
+      if (q.unbounded && lastAtomWasUnescapedDot) {
+        unboundedWildcardRuns++;
+        if (unboundedWildcardRuns >= 3) {
+          return "Invalid regex: too many unbounded wildcard quantifiers (potential catastrophic backtracking).";
+        }
+      }
+      lastAtomWasGroup = false;
+      lastClosedGroupHadQuantifier = false;
+      lastAtomWasUnescapedDot = false;
+      i = q.end - 1;
+      continue;
+    }
+
+    lastAtomWasGroup = false;
+    lastClosedGroupHadQuantifier = false;
+    lastAtomWasUnescapedDot = ch === ".";
+  }
+
+  return null;
+}
+
+export function buildSearchPayload(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  params: Static<typeof SearchParams>,
+  excludeEntryId?: string,
+) {
+  const scope = params.scope ?? "all";
+  const ignoreCase = params.ignoreCase !== false;
+  const limit = params.limit ?? 30;
+  const activeSet = new Set(activeBranch.map((e) => e.id));
+
+  let matcher: (text: string) => number;
+  if (params.regex) {
+    const regexErr = validateSearchRegex(params.query);
+    if (regexErr) {
+      return { error: regexErr };
+    }
+    let re: RegExp;
+    try {
+      re = new RegExp(params.query, ignoreCase ? "i" : "");
+    } catch (err) {
+      return { error: `Invalid regex: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    matcher = (text) => text.search(re);
+  } else {
+    const needle = ignoreCase ? params.query.toLowerCase() : params.query;
+    matcher = (text) => (ignoreCase ? text.toLowerCase() : text).indexOf(needle);
+  }
+
+  const hits: Array<Record<string, unknown>> = [];
+  for (let i = index.entries.length - 1; i >= 0; i--) {
+    const entry = index.entries[i]!;
+    if (excludeEntryId && entry.id === excludeEntryId) continue;
+    if (index.hiddenIds.has(entry.id)) continue;
+    if (!isContentBearingEntry(entry)) continue;
+
+    const onActive = activeSet.has(entry.id);
+    if (scope === "active" && !onActive) continue;
+    if (scope === "archive" && onActive) continue;
+
+    const role = entryRole(entry);
+    if (params.role && params.role !== "all") {
+      if (params.role === "summary") {
+        if (role !== "summary" && role !== "compaction") continue;
+      } else if (role !== params.role) {
+        continue;
+      }
+    }
+
+    const text = cleanText(extractNodeText(entry, index.replacements));
+    const idx = matcher(text);
+    if (idx < 0) continue;
+
+    const start = Math.max(0, idx - 60);
+    const end = Math.min(text.length, idx + Math.max(params.query.length, 40) + 100);
+    const excerpt = `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
+    hits.push({
+      ref: formatLine(index.lineById.get(entry.id)!),
+      role,
+      onActivePath: onActive,
+      snippet: excerpt,
+    });
+    if (hits.length >= limit) break;
+  }
+
+  return { query: params.query, scope, count: hits.length, hits };
+}

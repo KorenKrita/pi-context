@@ -4,34 +4,17 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { Type, type Static } from "typebox";
 import {
   buildSessionIndex,
-  cleanText,
-  entryRole,
-  estimateEntryTokens,
-  extractNodeEffects,
-  extractNodeImages,
-  extractNodePageIds,
-  extractNodeText,
   findContainingAssistantBatch,
   findNearestSafeEntry,
-  formatLine,
-  getAssistantToolCallIds,
   getPathToEntry,
-  isContentBearingEntry,
   makeDurableRef,
-  parseLineRef,
-  previewText,
-  resolveDurableRefLine,
-  sliceEffectiveBranch,
-  type NodeEffectSummary,
   type SessionIndex,
 } from "./coords.js";
 import {
-  collectCarriedUserIdsInGraft,
   collectDepartedPageIds,
   formatPlainGraftSummary,
   prepareGraft,
   projectAcmContext,
-  resolveCarriedUserRef,
   type AcmGraftDetails,
   type GraftBlock,
   type PreparedGraft,
@@ -39,10 +22,23 @@ import {
 } from "./graft.js";
 import { ACM_DAO_GUIDANCE } from "./guidance.js";
 import {
+  buildPathPayload,
+  buildReadPayload,
+  buildSearchPayload,
+  buildTreePayload,
+  PathOutputSchema,
+  PathParams,
+  ReadOutputSchema,
+  ReadParams,
+  SearchOutputSchema,
+  SearchParams,
+  TreeOutputSchema,
+  TreeParams,
+} from "./queries.js";
+import {
   buildTurnViewport,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewport,
-  isExcludedBashExecution,
   type MidTurnBaseline,
   type StagedMidTurnView,
   type TelemetryConfig,
@@ -51,6 +47,7 @@ import {
 export { ACM_CODEMODE_TOOL_ADAPTERS, ACM_CORE_MARKER, ACM_DAO_GUIDANCE } from "./guidance.js";
 export {
   buildSessionIndex,
+  createBranchIndexView,
   formatLine,
   isSafeGraftTarget,
   parseLineRef,
@@ -109,62 +106,6 @@ interface PostBarrierPayload {
   errorKind?: unknown;
   errorCode?: unknown;
 }
-
-const TreeParams = Type.Object({});
-
-const PathParams = Type.Object({
-  from: Type.Optional(Type.String({ description: 'Optional tip coordinate "L<n>" (defaults to active leaf).' })),
-  view: Type.Optional(
-    Type.Union([Type.Literal("nodes"), Type.Literal("turns")], {
-      description: 'View granularity: "nodes" (default per-entry walk) or "turns" (compact per-user-turn summary).',
-    }),
-  ),
-  role: Type.Optional(
-    Type.Union(
-      [
-        Type.Literal("all"),
-        Type.Literal("user"),
-        Type.Literal("assistant"),
-        Type.Literal("toolResult"),
-        Type.Literal("summary"),
-      ],
-      { description: 'Role filter for view="nodes" ("all", "user", "assistant", "toolResult", "summary").' },
-    ),
-  ),
-  offset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based item or turn offset (default 0)." })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Max items or turns to return (default 100)." })),
-  includeText: Type.Optional(Type.Boolean({ description: "Include full text instead of compact previews (default false)." })),
-});
-
-const DEFAULT_READ_MAX_CHARS = 16_000;
-
-const ReadParams = Type.Object({
-  ref: Type.String({ minLength: 2, description: 'Node coordinate "L<n>" in this session.' }),
-  offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line offset (default 1)." })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Max lines to return (default 200)." })),
-  charOffset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based char offset within the line-sliced text (default 0)." })),
-  maxChars: Type.Optional(
-    Type.Integer({ minimum: 0, description: "Max chars to return (default 16000; pass 0 for unlimited)." }),
-  ),
-});
-
-const SearchParams = Type.Object({
-  query: Type.String({ minLength: 1, description: "Literal substring or regex pattern to search." }),
-  scope: Type.Optional(
-    Type.Union([Type.Literal("all"), Type.Literal("active"), Type.Literal("archive")], {
-      description: 'Search scope: "all" (default), "active", or "archive".',
-    }),
-  ),
-  role: Type.Optional(
-    Type.String({
-      description: 'Optional role filter ("all", "user", "assistant", "toolResult", "summary", "compaction", "bashExecution", or "custom:<type>").',
-    }),
-  ),
-  regex: Type.Optional(Type.Boolean({ description: "Treat query as regular expression (default false)." })),
-  ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default true)." })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max hits to return (default 30)." })),
-});
-
 const GraftBlockSchema = Type.Union([
   Type.Object({
     ref: Type.String({
@@ -218,670 +159,6 @@ const GraftParams = Type.Object({
   ),
 });
 
-const TreeOutputSchema = Type.Object({
-  sessionId: Type.String(),
-  activeLeaf: Type.Union([Type.String(), Type.Null()]),
-  totalEntries: Type.Integer(),
-  branchCount: Type.Integer(),
-  branches: Type.Array(
-    Type.Object({
-      tip: Type.String(),
-      active: Type.Boolean(),
-      onActivePath: Type.Boolean(),
-      role: Type.String(),
-      lastContentRef: Type.Optional(Type.String()),
-      lastContentRole: Type.Optional(Type.String()),
-      forkFrom: Type.Union([Type.String(), Type.Null()]),
-      entries: Type.Integer(),
-      userTurns: Type.Integer(),
-      carriedUserTurns: Type.Optional(Type.Integer()),
-      estimatedTokens: Type.Integer(),
-      lastGraftTarget: Type.Optional(Type.String()),
-      lastGraftOrigin: Type.Optional(Type.String()),
-      preview: Type.String(),
-    }),
-  ),
-});
-
-const PathOutputSchema = Type.Union([
-  Type.Object({
-    leaf: Type.Union([Type.String(), Type.Null()]),
-    total: Type.Integer(),
-    offset: Type.Integer(),
-    truncated: Type.Boolean(),
-    items: Type.Array(
-      Type.Object({
-        ref: Type.String(),
-        role: Type.String(),
-        tokens: Type.Integer(),
-        preview: Type.Optional(Type.String()),
-        text: Type.Optional(Type.String()),
-        images: Type.Optional(Type.Integer()),
-        effects: Type.Optional(Type.Any()),
-        pages: Type.Optional(Type.Array(Type.String())),
-        graft: Type.Optional(Type.Any()),
-      }),
-    ),
-  }),
-  Type.Object({
-    view: Type.Literal("turns"),
-    leaf: Type.Union([Type.String(), Type.Null()]),
-    total: Type.Integer(),
-    totalEntries: Type.Integer(),
-    totalTokens: Type.Integer(),
-    offset: Type.Integer(),
-    truncated: Type.Boolean(),
-    turns: Type.Array(
-      Type.Object({
-        turn: Type.Optional(Type.Integer()),
-        kind: Type.Union([Type.Literal("turn"), Type.Literal("summary"), Type.Literal("compaction"), Type.Literal("preamble")]),
-        startRef: Type.String(),
-        endRef: Type.String(),
-        entries: Type.Integer(),
-        tokens: Type.Integer(),
-        toolCalls: Type.Integer(),
-        preview: Type.Optional(Type.String()),
-        text: Type.Optional(Type.String()),
-        replyPreview: Type.Optional(Type.String()),
-        images: Type.Optional(Type.Integer()),
-        effects: Type.Optional(Type.Any()),
-        pages: Type.Optional(Type.Array(Type.String())),
-        graft: Type.Optional(Type.Any()),
-      }),
-    ),
-  }),
-]);
-
-const ReadOutputSchema = Type.Object({
-  ref: Type.String(),
-  role: Type.String(),
-  totalLines: Type.Integer(),
-  offset: Type.Integer(),
-  returnedLines: Type.Integer(),
-  totalChars: Type.Integer(),
-  charOffset: Type.Integer(),
-  returnedChars: Type.Integer(),
-  truncated: Type.Boolean(),
-  imageCount: Type.Integer(),
-  effects: Type.Optional(Type.Any()),
-  pages: Type.Optional(Type.Array(Type.String())),
-  text: Type.String(),
-});
-
-const SearchOutputSchema = Type.Object({
-  query: Type.String(),
-  scope: Type.String(),
-  count: Type.Integer(),
-  hits: Type.Array(
-    Type.Object({
-      ref: Type.String(),
-      role: Type.String(),
-      onActivePath: Type.Boolean(),
-      snippet: Type.String(),
-    }),
-  ),
-});
-
-function resolveGraftTargetDisplay(d: Partial<AcmGraftDetails>, index: SessionIndex): string | undefined {
-  if (typeof d.target !== "string") return undefined;
-  if (parseLineRef(d.target) === null) return d.target;
-  if (typeof d.targetId === "string" && !index.hiddenIds.has(d.targetId)) {
-    const line = index.lineById.get(d.targetId);
-    if (line !== undefined) return formatLine(line);
-  }
-  return undefined;
-}
-
-function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEntry[], activeLeafId: string | null) {
-  const activeSet = new Set(activeBranch.map((e) => e.id));
-  const tips: SessionEntry[] = [];
-  for (const entry of index.entries) {
-    const kids = index.childrenByParent.get(entry.id);
-    if (!kids || kids.length === 0) tips.push(entry);
-  }
-
-  const branches = tips.map((tip) => {
-    const path = getPathToEntry(index.byId, tip.id);
-    const branchIndex = buildSessionIndex(index.entries, index.sessionId, path);
-    const effective = sliceEffectiveBranch(path);
-    let entriesCount = 0;
-    let tokens = 0;
-    const directUserIds = new Set<string>();
-    const carriedUserIds = new Set<string>();
-    let lastGraftOrigin: string | undefined;
-    let lastGraftTarget: string | undefined;
-    for (const e of path) {
-      if (branchIndex.hiddenIds.has(e.id)) continue;
-      if (e.type === "branch_summary") {
-        const d = e.details as Partial<AcmGraftDetails> | undefined;
-        if (d?.kind === "acm_graft") {
-          lastGraftTarget = resolveGraftTargetDisplay(d, branchIndex);
-          lastGraftOrigin = resolveDurableRefLine(d.origin, branchIndex) ?? undefined;
-        }
-      }
-    }
-    for (const e of effective) {
-      if (branchIndex.hiddenIds.has(e.id)) continue;
-      if (!isContentBearingEntry(e)) continue;
-      entriesCount++;
-      if (!isExcludedBashExecution(e)) {
-        tokens += estimateEntryTokens(e, branchIndex);
-      }
-      if (e.type === "message" && e.message.role === "user") {
-        directUserIds.add(e.id);
-      } else if (e.type === "branch_summary") {
-        collectCarriedUserIdsInGraft(branchIndex, e, carriedUserIds);
-      }
-    }
-    let carriedOnlyTurns = 0;
-    for (const id of carriedUserIds) {
-      if (!directUserIds.has(id)) carriedOnlyTurns++;
-    }
-    const turns = directUserIds.size + carriedOnlyTurns;
-    // Nearest fork ancestor on this branch (node with >1 child)
-    let forkRef: string | null = null;
-    for (let i = path.length - 2; i >= 0; i--) {
-      const p = path[i]!;
-      const kids = index.childrenByParent.get(p.id);
-      if (kids && kids.length > 1) {
-        forkRef = formatLine(index.lineById.get(p.id)!);
-        break;
-      }
-    }
-    const tipLine = index.lineById.get(tip.id)!;
-    const tipIsContent = !branchIndex.hiddenIds.has(tip.id) && isContentBearingEntry(tip);
-
-    let tipPreview = "";
-    let lastContentRef: string | undefined;
-    let lastContentRole: string | undefined;
-    if (branchIndex.hiddenIds.has(tip.id)) {
-      tipPreview = "[redacted]";
-    } else if (tipIsContent) {
-      tipPreview = previewText(extractNodeText(tip, branchIndex.replacements), 100);
-    } else {
-      const labelPrefix =
-        tip.type === "label" && typeof (tip as { label?: unknown }).label === "string" && (tip as { label: string }).label.trim()
-          ? `[label: ${(tip as { label: string }).label.trim()}] `
-          : "";
-      for (let i = effective.length - 1; i >= 0; i--) {
-        const cand = effective[i]!;
-        if (branchIndex.hiddenIds.has(cand.id)) continue;
-        if (!isContentBearingEntry(cand)) continue;
-        const candLine = index.lineById.get(cand.id);
-        if (candLine !== undefined) lastContentRef = formatLine(candLine);
-        lastContentRole = entryRole(cand);
-        tipPreview = previewText(`${labelPrefix}${extractNodeText(cand, branchIndex.replacements)}`, 100);
-        break;
-      }
-      if (!tipPreview && labelPrefix) {
-        tipPreview = labelPrefix.trim();
-      }
-    }
-
-    return {
-      tip: formatLine(tipLine),
-      active: tip.id === activeLeafId,
-      onActivePath: activeSet.has(tip.id),
-      role: entryRole(tip),
-      ...(lastContentRef ? { lastContentRef, lastContentRole } : {}),
-      forkFrom: forkRef,
-      entries: entriesCount,
-      userTurns: turns,
-      ...(carriedOnlyTurns > 0 ? { carriedUserTurns: carriedOnlyTurns } : {}),
-      estimatedTokens: tokens,
-      ...(lastGraftTarget ? { lastGraftTarget } : {}),
-      ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
-      preview: tipPreview,
-    };
-  });
-
-  const activeLeafLine = activeLeafId ? index.lineById.get(activeLeafId) : undefined;
-  return {
-    sessionId: index.sessionId,
-    activeLeaf: activeLeafLine ? formatLine(activeLeafLine) : null,
-    totalEntries: index.entries.length,
-    branchCount: branches.length,
-    branches,
-  };
-}
-
-function buildPathPayload(
-  index: SessionIndex,
-  activeBranch: readonly SessionEntry[],
-  params: Static<typeof PathParams>,
-) {
-  let rawPath: readonly SessionEntry[] = activeBranch;
-  if (params.from !== undefined) {
-    const fromLine = parseLineRef(params.from);
-    if (fromLine === null) {
-      return { error: `Invalid from coordinate ${JSON.stringify(params.from)}; expected "L<n>".` };
-    }
-    const fromId = index.idByLine.get(fromLine);
-    if (!fromId || index.hiddenIds.has(fromId)) {
-      return { error: `Node ${formatLine(fromLine)} not found or redacted.` };
-    }
-    rawPath = getPathToEntry(index.byId, fromId);
-  }
-
-  const targetPath = sliceEffectiveBranch(rawPath);
-  const leafEntry = rawPath.at(-1);
-  const includeText = params.includeText === true;
-  if (params.view === "turns") {
-    if (params.role && params.role !== "all") {
-      return { error: 'Parameter "role" is only supported with view="nodes" (omit role or use view="nodes").' };
-    }
-    return buildTurnsPathPayload(index, targetPath, leafEntry, params, includeText);
-  }
-
-  const roleFilter = params.role ?? "all";
-  const allItems: Array<Record<string, unknown>> = [];
-
-  for (const entry of targetPath) {
-    if (index.hiddenIds.has(entry.id)) continue;
-    if (!isContentBearingEntry(entry)) continue;
-
-    const role = entryRole(entry);
-    if (roleFilter !== "all") {
-      if (roleFilter === "summary") {
-        if (role !== "summary" && role !== "compaction") continue;
-      } else if (role !== roleFilter) {
-        continue;
-      }
-    }
-
-    const line = index.lineById.get(entry.id)!;
-    const rawText = cleanText(extractNodeText(entry, index.replacements));
-    const images = extractNodeImages(entry, index.replacements);
-    const effects = extractNodeEffects(entry);
-    const pages = extractNodePageIds(entry);
-    const item: Record<string, unknown> = {
-      ref: formatLine(line),
-      role,
-      tokens: isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index),
-      ...(includeText ? { text: rawText } : { preview: previewText(rawText, 180) }),
-      ...(images.length > 0 ? { images: images.length } : {}),
-      ...(effects ? { effects } : {}),
-      ...(pages.length > 0 ? { pages: pages.map((p) => `@${p}`) } : {}),
-    };
-
-    if (entry.type === "branch_summary") {
-      const d = entry.details as Partial<AcmGraftDetails> | undefined;
-      if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
-        const resolvedTarget = resolveGraftTargetDisplay(d, index);
-        item.graft = {
-          ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
-          origin: resolveDurableRefLine(d.origin, index),
-          blocks: d.blocks.map((b) => {
-            if (b.kind === "verbatim") {
-              const resolved = resolveDurableRefLine(b.ref, index);
-              return {
-                ref: resolved ?? `${formatLine(b.ref.line)} (missing)`,
-                ...(resolved ? {} : { missing: true }),
-              };
-            }
-            if (b.kind === "verbatim_range") {
-              const startLine = resolveDurableRefLine(b.start, index) ?? `${formatLine(b.start.line)} (missing)`;
-              const endLine = resolveDurableRefLine(b.end, index) ?? `${formatLine(b.end.line)} (missing)`;
-              const missingCount = b.refs.filter((r) => !resolveDurableRefLine(r, index)).length;
-              return {
-                range: [startLine, endLine],
-                count: b.refs.length,
-                ...(missingCount > 0 ? { missingCount } : {}),
-              };
-            }
-            return {
-              text: b.text,
-              ...(b.refs?.length
-                ? {
-                    refs: b.refs.map(
-                      (r) => resolveDurableRefLine(r, index) ?? `${formatLine(r.line)} (missing)`,
-                    ),
-                  }
-                : {}),
-            };
-          }),
-        };
-      }
-    }
-    allItems.push(item);
-  }
-
-  const offset = params.offset ?? 0;
-  const limit = params.limit ?? 100;
-  const items = allItems.slice(offset, offset + limit);
-  const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
-  return {
-    leaf: leafLine ? formatLine(leafLine) : null,
-    total: allItems.length,
-    offset,
-    truncated: offset + items.length < allItems.length,
-    items,
-  };
-}
-
-function extractAssistantPlainText(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): string {
-  if (entry.type !== "message" || entry.message.role !== "assistant") return "";
-  const raw = replacements?.has(entry.id)
-    ? replacements.get(entry.id)
-    : (entry.message as { content?: unknown }).content;
-  if (typeof raw === "string") return cleanText(raw).trim();
-  if (!Array.isArray(raw)) return "";
-  const parts: string[] = [];
-  for (const part of raw) {
-    if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
-      const text = (part as { text?: unknown }).text;
-      if (typeof text === "string" && text.trim()) parts.push(text);
-    }
-  }
-  return cleanText(parts.join("\n")).trim();
-}
-
-function buildTurnsPathPayload(
-  index: SessionIndex,
-  targetPath: readonly SessionEntry[],
-  leafEntry: SessionEntry | undefined,
-  params: Static<typeof PathParams>,
-  includeText: boolean,
-) {
-  interface TurnAccumulator {
-    turn?: number;
-    kind: "turn" | "summary" | "compaction" | "preamble";
-    startRef: string;
-    endRef: string;
-    entries: number;
-    tokens: number;
-    toolCalls: number;
-    toolResults: number;
-    images: number;
-    preview: string;
-    text?: string;
-    replyPreview?: string;
-    writeKeys: Set<string>;
-    writes: NonNullable<NodeEffectSummary["writes"]>;
-    commands: NonNullable<NodeEffectSummary["commands"]>;
-    pages: Set<string>;
-    graft?: {
-      target?: string;
-      origin?: string | null;
-      blockCount: number;
-      carriedRefs?: string[];
-      carriedUserRef?: string;
-    };
-  }
-
-  const accs: TurnAccumulator[] = [];
-  let current: TurnAccumulator | null = null;
-  let turnCounter = 0;
-  let totalEntries = 0;
-  let totalTokens = 0;
-
-  for (const entry of targetPath) {
-    if (index.hiddenIds.has(entry.id)) continue;
-    if (!isContentBearingEntry(entry)) continue;
-
-    const line = index.lineById.get(entry.id)!;
-    const ref = formatLine(line);
-    const role = entryRole(entry);
-    const tok = isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index);
-    totalEntries++;
-    totalTokens += tok;
-
-    if (role === "user" || role === "summary" || role === "compaction" || current === null) {
-      const rawText = cleanText(extractNodeText(entry, index.replacements));
-      const kind: TurnAccumulator["kind"] =
-        role === "user"
-          ? "turn"
-          : role === "summary"
-            ? "summary"
-            : role === "compaction"
-              ? "compaction"
-              : "preamble";
-      let graftMeta: TurnAccumulator["graft"];
-      if (entry.type === "branch_summary") {
-        const d = entry.details as Partial<AcmGraftDetails> | undefined;
-        if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
-          const resolvedTarget = resolveGraftTargetDisplay(d, index);
-          const carriedRefs: string[] = [];
-          const seenCarried = new Set<string>();
-          const pushCarried = (label: string) => {
-            if (!seenCarried.has(label)) {
-              seenCarried.add(label);
-              carriedRefs.push(label);
-            }
-          };
-          for (const b of d.blocks) {
-            if (b.kind === "verbatim") {
-              const r = resolveDurableRefLine(b.ref, index);
-              if (r) pushCarried(r);
-            } else if (b.kind === "verbatim_range") {
-              const resolved = b.refs
-                .map((r) => resolveDurableRefLine(r, index))
-                .filter((r): r is string => r !== null);
-              if (resolved.length === 1) pushCarried(resolved[0]!);
-              else if (resolved.length > 1) pushCarried(`${resolved[0]}..${resolved[resolved.length - 1]}`);
-            }
-          }
-          const carriedUserRef = resolveCarriedUserRef(index, entry);
-          graftMeta = {
-            ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
-            origin: resolveDurableRefLine(d.origin, index),
-            blockCount: d.blocks.length,
-            ...(carriedRefs.length > 0 ? { carriedRefs } : {}),
-            ...(carriedUserRef ? { carriedUserRef } : {}),
-          };
-        }
-      }
-      current = {
-        ...(kind === "turn" ? { turn: ++turnCounter } : {}),
-        kind,
-        startRef: ref,
-        endRef: ref,
-        entries: 0,
-        tokens: 0,
-        toolCalls: 0,
-        toolResults: 0,
-        images: 0,
-        preview: previewText(rawText, 180),
-        ...(includeText ? { text: rawText } : {}),
-        writeKeys: new Set<string>(),
-        writes: [],
-        commands: [],
-        pages: new Set<string>(),
-        ...(graftMeta ? { graft: graftMeta } : {}),
-      };
-      accs.push(current);
-    } else {
-      current.endRef = ref;
-    }
-
-    current.entries++;
-    current.tokens += tok;
-    current.images += extractNodeImages(entry, index.replacements).length;
-
-    if (entry.type === "message" && entry.message.role === "assistant") {
-      current.toolCalls += getAssistantToolCallIds(entry, index.replacements).length;
-      const reply = extractAssistantPlainText(entry, index.replacements);
-      if (reply) current.replyPreview = previewText(reply, 140);
-    } else if (role === "bashExecution") {
-      current.toolCalls += 1;
-    } else if (role === "toolResult") {
-      current.toolResults += 1;
-    }
-
-    const effects = extractNodeEffects(entry);
-    if (effects?.writes) {
-      for (const w of effects.writes) {
-        const key = `${w.op ?? ""}\0${w.path}`;
-        if (!current.writeKeys.has(key)) {
-          current.writeKeys.add(key);
-          current.writes.push(w);
-        }
-      }
-    }
-    if (effects?.commands) {
-      for (const c of effects.commands) current.commands.push(c);
-    }
-    for (const pid of extractNodePageIds(entry)) {
-      current.pages.add(`@${pid}`);
-    }
-  }
-
-  const allTurns: Array<Record<string, unknown>> = accs.map((a) => {
-    const effects: NodeEffectSummary | undefined =
-      a.writes.length > 0 || a.commands.length > 0
-        ? {
-            ...(a.writes.length > 0 ? { writes: a.writes } : {}),
-            ...(a.commands.length > 0 ? { commands: a.commands } : {}),
-          }
-        : undefined;
-    return {
-      ...(a.turn !== undefined ? { turn: a.turn } : {}),
-      kind: a.kind,
-      startRef: a.startRef,
-      endRef: a.endRef,
-      entries: a.entries,
-      tokens: a.tokens,
-      toolCalls: a.toolCalls > 0 ? a.toolCalls : a.toolResults,
-      ...(includeText ? { text: a.text } : { preview: a.preview }),
-      ...(a.replyPreview ? { replyPreview: a.replyPreview } : {}),
-      ...(a.images > 0 ? { images: a.images } : {}),
-      ...(effects ? { effects } : {}),
-      ...(a.pages.size > 0 ? { pages: [...a.pages] } : {}),
-      ...(a.graft ? { graft: a.graft } : {}),
-    };
-  });
-
-  const offset = params.offset ?? 0;
-  const limit = params.limit ?? 100;
-  const turns = allTurns.slice(offset, offset + limit);
-  const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
-  return {
-    view: "turns" as const,
-    leaf: leafLine ? formatLine(leafLine) : null,
-    total: allTurns.length,
-    totalEntries,
-    totalTokens,
-    offset,
-    truncated: offset + turns.length < allTurns.length,
-    turns,
-  };
-}
-
-function buildReadPayload(index: SessionIndex, params: Static<typeof ReadParams>) {
-  const line = parseLineRef(params.ref);
-  if (line === null) {
-    return { error: `Invalid ref ${JSON.stringify(params.ref)}; expected "L<n>".` };
-  }
-  const entryId = index.idByLine.get(line);
-  if (!entryId || index.hiddenIds.has(entryId)) {
-    return { error: `Node ${formatLine(line)} not found or redacted.` };
-  }
-  const entry = index.byId.get(entryId)!;
-  const fullText = cleanText(extractNodeText(entry, index.replacements));
-  const allLines = fullText.split("\n");
-  const offset = params.offset ?? 1;
-  const limit = params.limit ?? 200;
-  const startIdx = Math.max(0, offset - 1);
-  const sliced = allLines.slice(startIdx, startIdx + limit);
-  const lineSlicedText = sliced.join("\n");
-  const lineTruncated = startIdx + sliced.length < allLines.length;
-
-  const charOffset = params.charOffset ?? 0;
-  const maxChars = params.maxChars ?? DEFAULT_READ_MAX_CHARS;
-  const totalChars = lineSlicedText.length;
-  const text =
-    maxChars > 0
-      ? lineSlicedText.slice(charOffset, charOffset + maxChars)
-      : lineSlicedText.slice(charOffset);
-  const charTruncated = charOffset + text.length < totalChars;
-
-  const images = offset === 1 && charOffset === 0 ? extractNodeImages(entry, index.replacements) : [];
-  const effects = extractNodeEffects(entry);
-  const pages = extractNodePageIds(entry);
-
-  return {
-    data: {
-      ref: formatLine(line),
-      role: entryRole(entry),
-      totalLines: allLines.length,
-      offset,
-      returnedLines: sliced.length,
-      totalChars,
-      charOffset,
-      returnedChars: text.length,
-      truncated: lineTruncated || charTruncated,
-      imageCount: images.length,
-      ...(effects ? { effects } : {}),
-      ...(pages.length > 0 ? { pages: pages.map((p) => `@${p}`) } : {}),
-      text,
-    },
-    images,
-  };
-}
-
-function buildSearchPayload(
-  index: SessionIndex,
-  activeBranch: readonly SessionEntry[],
-  params: Static<typeof SearchParams>,
-  excludeEntryId?: string,
-) {
-  const scope = params.scope ?? "all";
-  const ignoreCase = params.ignoreCase !== false;
-  const limit = params.limit ?? 30;
-  const activeSet = new Set(activeBranch.map((e) => e.id));
-
-  let matcher: (text: string) => number;
-  if (params.regex) {
-    let re: RegExp;
-    try {
-      re = new RegExp(params.query, ignoreCase ? "i" : "");
-    } catch (err) {
-      return { error: `Invalid regex: ${err instanceof Error ? err.message : String(err)}` };
-    }
-    matcher = (text) => text.search(re);
-  } else {
-    const needle = ignoreCase ? params.query.toLowerCase() : params.query;
-    matcher = (text) => (ignoreCase ? text.toLowerCase() : text).indexOf(needle);
-  }
-
-  const hits: Array<Record<string, unknown>> = [];
-  for (let i = index.entries.length - 1; i >= 0; i--) {
-    const entry = index.entries[i]!;
-    if (excludeEntryId && entry.id === excludeEntryId) continue;
-    if (index.hiddenIds.has(entry.id)) continue;
-    if (!isContentBearingEntry(entry)) continue;
-
-    const onActive = activeSet.has(entry.id);
-    if (scope === "active" && !onActive) continue;
-    if (scope === "archive" && onActive) continue;
-
-    const role = entryRole(entry);
-    if (params.role && params.role !== "all") {
-      if (params.role === "summary") {
-        if (role !== "summary" && role !== "compaction") continue;
-      } else if (role !== params.role) {
-        continue;
-      }
-    }
-
-    const text = cleanText(extractNodeText(entry, index.replacements));
-    const idx = matcher(text);
-    if (idx < 0) continue;
-
-    const start = Math.max(0, idx - 60);
-    const end = Math.min(text.length, idx + Math.max(params.query.length, 40) + 100);
-    const excerpt = `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
-    hits.push({
-      ref: formatLine(index.lineById.get(entry.id)!),
-      role,
-      onActivePath: onActive,
-      snippet: excerpt,
-    });
-    if (hits.length >= limit) break;
-  }
-
-  return { query: params.query, scope, count: hits.length, hits };
-}
 
 const ACM_VIEW_INJECTED = "__acmViewInjected";
 
@@ -962,6 +239,96 @@ function findTrailingMidTurnToolResultIndex(messages: readonly AgentMessage[], s
     return role === "toolResult" ? i : -1;
   }
   return -1;
+}
+
+function appendPostBarrierEntries(
+  sm: HostSessionManager,
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  event: { toolResults: readonly unknown[]; toolResultEntryIds?: unknown },
+): void {
+  if (typeof sm.appendCustomMessageEntry !== "function") return;
+
+  const hostResultEntryIdByCallId = new Map<string, string>();
+  const rawResultEntryIds = Array.isArray(event.toolResultEntryIds)
+    ? event.toolResultEntryIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+
+  for (const rid of rawResultEntryIds) {
+    const re = index.byId.get(rid);
+    const msg = re?.type === "message" ? (re.message as { role?: unknown; toolCallId?: unknown } | undefined) : undefined;
+    if (msg?.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId) {
+      hostResultEntryIdByCallId.set(msg.toolCallId, rid);
+    }
+  }
+  if (hostResultEntryIdByCallId.size === 0) {
+    for (const entry of activeBranch) {
+      const msg = entry.type === "message" ? (entry.message as { role?: unknown; toolCallId?: unknown } | undefined) : undefined;
+      if (msg?.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId) {
+        hostResultEntryIdByCallId.set(msg.toolCallId, entry.id);
+      }
+    }
+  }
+
+  for (const tr of event.toolResults) {
+    const pb = (tr as { details?: { postBarrier?: PostBarrierPayload } }).details?.postBarrier;
+    if (!pb || typeof pb !== "object" || pb.tool !== "acm_graft") continue;
+
+    const trCallId =
+      typeof (tr as { toolCallId?: unknown }).toolCallId === "string"
+        ? (tr as { toolCallId: string }).toolCallId
+        : undefined;
+    const hostResultId = trCallId ? hostResultEntryIdByCallId.get(trCallId) : undefined;
+    if (hostResultId && index.hiddenIds.has(hostResultId)) continue;
+
+    const postOk = pb.ok !== false;
+    const hasContent = pb.hasContent === true || !postOk;
+    if (!hasContent) continue;
+
+    const callKey = typeof pb.callKey === "string" && pb.callKey ? pb.callKey : "acm.graft";
+    const header = postOk
+      ? `[Post-barrier ${callKey} output]`
+      : `[Post-barrier ${callKey} error (graft committed; post-barrier code failed)]`;
+    const rawText = typeof pb.text === "string" ? pb.text.trim() : "";
+    const validPageIds = Array.isArray(pb.pageIds)
+      ? pb.pageIds.filter((p): p is string => typeof p === "string" && p.length > 0)
+      : [];
+    const body = rawText
+      ? `${header}\n${rawText}`
+      : validPageIds.length > 0
+        ? `${header}\nPages created: ${validPageIds.map((id) => `@${id}`).join(", ")}`
+        : header;
+    const validImages = Array.isArray(pb.images)
+      ? pb.images.filter(
+          (img): img is { data: string; mimeType: string } =>
+            Boolean(img) && typeof img.data === "string" && typeof img.mimeType === "string",
+        )
+      : [];
+    const content =
+      validImages.length > 0
+        ? [
+            { type: "text" as const, text: body },
+            ...validImages.map((img) => ({
+              type: "image" as const,
+              data: img.data,
+              mimeType: img.mimeType,
+            })),
+          ]
+        : body;
+    const postDetails: Record<string, unknown> = {
+      kind: "acm_post_barrier",
+      tool: "acm_graft",
+      callKey,
+      ok: postOk,
+      ...(validPageIds.length > 0 ? { pageIds: validPageIds } : {}),
+      ...(pb.verifiedEffects && typeof pb.verifiedEffects === "object"
+        ? { verifiedEffects: pb.verifiedEffects }
+        : {}),
+      ...(typeof pb.errorKind === "string" ? { errorKind: pb.errorKind } : {}),
+      ...(typeof pb.errorCode === "string" ? { errorCode: pb.errorCode } : {}),
+    };
+    sm.appendCustomMessageEntry("acm:post_barrier", content, false, postDetails);
+  }
 }
 
 export function createAcmExtension(opts: AcmExtensionOptions = {}) {
@@ -1309,7 +676,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               kind: "acm_graft",
               version: 1,
               preserveVm: pending.preserveVm,
-              ...(handedOffPageIds.length > 0 ? { handedOffPageIds } : {}),
+              structuredPageHandoff: true,
+              handedOffPageIds,
               target: pending.prepared.targetDisplay,
               targetId: pending.prepared.targetId,
               origin,
@@ -1321,85 +689,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               details as unknown as Record<string, unknown>,
               true,
             );
-            if (typeof sm.appendCustomMessageEntry === "function") {
-              const hostResultEntryIdByCallId = new Map<string, string>();
-              const rawResultEntryIds = Array.isArray((event as { toolResultEntryIds?: unknown }).toolResultEntryIds)
-                ? ((event as { toolResultEntryIds: unknown[] }).toolResultEntryIds.filter(
-                    (id): id is string => typeof id === "string" && id.length > 0,
-                  ))
-                : [];
-              for (const rid of rawResultEntryIds) {
-                const re = index.byId.get(rid);
-                const msg = re?.type === "message" ? (re.message as { role?: unknown; toolCallId?: unknown } | undefined) : undefined;
-                if (msg?.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId) {
-                  hostResultEntryIdByCallId.set(msg.toolCallId, rid);
-                }
-              }
-              if (hostResultEntryIdByCallId.size === 0) {
-                for (const entry of activeBranch) {
-                  const msg = entry.type === "message" ? (entry.message as { role?: unknown; toolCallId?: unknown } | undefined) : undefined;
-                  if (msg?.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId) {
-                    hostResultEntryIdByCallId.set(msg.toolCallId, entry.id);
-                  }
-                }
-              }
-              for (const tr of event.toolResults) {
-                const pb = (tr as { details?: { postBarrier?: PostBarrierPayload } }).details?.postBarrier;
-                if (!pb || typeof pb !== "object" || pb.tool !== "acm_graft") continue;
-                const trCallId =
-                  typeof (tr as { toolCallId?: unknown }).toolCallId === "string"
-                    ? (tr as { toolCallId: string }).toolCallId
-                    : undefined;
-                const hostResultId = trCallId ? hostResultEntryIdByCallId.get(trCallId) : undefined;
-                if (hostResultId && index.hiddenIds.has(hostResultId)) continue;
-                const postOk = pb.ok !== false;
-                const hasContent = pb.hasContent === true || !postOk;
-                if (!hasContent) continue;
-                const callKey = typeof pb.callKey === "string" && pb.callKey ? pb.callKey : "acm.graft";
-                const header = postOk
-                  ? `[Post-barrier ${callKey} output]`
-                  : `[Post-barrier ${callKey} error (graft committed; post-barrier code failed)]`;
-                const rawText = typeof pb.text === "string" ? pb.text.trim() : "";
-                const validPageIds = Array.isArray(pb.pageIds)
-                  ? pb.pageIds.filter((p): p is string => typeof p === "string" && p.length > 0)
-                  : [];
-                const body = rawText
-                  ? `${header}\n${rawText}`
-                  : validPageIds.length > 0
-                    ? `${header}\nPages created: ${validPageIds.map((id) => `@${id}`).join(", ")}`
-                    : header;
-                const validImages = Array.isArray(pb.images)
-                  ? pb.images.filter(
-                      (img): img is { data: string; mimeType: string } =>
-                        Boolean(img) && typeof img.data === "string" && typeof img.mimeType === "string",
-                    )
-                  : [];
-                const content =
-                  validImages.length > 0
-                    ? [
-                        { type: "text" as const, text: body },
-                        ...validImages.map((img) => ({
-                          type: "image" as const,
-                          data: img.data,
-                          mimeType: img.mimeType,
-                        })),
-                      ]
-                    : body;
-                const postDetails: Record<string, unknown> = {
-                  kind: "acm_post_barrier",
-                  tool: "acm_graft",
-                  callKey,
-                  ok: postOk,
-                  ...(validPageIds.length > 0 ? { pageIds: validPageIds } : {}),
-                  ...(pb.verifiedEffects && typeof pb.verifiedEffects === "object"
-                    ? { verifiedEffects: pb.verifiedEffects }
-                    : {}),
-                  ...(typeof pb.errorKind === "string" ? { errorKind: pb.errorKind } : {}),
-                  ...(typeof pb.errorCode === "string" ? { errorCode: pb.errorCode } : {}),
-                };
-                sm.appendCustomMessageEntry("acm:post_barrier", content, false, postDetails);
-              }
-            }
+            appendPostBarrierEntries(sm, index, activeBranch, event);
             graftCommitted = true;
           }
         }

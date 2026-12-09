@@ -39,5 +39,7 @@ export const ACM_CODEMODE_TOOL_ADAPTERS = [
     positionalArgs: ["to", "payload"],
     stateDoc:
       '- await acm.graft(to, payload, { preserveVm? }?): mid-cell barrier control — commits branch graft at turn_end (if batch succeeds), clears prior VM bindings by default (pass { preserveVm: true } to keep them), and continues post-barrier code with output/errors appended onto the new branch; see help("acm.graft")',
+    helpDescription:
+      'Graft onto "before_current_turn", any safe "L<n>", or "root" with a summary string or ordered { ref } / { range: [start, end] } / { text, optional refs } blocks (supports "current_user" and range "leaf"); commits atomically at turn_end if the batch succeeds and clears prior VM bindings unless preserveVm: true.',
   },
 ] as const;
