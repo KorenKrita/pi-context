@@ -594,6 +594,16 @@ export function prepareGraft(
     return { ok: true, entryId };
   };
 
+  const rawPayloadErr = validateRawGraftPayload(rawPayload);
+  if (rawPayloadErr) {
+    return {
+      diagnostics: targetDiag,
+      ok: false,
+      code: rawPayloadErr.code,
+      message: rawPayloadErr.message,
+    };
+  }
+
   // Normalize & validate payload blocks
   const blocks: GraftBlock[] = [];
   if (typeof rawPayload === "string") {
@@ -898,6 +908,115 @@ export function prepareGraft(
  * Collects readable `@pN` page IDs from the departed branch (excluding hidden entries)
  * so codemode's generic PageStore handoff keeps them readable after the graft.
  */
+/**
+ * Validates raw graft payload shape before host schema coercion or staging.
+ * Rejects non-string/non-array payloads, out-of-range block counts, ambiguous
+ * or unknown block keys (including `refs` on non-synthesis blocks), and
+ * non-string field values that AJV coerceTypes could otherwise silently cast.
+ */
+export function validateRawGraftPayload(
+  rawPayload: unknown,
+): { code: string; message: string } | null {
+  if (typeof rawPayload === "string") {
+    if (!cleanText(rawPayload).trim()) {
+      return { code: "EMPTY_PAYLOAD", message: "Graft payload string must be non-empty." };
+    }
+    return null;
+  }
+  if (!Array.isArray(rawPayload)) {
+    return {
+      code: "INVALID_PAYLOAD",
+      message: "Graft payload must be a non-empty string or an array of { ref }, { range }, or { text, refs? } blocks.",
+    };
+  }
+  if (rawPayload.length === 0) {
+    return { code: "EMPTY_PAYLOAD", message: "Graft payload array must contain at least one block." };
+  }
+  if (rawPayload.length > MAX_GRAFT_BLOCKS) {
+    return {
+      code: "TOO_MANY_BLOCKS",
+      message: `Graft payload has ${rawPayload.length} blocks (max ${MAX_GRAFT_BLOCKS}). Consolidate related synthesis notes.`,
+    };
+  }
+  for (let i = 0; i < rawPayload.length; i++) {
+    const item = rawPayload[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return {
+        code: "INVALID_BLOCK",
+        message: `Payload block #${i} must be { ref }, { range: [start, end] }, or { text, refs? }.`,
+      };
+    }
+    const rec = item as Record<string, unknown>;
+    const hasRef = "ref" in rec && rec.ref !== undefined;
+    const hasRange = "range" in rec && rec.range !== undefined;
+    const hasText = "text" in rec && rec.text !== undefined;
+    const hasRefs = "refs" in rec && rec.refs !== undefined;
+    const kindCount = (hasRef ? 1 : 0) + (hasRange ? 1 : 0) + (hasText ? 1 : 0);
+    if (kindCount === 0) {
+      return {
+        code: "INVALID_BLOCK",
+        message: `Payload block #${i} must contain "ref", "range", or "text".`,
+      };
+    }
+    if (kindCount > 1) {
+      return {
+        code: "INVALID_BLOCK",
+        message: `Payload block #${i} must specify exactly one of { ref }, { range: [start, end] }, or { text, refs? }.`,
+      };
+    }
+    if (hasRefs && !hasText) {
+      return {
+        code: "INVALID_BLOCK",
+        message: `Payload block #${i} "refs" is only allowed on { text, refs? } synthesis blocks.`,
+      };
+    }
+    const allowed = hasRef ? ["ref"] : hasRange ? ["range"] : ["text", "refs"];
+    const extraKeys = Object.keys(rec).filter((k) => rec[k] !== undefined && !allowed.includes(k));
+    if (extraKeys.length > 0) {
+      return {
+        code: "INVALID_BLOCK",
+        message: `Payload block #${i} contains unexpected field(s): ${extraKeys.join(", ")}.`,
+      };
+    }
+    if (hasRef) {
+      if (typeof rec.ref !== "string") {
+        return { code: "INVALID_REF", message: `Payload block #${i} ref must be a string.` };
+      }
+    } else if (hasRange) {
+      const rawRange = rec.range;
+      if (
+        !Array.isArray(rawRange) ||
+        rawRange.length !== 2 ||
+        typeof rawRange[0] !== "string" ||
+        typeof rawRange[1] !== "string"
+      ) {
+        return {
+          code: "INVALID_RANGE",
+          message: `Payload block #${i} range must be a 2-element tuple [start, end] of coordinate strings.`,
+        };
+      }
+    } else if (hasText) {
+      if (typeof rec.text !== "string") {
+        return { code: "INVALID_BLOCK", message: `Payload block #${i} text must be a string.` };
+      }
+      if (!cleanText(rec.text).trim()) {
+        return { code: "EMPTY_BLOCK", message: `Payload block #${i} synthesis text must be non-empty.` };
+      }
+      if (hasRefs) {
+        if (!Array.isArray(rec.refs)) {
+          return { code: "INVALID_REFS", message: `Payload block #${i} refs must be an array of "L<n>" strings.` };
+        }
+        for (const rr of rec.refs) {
+          if (typeof rr !== "string") {
+            return { code: "INVALID_REFS", message: `Payload block #${i} contains a non-string provenance ref.` };
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function collectDepartedPageIds(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
@@ -913,7 +1032,16 @@ export function collectDepartedPageIds(
   }
 
   const targetIdx = targetId === null ? -1 : activeBranch.findIndex((e) => e.id === targetId);
-  const departed = targetIdx >= 0 ? activeBranch.slice(targetIdx + 1) : activeBranch;
+  const targetAncestors =
+    targetId !== null && targetIdx < 0
+      ? new Set(getPathToEntry(index.byId, targetId).map((e) => e.id))
+      : null;
+  const departed =
+    targetIdx >= 0
+      ? activeBranch.slice(targetIdx + 1)
+      : targetAncestors
+        ? activeBranch.filter((e) => !targetAncestors.has(e.id))
+        : activeBranch;
   const ids = new Set<string>();
   for (const entry of departed) {
     if (index.hiddenIds.has(entry.id)) continue;

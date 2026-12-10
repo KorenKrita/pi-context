@@ -6139,4 +6139,133 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect((missingProj.messages[0] as any).content[0].text).toContain("[ACM GRAFT · to L15 (unavailable) · origin L18 (unavailable)]");
   });
+
+  test("49. Batch ACM-B regressions (ACM-02/ACM-03/ACM-04): strict raw payload validation, custom_message boundary draft safety, and staged barrier page handoff metadata", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-acm-b");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "Initial task" } } as any); // L2
+    const a1 = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-b1", name: "acm_graft", arguments: {} }] },
+    } as any); // L3
+
+    const graftTool = h.tools.get("acm_graft")!;
+    // ACM-02: prepareArguments rejects non-string/non-array payloads & invalid block combinations before Ajv coercion
+    expect(() => graftTool.prepareArguments!({ to: "root", headline: "h", payload: 42 })).toThrow(/INVALID_PAYLOAD/);
+    expect(() =>
+      graftTool.prepareArguments!({
+        to: "root",
+        headline: "h",
+        payload: [{ text: "first" }, { ref: "current_user", refs: ["L999999"] }],
+      }),
+    ).toThrow(/INVALID_BLOCK/);
+    expect(() =>
+      graftTool.prepareArguments!({
+        to: "root",
+        headline: "h",
+        payload: [{ range: ["L2", "L2"], refs: ["L2"] }],
+      }),
+    ).toThrow(/INVALID_BLOCK/);
+    expect(() =>
+      graftTool.prepareArguments!({
+        to: "root",
+        headline: "h",
+        payload: [{ text: "ok", unexpected: true }],
+      }),
+    ).toThrow(/INVALID_BLOCK/);
+    expect(() =>
+      graftTool.prepareArguments!({
+        to: "root",
+        headline: "h",
+        payload: [{ ref: 123 }],
+      }),
+    ).toThrow(/INVALID_REF/);
+
+    // Direct prepareGraft also rejects { ref, refs }
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const badPrep = prepareGraft(idx, sm.getBranch(), "root", "h", [
+      { text: "first" },
+      { ref: "current_user", refs: ["L999999"] } as any,
+    ]);
+    expect(badPrep.ok).toBe(false);
+    if (!badPrep.ok) expect(badPrep.code).toBe("INVALID_BLOCK");
+
+    // ACM-03: custom_message boundary draft at turn_end blocks graft so host keeps the model-visible draft once
+    const ctx = { sessionManager: sm, getContextUsage: () => ({ tokens: 1000, contextWindow: 200_000, percent: 0.5 }) };
+    const staged = await graftTool.execute(
+      "tc-b1",
+      { to: "root", headline: "leaving", payload: [{ ref: "current_user" }] },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(staged.isError).toBeUndefined();
+    expect(staged.details.targetId).toBeNull();
+    expect(Array.isArray(staged.details.handedOffPageIds)).toBe(true);
+
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-b1", toolName: "acm_graft", content: [{ type: "text", text: "staged" }] },
+    } as any);
+    const leafBefore = sm.getLeafId();
+    const turnEndResult = await h.emit(
+      "turn_end",
+      {
+        outcome: "completed",
+        messageEntryId: a1.id,
+        message: { role: "assistant", content: [] },
+        toolResults: [{ toolCallId: "tc-b1", toolName: "acm_graft", isError: false, content: [{ type: "text", text: "staged" }] }],
+        entries: [{ type: "custom_message", customType: "orchestra-review-due", content: "Please review", display: true }],
+      },
+      ctx,
+    );
+    // Graft must be dropped and drafts left unconsumed for host to commit once on active branch
+    expect(turnEndResult).toBeUndefined();
+    expect(sm.getLeafId()).toBe(leafBefore);
+    expect(sm.getEntries().some((e) => e.type === "branch_summary")).toBe(false);
+    expect(sm.getEntries().some((e) => e.type === "custom_message")).toBe(false);
+
+    // ACM-04: staged graft details expose targetId and single-hop departed handedOffPageIds (excluding shared ancestors)
+    const sm2 = createFakeSession("sess-acm-b-pages");
+    const sharedUser = sm2.append({ type: "message", message: { role: "user", content: "shared" } } as any);
+    const sharedTool = sm2.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "shared-c", toolName: "codemode", details: { pageIds: ["p1"] }, content: [{ type: "text", text: "@p1" }] },
+    } as any);
+    // Archived branch A with p2
+    const archTarget = sm2.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "arch-c", toolName: "codemode", details: { pageIds: ["p2"] }, content: [{ type: "text", text: "@p2" }] },
+    } as any);
+    const archSafe = sm2.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "arch done" }] } } as any);
+    // Active branch B forked from sharedTool with p3 directly and p4 only via prior graft handoff
+    sm2.branchWithSummary(
+      sharedTool.id,
+      "prior graft",
+      { kind: "acm_graft", version: 1, preserveVm: false, structuredPageHandoff: true, handedOffPageIds: ["p4"], target: "L3", targetId: sharedTool.id, origin: null, blocks: [] },
+      true,
+    );
+    sm2.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "dep-c", toolName: "codemode", details: { pageIds: ["p3"] }, content: [{ type: "text", text: "@p3" }] },
+    } as any);
+    sm2.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-leap", name: "acm_graft", arguments: {} }] },
+    } as any);
+    const idx2 = buildSessionIndex(sm2.getEntries(), sm2.getSessionId(), sm2.getBranch());
+    const archSafeLine = `L${idx2.lineById.get(archSafe.id)}`;
+    const leapRes = await graftTool.execute(
+      "tc-leap",
+      { to: archSafeLine, headline: "leaving B", payload: "Back to A" },
+      undefined,
+      undefined,
+      { sessionManager: sm2, getContextUsage: () => ({ tokens: 1000, contextWindow: 200_000, percent: 0.5 }) },
+    );
+    expect(leapRes.isError).toBeUndefined();
+    expect(leapRes.details.targetId).toBe(archSafe.id);
+    // p3 is directly on departing branch B; p1 is a shared ancestor already on target ancestry; p4 was only handed off
+    expect(leapRes.details.handedOffPageIds).toEqual(["p3"]);
+    expect([u1.id, sharedUser.id, archTarget.id].length).toBe(3);
+  });
 });

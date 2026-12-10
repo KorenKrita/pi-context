@@ -19,6 +19,7 @@ import {
   normalizeHeadline,
   prepareGraft,
   projectAcmContextWithDiagnostics,
+  validateRawGraftPayload,
   type AcmGraftDetails,
   type GraftBlock,
   type PrepareGraftDiagnostics,
@@ -213,32 +214,41 @@ interface SessionMetricState {
 }
 
 const GraftBlockSchema = Type.Union([
-  Type.Object({
-    ref: Type.String({
-      minLength: 2,
-      description:
-        'Verbatim source node coordinate "L<n>" or "current_user" (resolves across mid-turn grafts; carries exact wording and images).',
-    }),
-  }),
-  Type.Object({
-    range: Type.Array(Type.String({ minLength: 2 }), {
-      minItems: 2,
-      maxItems: 2,
-      description:
-        'Inclusive causal range [start, end] along parentId ancestry (start: "L<n>" or "current_user"; end: "L<n>", "current_user", or "leaf" for the latest eligible content before the calling tool batch, including earlier steps of this user turn).',
-    }),
-  }),
-  Type.Object({
-    text: Type.String({
-      minLength: 1,
-      description: "Self-contained synthesis text summarizing decisions, scope, constraints, and open uncertainties.",
-    }),
-    refs: Type.Optional(
-      Type.Array(Type.String({ minLength: 2 }), {
-        description: 'Optional provenance coordinates ("L<n>" or "current_user") backing this synthesis.',
+  Type.Object(
+    {
+      ref: Type.String({
+        minLength: 2,
+        description:
+          'Verbatim source node coordinate "L<n>" or "current_user" (resolves across mid-turn grafts; carries exact wording and images).',
       }),
-    ),
-  }),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      range: Type.Array(Type.String({ minLength: 2 }), {
+        minItems: 2,
+        maxItems: 2,
+        description:
+          'Inclusive causal range [start, end] along parentId ancestry (start: "L<n>" or "current_user"; end: "L<n>", "current_user", or "leaf" for the latest eligible content before the calling tool batch, including earlier steps of this user turn).',
+      }),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      text: Type.String({
+        minLength: 1,
+        description: "Self-contained synthesis text summarizing decisions, scope, constraints, and open uncertainties.",
+      }),
+      refs: Type.Optional(
+        Type.Array(Type.String({ minLength: 2 }), {
+          description: 'Optional provenance coordinates ("L<n>" or "current_user") backing this synthesis.',
+        }),
+      ),
+    },
+    { additionalProperties: false },
+  ),
 ]);
 
 const GraftParams = Type.Object({
@@ -1111,6 +1121,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               'acm_graft refused (INVALID_HEADLINE): `headline` must be a non-empty string labeling the departed branch: pass acm.graft(to, headline, payload, { preserveVm? }?) or acm.graft({ to, headline, payload, preserveVm? }).',
             );
           }
+          const payloadErr = validateRawGraftPayload(rec.payload);
+          if (payloadErr) {
+            throw new Error(`acm_graft refused (${payloadErr.code}): ${payloadErr.message}`);
+          }
         }
         return args as Static<typeof GraftParams>;
       },
@@ -1244,6 +1258,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { entries, index, toolCallId, batchEntryId: batch.entryId, windowInfo: winInfo },
         );
+        const stagedHandedOffPageIds = collectDepartedPageIds(index, activeBranch, prep.prepared.targetId);
         return {
           content: [
             {
@@ -1254,6 +1269,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           details: {
             status: "staged",
             target: prep.prepared.targetDisplay,
+            targetId: prep.prepared.targetId,
+            handedOffPageIds: stagedHandedOffPageIds,
             blocks: prep.prepared.blocks.length,
             estimatedTokens: prep.prepared.estimatedResultTokens,
             preserveVm,
@@ -2040,7 +2057,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 return typeof sm.appendContextEdit === "function";
               }
               if (d.type === "custom") return typeof sm.appendCustomEntry === "function";
-              if (d.type === "custom_message") return typeof sm.appendCustomMessageEntry === "function";
+              // Model-visible custom_message drafts target the next LLM turn; flushing them onto
+              // the departed branch before branching would strand them out of the active lineage.
+              if (d.type === "custom_message") return false;
               return false;
             });
             if (!canFlushAll) {
