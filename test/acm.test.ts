@@ -8,6 +8,7 @@ import {
   ACM_CORE_MARKER,
   ACM_DAO_GUIDANCE,
   buildSessionIndex,
+  buildActiveBranchSummary,
   buildArchiveCandidates,
   buildTurnViewport,
   evaluateArchiveHints,
@@ -25,6 +26,7 @@ import {
   type MidTurnBaseline,
 } from "../src/index.js";
 import { collectDepartedPageIds } from "../src/graft.js";
+import { estimateJevRequestTokens, extractCommonPathBase, shortenHomePath } from "../src/archive-hints.js";
 
 type HostSessionManagerSurface = Pick<
   SessionManager,
@@ -5157,7 +5159,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(orderEntry![0]).toContain("阶段小结");
     expect(orderEntry![0]).toContain("检查订单重复扣款");
     expect(orderEntry![1].conclusion).toBe("结论：缓存已修复。");
-    expect(orderEntry![1].touched_paths).toEqual(["src/a.ts", "src/b.ts", "src/c.ts"]);
+    expect(orderEntry![1].touched_paths).toBe("src/a.ts, src/b.ts, src/c.ts");
     expect(capturedQuestions.which_archived_branch.criteria[orderEntry![0]]).toContain("检查订单重复扣款");
 
     // A12 (mixed-barrier pre-graft read) + A22 (Chinese semantic key)
@@ -5213,6 +5215,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     smBudget.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Active" }] } } as any);
 
     let budgetState: any = null;
+    let budgetQuestions: any = null;
     await hBudget.emit(
       "before_agent_start",
       {
@@ -5228,6 +5231,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
           findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
           classify: async (_m: any, ctx: any) => {
             budgetState = ctx.state;
+            budgetQuestions = ctx.questions;
             return { stopReason: "stop", model: "jev-latest", answers: {} };
           },
         },
@@ -5235,8 +5239,10 @@ describe("pi-context (ACM time-tree primitives)", () => {
     );
     expect(budgetState).not.toBeNull();
     const serializedLen = JSON.stringify(budgetState).length;
-    expect(serializedLen).toBeGreaterThan(68_000);
     expect(serializedLen).toBeLessThanOrEqual(72_000);
+    const estTokens = estimateJevRequestTokens(budgetState, budgetQuestions);
+    expect(estTokens).toBeGreaterThan(20_000);
+    expect(estTokens).toBeLessThanOrEqual(27_000);
     const budgetCards = Object.values<any>(budgetState.archived_branches);
     expect(budgetCards.length).toBeLessThan(60);
     expect(budgetCards.some((c) => typeof c.label === "string" && c.conclusion === undefined)).toBe(true);
@@ -5376,7 +5382,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // A10: mixed barrier card includes README.md (pre-barrier) and excludes README.en.md (post-barrier)
     const docsCard = cards.find((c) => c.headline === "Chinese docs branch");
     expect(docsCard).toBeDefined();
-    expect(docsCard.touched_paths).toEqual(["README.md"]);
+    expect(docsCard.touched_paths).toBe("README.md");
 
     // A6 (postBarrier.ok=false pure handoff stripped & no post-barrier path) + A7 (toolCall-only replacement does not overwrite conclusion)
     const latCard = cards.find((c) => c.headline === "Latency branch");
@@ -5537,5 +5543,490 @@ describe("pi-context (ACM time-tree primitives)", () => {
         arguments: { pattern: "bronze", limit: 10 },
       }),
     ).toEqual({ pattern: "bronze", limit: 10 });
+  });
+
+  test("46. Jev billing optimization: CJK+CamelCase token budget caps state+questions <= 27k, flattens paths/errors, strips shared path_base, and omits redundant files from choice criteria", async () => {
+    // 1. Unit checks for home shortening & common path_base boundary
+    expect(shortenHomePath("/Users/alice/Coding/app/src/index.ts")).toBe("~/Coding/app/src/index.ts");
+    expect(shortenHomePath("/home/bob/work/a.ts")).toBe("~/work/a.ts");
+    expect(
+      extractCommonPathBase([
+        "/Users/alice/Coding/demo-app/src/archiveHints.ts",
+        "/Users/alice/Coding/demo-app/src/contextProjection.ts",
+      ]),
+    ).toBe("~/Coding/demo-app/src/");
+    // Mixed relative + absolute paths must NOT strip a misleading path_base
+    expect(
+      extractCommonPathBase([
+        "/Users/alice/Coding/demo-app/src/a.ts",
+        "README.md",
+      ]),
+    ).toBe("");
+
+    // 2. End-to-end 60 heavy CJK + CamelCase archived branches stay strictly within 28k Jev token budget
+    const h = createHarness();
+    const sm = createFakeSession("sess-jev-cjk-budget");
+    const root = sm.append({ type: "message", message: { role: "user", content: "初始化会话" } } as any);
+
+    for (let i = 1; i <= 60; i++) {
+      sm.leafId = root.id;
+      sm.append({
+        type: "message",
+        message: {
+          role: "user",
+          content: `第${i}个分支：排查中文会话长上下文切枝时历史约束丢失、驼峰文件名计费膨胀与单题超限的问题记录，补充细节编号${i}。`.repeat(2),
+        },
+      } as any);
+      sm.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "text",
+              text: `第${i}轮结论：确认需要按中文与驼峰分词倍率估算计费总量，避免撞穿默认三万二千七百三十六的单题上限并拍平数组结构。`.repeat(2),
+            },
+            {
+              type: "toolCall",
+              id: `tc-cn-${i}`,
+              name: "codemode",
+              arguments: {
+                code: `const fs = [${Array.from({ length: 10 }, (_, j) => `"/Users/alice/Coding/demo-app/src/mod${i}/ArchiveHintBuilder${j}.ts"`).join(",")}]; await Promise.all(fs.map((f) => read(f)));`,
+              },
+            },
+          ],
+        },
+      } as any);
+      sm.append({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: `tc-cn-${i}`,
+          toolName: "codemode",
+          content: [{ type: "text", text: "ok" }],
+          details: {
+            verifiedEffects: {
+              commands: [
+                { cmd: `bun test suite_${i}`, exitCode: 1, errTail: `AssertionError 中文断言失败模块_${i}` },
+                { cmd: `tsc --noEmit pkg_${i}`, exitCode: 2, errTail: `TypeError 类型不匹配_${i}` },
+              ],
+            },
+          },
+        },
+      } as any);
+    }
+
+    // Active branch with shared path prefix
+    sm.leafId = root.id;
+    sm.append({ type: "message", message: { role: "user", content: "查看当前活动文件" } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "已读取入口文件。" },
+          { type: "toolCall", id: "tc-act", name: "read", arguments: { path: "/Users/alice/Coding/demo-app/src/index.ts" } },
+        ],
+      },
+    } as any);
+
+    let capturedState: any = null;
+    let capturedQuestions: any = null;
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "回看刚才排查的中文截断问题", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: sm,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            capturedState = ctx.state;
+            capturedQuestions = ctx.questions;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+
+    expect(capturedState).not.toBeNull();
+    expect(capturedState.path_base).toBe("~/Coding/demo-app/src/");
+    expect(JSON.stringify(capturedState).length).toBeLessThanOrEqual(72_000);
+    const estTotal = estimateJevRequestTokens(capturedState, capturedQuestions);
+    expect(estTotal).toBeLessThanOrEqual(27_000);
+
+    // Active branch paths stripped & flattened to single string
+    const activeTurnVals = Object.values<any>(capturedState.active_branch.recent_turns);
+    expect(activeTurnVals[activeTurnVals.length - 1].touched_paths).toBe("index.ts");
+
+    // Archived cards: flattened strings, stripped path_base, preserved semantic keys, slim choice criteria without "files:"
+    const archEntries = Object.entries<any>(capturedState.archived_branches);
+    expect(archEntries.length).toBeGreaterThan(10);
+    expect(archEntries.length).toBeLessThan(60);
+    for (const [key, card] of archEntries) {
+      expect(key).toMatch(/^L\d+_/);
+      if (card.touched_paths !== undefined) {
+        expect(typeof card.touched_paths).toBe("string");
+        expect(card.touched_paths).not.toContain("/Users/alice/");
+        expect(card.touched_paths).not.toContain("~/Coding/demo-app/src/");
+      }
+      if (card.errors !== undefined) {
+        expect(typeof card.errors).toBe("string");
+      }
+      const crit = capturedQuestions.which_archived_branch.criteria[key];
+      expect(typeof crit).toBe("string");
+      expect(crit).not.toContain("files:");
+      expect(crit.length).toBeLessThanOrEqual(80);
+    }
+  });
+
+  test("47. Review regressions (A4/A10/A13/A16): public buildActiveBranchSummary preserves path arrays, duplicate-title colliding choice criteria fall back to conclusion, and budget packing computes path_base/choice costs on retained set only", async () => {
+    // 1. A16: 2-arg public buildActiveBranchSummary keeps unshortened touched_paths string[]
+    const smPub = createFakeSession("sess-a16-pub");
+    smPub.append({ type: "message", message: { role: "user", content: "Inspect retry queue" } } as any);
+    smPub.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checked RetryQueue." },
+          { type: "toolCall", id: "tc-pub", name: "read", arguments: { path: "/Users/dev/workspace/payments/src/RetryQueue.ts" } },
+        ],
+      },
+    } as any);
+    const pubIdx = buildSessionIndex(smPub.getEntries(), smPub.getSessionId(), smPub.getBranch());
+    const pubSummary = buildActiveBranchSummary(pubIdx, smPub.getBranch()) as any;
+    const pubTurns = Object.values<any>(pubSummary.recent_turns);
+    expect(pubTurns[0].touched_paths).toEqual(["/Users/dev/workspace/payments/src/RetryQueue.ts"]);
+
+    // 2. A13 + A10 (repeated single unique path): duplicate-title branches with identical follow-up prompt
+    //    differentiate choice criteria via visible conclusion, and two references to one long path still extract path_base
+    const hDup = createHarness();
+    const smDup = createFakeSession("sess-a13-a10");
+    const rootDup = smDup.append({ type: "message", message: { role: "user", content: "Root" } } as any);
+
+    const makeDupBranch = async (id: string, conclusion: string) => {
+      smDup.leafId = rootDup.id;
+      smDup.append({ type: "message", message: { role: "user", content: "按刚才的方案继续，完成后告诉我结论。" } } as any);
+      const a = smDup.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: conclusion },
+            { type: "toolCall", id: `tc-${id}`, name: "read", arguments: { path: "/Users/dev/workspace/payments/src/RetryQueue.ts" } },
+          ],
+        },
+      } as any);
+      const g = smDup.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: `g-${id}`, name: "acm_graft", arguments: {} }] },
+      } as any);
+      await hDup.tools.get("acm_graft")!.execute(
+        `g-${id}`,
+        { to: "root", headline: "阶段小结", payload: "Carry" },
+        undefined,
+        undefined,
+        { sessionManager: smDup },
+      );
+      smDup.append({ type: "message", message: { role: "toolResult", toolCallId: `g-${id}`, toolName: "acm_graft", content: [{ type: "text", text: "ok" }] } } as any);
+      await hDup.emit("turn_end", { outcome: "completed", messageEntryId: g.id, toolResults: [{ isError: false }] }, { sessionManager: smDup });
+      expect(a.id).toBeTruthy();
+    };
+
+    await makeDupBranch("ord", "回调重试导致同一订单被扣两次。");
+    await makeDupBranch("img", "缩略图请求遗漏了缓存键中的尺寸。");
+    smDup.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Active." },
+          { type: "toolCall", id: "tc-act-dup", name: "read", arguments: { path: "/Users/dev/workspace/payments/src/RetryQueue.ts" } },
+        ],
+      },
+    } as any);
+
+    let dupState: any = null;
+    let dupQs: any = null;
+    await hDup.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "看下前面结论", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: smDup,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            dupState = ctx.state;
+            dupQs = ctx.questions;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+    expect(dupState.path_base).toBe("~/workspace/payments/src/");
+    const dupDescs = Object.values<string>(dupQs.which_archived_branch.criteria);
+    expect(new Set(dupDescs).size).toBe(2);
+    expect(dupDescs.some((d) => d.includes("回调重试导致同一订单被扣两次"))).toBe(true);
+    expect(dupDescs.some((d) => d.includes("缩略图请求遗漏了缓存键中的尺寸"))).toBe(true);
+
+    // 3. A10 (evicted outlier branch): an evicted oldest branch with an outlier path (docs/setup.md)
+    //    must not suppress path_base for the retained branches that all live under services/payments/src/.
+    const hPack = createHarness();
+    const smPack = createFakeSession("sess-a10-pack");
+    const rootP = smPack.append({ type: "message", message: { role: "user", content: "Root" } } as any);
+    smPack.leafId = rootP.id;
+    smPack.append({ type: "message", message: { role: "user", content: `旧分支${"甲".repeat(200)}` } } as any);
+    smPack.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: `旧结论${"乙".repeat(200)}` },
+          { type: "toolCall", id: "tc-old-out", name: "read", arguments: { path: "docs/setup.md" } },
+        ],
+      },
+    } as any);
+    for (let i = 1; i <= 55; i++) {
+      smPack.leafId = rootP.id;
+      smPack.append({ type: "message", message: { role: "user", content: `模块${i}排查：${"中文细节内容测试".repeat(28)}` } } as any);
+      smPack.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: `模块${i}结论：${"处理结果说明文本".repeat(28)}` },
+            {
+              type: "toolCall",
+              id: `tc-p-${i}`,
+              name: "codemode",
+              arguments: {
+                code: `const fs = [${Array.from({ length: 8 }, (_, j) => `"services/payments/src/mod${i}/Worker${j}.ts"`).join(",")}]; await Promise.all(fs.map((f) => read(f)));`,
+              },
+            },
+          ],
+        },
+      } as any);
+    }
+    smPack.leafId = rootP.id;
+    smPack.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Active" },
+          { type: "toolCall", id: "tc-p-act", name: "read", arguments: { path: "services/payments/src/index.ts" } },
+        ],
+      },
+    } as any);
+
+    let packState: any = null;
+    let packQs: any = null;
+    await hPack.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "继续检查支付模块", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: smPack,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            packState = ctx.state;
+            packQs = ctx.questions;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+    expect(packState.path_base).toBe("services/payments/src/");
+    expect(JSON.stringify(packState.archived_branches)).not.toContain("docs/setup.md");
+    expect(estimateJevRequestTokens(packState, packQs)).toBeLessThanOrEqual(27_000);
+    expect(JSON.stringify(packState).length).toBeLessThanOrEqual(72_000);
+
+    // 4. A4 (single-variable control): changing ONLY evicted older branches' headlines so they
+    //    collide with retained branches' headlines must NOT downgrade any retained full card to
+    //    compact (choice disambiguation cost is computed on the retained set, not all candidates).
+    const runRepeatSession = async (duplicateOlderHeadlines: boolean) => {
+      const hA4 = createHarness();
+      const smA4 = createFakeSession(`sess-a4-${duplicateOlderHeadlines ? "dup" : "ctrl"}`);
+      const rootA4 = smA4.append({ type: "message", message: { role: "user", content: "Root" } } as any);
+      for (let round = 1; round <= 2; round++) {
+        for (let i = 1; i <= 40; i++) {
+          smA4.leafId = rootA4.id;
+          smA4.append({
+            type: "message",
+            message: { role: "user", content: `第${round}轮核查模块${i}：${"详细排查说明与上下文记录".repeat(18)}` },
+          } as any);
+          smA4.append({
+            type: "message",
+            message: {
+              role: "assistant",
+              content: [
+                { type: "text", text: `第${round}轮结论模块${i}：${"最终确认结果与约束条件".repeat(18)}` },
+                {
+                  type: "toolCall",
+                  id: `tc-a4-${round}-${i}`,
+                  name: "codemode",
+                  arguments: {
+                    code: `const fs = [${Array.from({ length: 10 }, (_, j) => `"services/core/mod${i}/PartWorkerHandler${j}.ts"`).join(",")}]; await Promise.all(fs.map((f) => read(f)));`,
+                  },
+                },
+              ],
+            },
+          } as any);
+          smA4.append({
+            type: "message",
+            message: {
+              role: "toolResult",
+              toolCallId: `tc-a4-${round}-${i}`,
+              toolName: "codemode",
+              content: [{ type: "text", text: "ok" }],
+              details: {
+                verifiedEffects: {
+                  commands: [
+                    { cmd: `bun test core_mod_${i}`, exitCode: 1, errTail: `AssertionError 核心模块校验失败_${round}_${i}` },
+                    { cmd: `tsc --noEmit core_mod_${i}`, exitCode: 2, errTail: `TypeError 类型约束不匹配_${round}_${i}` },
+                  ],
+                },
+              },
+            },
+          } as any);
+          const gCall = smA4.append({
+            type: "message",
+            message: { role: "assistant", content: [{ type: "toolCall", id: `g-a4-${round}-${i}`, name: "acm_graft", arguments: {} }] },
+          } as any);
+          const headline =
+            round === 1 && !duplicateOlderHeadlines ? `历史归档主题_${i}` : `核心模块主题_${i}`;
+          await hA4.tools.get("acm_graft")!.execute(
+            `g-a4-${round}-${i}`,
+            { to: "root", headline, payload: "Carry" },
+            undefined,
+            undefined,
+            { sessionManager: smA4 },
+          );
+          smA4.append({
+            type: "message",
+            message: { role: "toolResult", toolCallId: `g-a4-${round}-${i}`, toolName: "acm_graft", content: [{ type: "text", text: "ok" }] },
+          } as any);
+          await hA4.emit(
+            "turn_end",
+            { outcome: "completed", messageEntryId: gCall.id, toolResults: [{ isError: false }] },
+            { sessionManager: smA4 },
+          );
+        }
+      }
+      smA4.leafId = rootA4.id;
+      smA4.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Active" }] } } as any);
+
+      let capturedState: any = null;
+      let capturedQs: any = null;
+      await hA4.emit(
+        "before_agent_start",
+        { messageType: "user", prompt: "查看最近一轮核查结果", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+        {
+          sessionManager: smA4,
+          model: { contextWindow: 200_000 },
+          modelRegistry: {
+            findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+            classify: async (_m: any, ctx: any) => {
+              capturedState = ctx.state;
+              capturedQs = ctx.questions;
+              return { stopReason: "stop", model: "jev-latest", answers: {} };
+            },
+          },
+        },
+      );
+      return { state: capturedState, qs: capturedQs, sm: smA4 };
+    };
+
+    const dup = await runRepeatSession(true);
+    const dupCards = Object.entries<any>(dup.state.archived_branches);
+    // Ensure round-1 duplicate-headline branches were evicted (only round-2 branches survive)
+    expect(dupCards.length).toBeGreaterThan(15);
+    expect(dupCards.length).toBeLessThan(40);
+    // Every retained Choice criterion must be the short unique headline (no duplicate-title inflation)
+    for (const [k, card] of dupCards) {
+      expect(dup.qs.which_archived_branch.criteria[k]).toBe(card.headline);
+    }
+    // For the newest retained card that degraded to compact (if any), restoring its full card in
+    // the exact final (state, qs) MUST genuinely exceed the 27k-token or 72k-char budget (proving
+    // it was never falsely downgraded by evicted duplicate-title candidates).
+    const compactEntries = dupCards.filter(([, c]) => c.user_ask === undefined);
+    expect(compactEntries.length).toBeGreaterThan(0);
+    const [newestCompactKey] = compactEntries[compactEntries.length - 1]!;
+    const cand = buildArchiveCandidates(
+      dup.sm.getEntries(),
+      dup.sm.getBranch(),
+      dup.sm.getSessionId(),
+      dup.sm.getLeafId(),
+    ).candidates.find((c) => c.semanticKey === newestCompactKey)!;
+    const upgradedState = structuredClone(dup.state);
+    const base = dup.state.path_base ?? "";
+    upgradedState.archived_branches[newestCompactKey] = {
+      headline: cand.headline,
+      user_ask: cand.userAsk,
+      conclusion: cand.conclusion,
+      touched_paths: cand.touchedPaths.map((p) => (base && p.startsWith(base) ? p.slice(base.length) : p)).join(", "),
+      errors: cand.errors.join("; "),
+    };
+    const overTokens = estimateJevRequestTokens(upgradedState, dup.qs) > 27_000;
+    const overChars = JSON.stringify(upgradedState).length > 72_000;
+    expect(overTokens || overChars).toBe(true);
+
+    // 5. Round-2 A2: long headlines colliding after 80-char clip AND 3-way fallback collision
+    //    both disambiguate via visible conclusions without restoring files: or changing semanticKey.
+    const hA2 = createHarness();
+    const smA2 = createFakeSession("sess-r2-a2");
+    const rootA2 = smA2.append({ type: "message", message: { role: "user", content: "Root" } } as any);
+    const addGrafted = async (id: string, ask: string, conclusion: string, headline: string) => {
+      smA2.leafId = rootA2.id;
+      smA2.append({ type: "message", message: { role: "user", content: ask } } as any);
+      smA2.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: conclusion }] } } as any);
+      const g = smA2.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: `g-${id}`, name: "acm_graft", arguments: {} }] },
+      } as any);
+      await hA2.tools.get("acm_graft")!.execute(
+        `g-${id}`,
+        { to: "root", headline, payload: "Carry" },
+        undefined,
+        undefined,
+        { sessionManager: smA2 },
+      );
+      smA2.append({ type: "message", message: { role: "toolResult", toolCallId: `g-${id}`, toolName: "acm_graft", content: [{ type: "text", text: "ok" }] } } as any);
+      await hA2.emit("turn_end", { outcome: "completed", messageEntryId: g.id, toolResults: [{ isError: false }] }, { sessionManager: smA2 });
+    };
+    const sharedPrefix = "Investigate duplicate payment callbacks after retry queue recovery in the integration ";
+    await addGrafted("long1", "Check capture path", "Capture webhook lacked idempotency key.", `${sharedPrefix}capture path`);
+    await addGrafted("long2", "Check refunds path", "Refund job retried after partial write.", `${sharedPrefix}refunds path`);
+    await addGrafted("tri1", "继续核对。", "下一步核对退款流水。", "回放核查");
+    await addGrafted("tri2", "继续核对。", "订单扣款已幂等修复。", "回放核查");
+    await addGrafted("tri3", "下一步核对退款流水。", "退款记录已经补齐。", "回放核查");
+    smA2.leafId = rootA2.id;
+    smA2.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Active" }] } } as any);
+
+    let a2Qs: any = null;
+    await hA2.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "看下退款记录和捕获路径", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: smA2,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            a2Qs = ctx.questions;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+    const a2Descs = Object.values<string>(a2Qs.which_archived_branch.criteria);
+    expect(a2Descs.length).toBe(5);
+    expect(new Set(a2Descs).size).toBe(5);
+    expect(a2Descs.some((d) => d.includes("Capture webhook lacked idempotency key."))).toBe(true);
+    expect(a2Descs.some((d) => d.includes("Refund job retried after partial write."))).toBe(true);
+    expect(a2Descs.some((d) => d.includes("退款记录已经补齐。"))).toBe(true);
   });
 });

@@ -88,6 +88,17 @@ interface ClassifierRegistryLike {
 }
 
 const MAX_STATE_CHARS = 72_000;
+/**
+ * Conservative upper bound on Jev's billed input tokens (base + state + all questions).
+ * TypeSafe Jev enforces a 32,736-token per-question limit by default (HTTP 400 without
+ * Danger-Zone long-context opt-in), and its billing tokenizer inflates CJK (~1.02 tok/char)
+ * and CamelCase code (~0.35-0.42 tok/char). Capping estimated total tokens at 28,000 leaves
+ * ~6k-9k real-token headroom under 32,736 across CJK and code-heavy sessions.
+ */
+const MAX_ESTIMATED_JEV_TOKENS = 27_000;
+const JEV_REQUEST_BASE_TOKENS = 259;
+const CHOICE_CRITERION_PART_MAX_CHARS = 80;
+const CHOICE_INSTRUCTIONS = "Which branch in `archived_branches` is most relevant to `current_user_ask`?";
 const USER_ASK_MAX_CHARS = 2_000;
 const ACTIVE_CARRIED_MAX_CHARS = 1_200;
 const ACTIVE_CARRIED_REFS_MAX = 6;
@@ -99,6 +110,130 @@ const BRANCH_PATHS_MAX = 12;
 const BRANCH_ERRORS_MAX = 3;
 const DUAL_PEAK_SUM_MIN = 0.85;
 const DUAL_PEAK_SECOND_MIN = 0.30;
+
+const HOME_DIR_PREFIX_RE = /^\/(?:Users|home)\/[^/]+\//;
+
+export function shortenHomePath(raw: string): string {
+  return raw.replace(HOME_DIR_PREFIX_RE, "~/");
+}
+
+/**
+ * Finds a shared directory prefix across all paths (after collapsing `/Users/<x>/` or `/home/<x>/`
+ * to `~/`) only when every path shares at least 2 directory segments and >= 12 chars, and stripping
+ * it leaves a non-empty relative path for every entry.
+ */
+export function extractCommonPathBase(rawPaths: readonly string[]): string {
+  const shortened = rawPaths.map(shortenHomePath).filter(Boolean);
+  if (shortened.length < 2) return "";
+  const unique = [...new Set(shortened)];
+
+  const dirPartsList: string[][] = [];
+  for (const p of unique) {
+    const slashIdx = p.lastIndexOf("/");
+    if (slashIdx <= 0) return "";
+    dirPartsList.push(p.slice(0, slashIdx).split("/"));
+  }
+
+  const first = dirPartsList[0]!;
+  let commonLen = first.length;
+  for (let i = 1; i < dirPartsList.length; i++) {
+    const cur = dirPartsList[i]!;
+    const maxCheck = Math.min(commonLen, cur.length);
+    let j = 0;
+    while (j < maxCheck && first[j] === cur[j]) j++;
+    commonLen = j;
+    if (commonLen === 0) return "";
+  }
+
+  const sharedSegs = first.slice(0, commonLen);
+  const nonEmptySegs = sharedSegs.filter((s) => s.length > 0);
+  if (nonEmptySegs.length < 2) return "";
+
+  const base = `${sharedSegs.join("/")}/`;
+  if (base.length < 12) return "";
+  for (const p of unique) {
+    if (!p.startsWith(base) || p.length <= base.length) return "";
+  }
+  return base;
+}
+
+/**
+ * Estimates Jev's billing token count for a string (conservative upper bound calibrated against
+ * live `jev-1.14.0`: ASCII/CamelCase ~0.40 tok/char, non-ASCII/CJK ~1.20 tok/char).
+ */
+export function estimateJevTextTokens(text: string): number {
+  if (!text) return 0;
+  let toks = 0;
+  for (let i = 0; i < text.length; i++) {
+    toks += text.charCodeAt(i) <= 0x7f ? 0.40 : 1.20;
+  }
+  return Math.ceil(toks);
+}
+
+/**
+ * Estimates Jev's billed token count for a structured JSON `state` value, including Jev's
+ * per-node JSON framing overhead (root +0, nested container +2, separator +1, key T(k)+3, str T(s)+2).
+ */
+export function estimateJevStateTokens(val: unknown, isRoot = true): number {
+  if (val === null || val === undefined || typeof val === "boolean" || typeof val === "number") {
+    return estimateJevTextTokens(String(val)) + 1;
+  }
+  if (typeof val === "string") {
+    return estimateJevTextTokens(val) + 2;
+  }
+  if (Array.isArray(val)) {
+    let toks = isRoot ? 0 : 2;
+    if (val.length > 1) toks += val.length - 1;
+    for (const item of val) toks += estimateJevStateTokens(item, false);
+    return toks;
+  }
+  if (typeof val === "object") {
+    let toks = isRoot ? 0 : 2;
+    const entries = Object.entries(val as Record<string, unknown>);
+    if (entries.length > 1) toks += entries.length - 1;
+    for (const [k, v] of entries) {
+      if (v === undefined) continue;
+      toks += estimateJevTextTokens(k) + 3 + estimateJevStateTokens(v, false);
+    }
+    return toks;
+  }
+  return 0;
+}
+
+function estimateJevQuestionTokens(q: ClassifierQuestion): number {
+  let toks = 7 + estimateJevTextTokens(q.instructions);
+  if (q.type === "choice" && q.criteria) {
+    const entries = Object.entries(q.criteria);
+    toks += 4;
+    let hasDesc = false;
+    for (const [k, v] of entries) {
+      toks += 5 + estimateJevTextTokens(k);
+      if (v) hasDesc = true;
+    }
+    if (hasDesc) {
+      toks += 6;
+      for (const [, v] of entries) {
+        toks += 5 + estimateJevTextTokens(v);
+      }
+    }
+  } else if (q.type === "bool" && q.criteria) {
+    toks += 6;
+    if (q.criteria.true) toks += 5 + estimateJevTextTokens(q.criteria.true);
+    if (q.criteria.false) toks += 5 + estimateJevTextTokens(q.criteria.false);
+  }
+  return toks;
+}
+
+export function estimateJevRequestTokens(
+  state: JsonObject,
+  questions: Record<string, ClassifierQuestion>,
+): number {
+  let toks = JEV_REQUEST_BASE_TOKENS + estimateJevStateTokens(state, true);
+  for (const q of Object.values(questions)) {
+    toks += estimateJevQuestionTokens(q);
+  }
+  return toks;
+}
 
 const SEMANTIC_KEY_STOPWORDS = new Set([
   "the",
@@ -503,24 +638,30 @@ function extractSynthesisBlocks(entry: SessionEntry, replacements: ReadonlyMap<s
  * (carried synthesis from the newest visible graft, carried verbatim refs across the effective
  * window, and recent turns including ancestor turns and post-graft assistant completions).
  */
-export function buildActiveBranchSummary(index: SessionIndex, activeBranch: readonly SessionEntry[]): JsonObject {
+interface ActiveBranchData {
+  carriedFromLastGraft?: string;
+  carriedRefs: Record<string, string>;
+  recentTurns: Array<{ key: string; user: string; asst: string; touchedPaths: string[] }>;
+}
+
+function extractActiveBranchData(index: SessionIndex, activeBranch: readonly SessionEntry[]): ActiveBranchData {
   const effective = sliceEffectiveBranch(activeBranch);
-  const out: JsonObject = {};
+  let carriedFromLastGraft: string | undefined;
 
   // 1. Scan visible branch_summary entries on effective window (newest first):
   //    keep synthesis ONLY from the newest visible summary, while collecting carried verbatim refs
   //    across all visible summaries in the effective window.
-  const carriedRefItems: Record<string, string> = {};
+  const carriedRefs: Record<string, string> = {};
   const seenCarried = new Set<string>();
   const appendCarriedRef = (ref: DurableRef) => {
-    if (Object.keys(carriedRefItems).length >= ACTIVE_CARRIED_REFS_MAX) return;
+    if (Object.keys(carriedRefs).length >= ACTIVE_CARRIED_REFS_MAX) return;
     const resolvedLine = resolveDurableRefLine(ref, index);
     if (!resolvedLine || seenCarried.has(ref.entryId) || index.hiddenIds.has(ref.entryId)) return;
     seenCarried.add(ref.entryId);
     const src = index.byId.get(ref.entryId);
     if (!src) return;
     const text = clipText(extractNodeText(src, index.replacements), 320);
-    if (text) carriedRefItems[resolvedLine] = text;
+    if (text) carriedRefs[resolvedLine] = text;
   };
 
   let seenNewestSummary = false;
@@ -531,7 +672,7 @@ export function buildActiveBranchSummary(index: SessionIndex, activeBranch: read
       seenNewestSummary = true;
       const synBlocks = extractSynthesisBlocks(e, index.replacements);
       if (synBlocks.length > 0) {
-        out.carried_from_last_graft = clipText(synBlocks.join(" | "), ACTIVE_CARRIED_MAX_CHARS);
+        carriedFromLastGraft = clipText(synBlocks.join(" | "), ACTIVE_CARRIED_MAX_CHARS);
       }
     }
     if (!index.replacements.has(e.id)) {
@@ -546,9 +687,6 @@ export function buildActiveBranchSummary(index: SessionIndex, activeBranch: read
         }
       }
     }
-  }
-  if (Object.keys(carriedRefItems).length > 0) {
-    out.carried_refs = carriedRefItems;
   }
 
   // 2. Last N non-hidden turns across the full effective active window:
@@ -595,21 +733,75 @@ export function buildActiveBranchSummary(index: SessionIndex, activeBranch: read
   }
   if (cur) turns.push(cur);
 
-  const recentTurns: JsonObject = {};
+  const recentTurns: ActiveBranchData["recentTurns"] = [];
   for (const t of turns.slice(-ACTIVE_RECENT_TURNS_MAX)) {
     const { touchedPaths } = extractTouchedPathsAndErrors(t.entries, index.hiddenIds, index.replacements, 8, 0);
     if (!t.user && !t.asst && touchedPaths.length === 0) continue;
+    recentTurns.push({
+      key: `turn_L${t.line}`,
+      user: t.user,
+      asst: t.asst,
+      touchedPaths,
+    });
+  }
+
+  return {
+    ...(carriedFromLastGraft ? { carriedFromLastGraft } : {}),
+    carriedRefs,
+    recentTurns,
+  };
+}
+
+function renderActiveBranchWireSummary(
+  data: ActiveBranchData,
+  formatPath: (p: string) => string = shortenHomePath,
+): JsonObject {
+  const out: JsonObject = {};
+  if (data.carriedFromLastGraft) {
+    out.carried_from_last_graft = data.carriedFromLastGraft;
+  }
+  if (Object.keys(data.carriedRefs).length > 0) {
+    out.carried_refs = data.carriedRefs;
+  }
+  const recentTurns: JsonObject = {};
+  for (const t of data.recentTurns) {
     const turnObj: JsonObject = {
       ...(t.user ? { user_ask: t.user } : {}),
       ...(t.asst ? { conclusion: t.asst } : {}),
-      ...(touchedPaths.length > 0 ? { touched_paths: touchedPaths } : {}),
+      ...(t.touchedPaths.length > 0 ? { touched_paths: t.touchedPaths.map(formatPath).join(", ") } : {}),
     };
-    recentTurns[`turn_L${t.line}`] = turnObj;
+    recentTurns[t.key] = turnObj;
   }
   if (Object.keys(recentTurns).length > 0) {
     out.recent_turns = recentTurns;
   }
+  if (Object.keys(out).length === 0) {
+    out.status = "empty active branch";
+  }
+  return out;
+}
 
+export function buildActiveBranchSummary(index: SessionIndex, activeBranch: readonly SessionEntry[]): JsonObject {
+  const data = extractActiveBranchData(index, activeBranch);
+  const out: JsonObject = {};
+  if (data.carriedFromLastGraft) {
+    out.carried_from_last_graft = data.carriedFromLastGraft;
+  }
+  if (Object.keys(data.carriedRefs).length > 0) {
+    out.carried_refs = data.carriedRefs;
+  }
+  const recentTurns: JsonObject = {};
+  for (const t of data.recentTurns) {
+    const turnObj: JsonObject = {
+      ...(t.user ? { user_ask: t.user } : {}),
+      ...(t.asst ? { conclusion: t.asst } : {}),
+      ...(t.touchedPaths.length > 0 ? { touched_paths: t.touchedPaths } : {}),
+    };
+    recentTurns[t.key] = turnObj;
+  }
+  if (Object.keys(recentTurns).length > 0) {
+    out.recent_turns = recentTurns;
+  }
   if (Object.keys(out).length === 0) {
     out.status = "empty active branch";
   }
@@ -848,22 +1040,25 @@ export function buildArchiveCandidates(
   return { index, candidates };
 }
 
-function buildChoiceCriterion(cand: ArchiveCandidate, isDuplicateTitle: boolean): string {
+function buildChoiceCriterion(cand: ArchiveCandidate, isDuplicateTitle: boolean, preferConclusion = false): string {
   const parts: string[] = [];
-  if (cand.headline) parts.push(clipText(cand.headline, 140));
-  if (cand.touchedPaths.length > 0) parts.push(`files: ${cand.touchedPaths.slice(0, 6).join(", ")}`);
-  if ((!cand.headline || isDuplicateTitle) && cand.userAsk) {
-    parts.push(clipText(cand.userAsk, 140));
-  } else if ((!cand.headline || isDuplicateTitle) && cand.conclusion) {
-    parts.push(clipText(cand.conclusion, 140));
-  } else if (!cand.headline && !cand.userAsk && cand.excerpt) {
-    parts.push(clipText(cand.excerpt, 140));
+  if (cand.headline) parts.push(clipText(cand.headline, CHOICE_CRITERION_PART_MAX_CHARS));
+  if (!cand.headline || isDuplicateTitle) {
+    if (preferConclusion && cand.conclusion) {
+      parts.push(clipText(cand.conclusion, CHOICE_CRITERION_PART_MAX_CHARS));
+    } else if (cand.userAsk) {
+      parts.push(clipText(cand.userAsk, CHOICE_CRITERION_PART_MAX_CHARS));
+    } else if (cand.conclusion) {
+      parts.push(clipText(cand.conclusion, CHOICE_CRITERION_PART_MAX_CHARS));
+    } else if (!cand.headline && cand.excerpt) {
+      parts.push(clipText(cand.excerpt, CHOICE_CRITERION_PART_MAX_CHARS));
+    }
   }
-  return parts.join(" | ") || cand.displayLabel;
+  return parts.join(" | ") || clipText(cand.displayLabel, CHOICE_CRITERION_PART_MAX_CHARS);
 }
 
-function buildClassifierQuestions(candidates: readonly ArchiveCandidate[]): Record<string, ClassifierQuestion> {
-  const questions: Record<string, ClassifierQuestion> = {
+function buildBoolQuestions(): Record<string, ClassifierQuestion> {
+  return {
     resumes_archived: {
       type: "bool",
       instructions:
@@ -892,6 +1087,10 @@ function buildClassifierQuestions(candidates: readonly ArchiveCandidate[]): Reco
       },
     },
   };
+}
+
+function buildClassifierQuestions(candidates: readonly ArchiveCandidate[]): Record<string, ClassifierQuestion> {
+  const questions = buildBoolQuestions();
 
   if (candidates.length >= 2) {
     const titleCounts = new Map<string, number>();
@@ -902,11 +1101,34 @@ function buildClassifierQuestions(candidates: readonly ArchiveCandidate[]): Reco
     const criteria: Record<string, string> = {};
     for (const c of candidates) {
       const norm = (c.headline ?? c.displayLabel).trim().toLowerCase();
-      criteria[c.semanticKey] = buildChoiceCriterion(c, (titleCounts.get(norm) ?? 0) > 1);
+      criteria[c.semanticKey] = buildChoiceCriterion(c, (titleCounts.get(norm) ?? 0) > 1, false);
+    }
+    // Resolve any post-clip criteria collisions (e.g. long headlines sharing an 80-char prefix,
+    // identical follow-up prompts, or a fallback conclusion colliding with a third branch's prompt)
+    // by switching colliding entries to their visible conclusion (at most 2 passes).
+    const usedConclusion = new Set<string>();
+    for (let pass = 0; pass < 2; pass++) {
+      const descCounts = new Map<string, number>();
+      for (const desc of Object.values(criteria)) {
+        descCounts.set(desc, (descCounts.get(desc) ?? 0) + 1);
+      }
+      let changed = false;
+      for (const c of candidates) {
+        if (usedConclusion.has(c.semanticKey) || !c.conclusion) continue;
+        const cur = criteria[c.semanticKey]!;
+        if ((descCounts.get(cur) ?? 0) <= 1) continue;
+        const alt = buildChoiceCriterion(c, true, true);
+        usedConclusion.add(c.semanticKey);
+        if (alt !== cur) {
+          criteria[c.semanticKey] = alt;
+          changed = true;
+        }
+      }
+      if (!changed) break;
     }
     questions.which_archived_branch = {
       type: "choice",
-      instructions: "Which branch in `archived_branches` is most relevant to `current_user_ask`?",
+      instructions: CHOICE_INSTRUCTIONS,
       criteria,
     };
   }
@@ -1001,78 +1223,102 @@ export function selectArchiveHints(
   return picked.slice(0, maxHints);
 }
 
-function buildWireCard(cand: ArchiveCandidate, compact: boolean): JsonObject {
+function buildWireCard(
+  cand: ArchiveCandidate,
+  compact: boolean,
+  formatPath: (p: string) => string = shortenHomePath,
+): JsonObject {
   if (compact) {
     return {
       ...(cand.headline ? { headline: cand.headline } : { label: cand.displayLabel }),
-      ...(cand.touchedPaths.length > 0 ? { touched_paths: cand.touchedPaths.slice(0, 6) } : {}),
+      ...(cand.touchedPaths.length > 0
+        ? { touched_paths: cand.touchedPaths.slice(0, 6).map(formatPath).join(", ") }
+        : {}),
     };
   }
   return {
     ...(cand.headline ? { headline: cand.headline } : {}),
     ...(cand.userAsk ? { user_ask: cand.userAsk } : {}),
     ...(cand.conclusion ? { conclusion: cand.conclusion } : {}),
-    ...(cand.touchedPaths.length > 0 ? { touched_paths: cand.touchedPaths } : {}),
-    ...(cand.errors.length > 0 ? { errors: cand.errors } : {}),
+    ...(cand.touchedPaths.length > 0 ? { touched_paths: cand.touchedPaths.map(formatPath).join(", ") } : {}),
+    ...(cand.errors.length > 0 ? { errors: cand.errors.join("; ") } : {}),
     ...(cand.excerpt ? { excerpt: cand.excerpt } : {}),
   };
 }
 
+function renderWirePayload(
+  userAsk: string,
+  activeData: ActiveBranchData,
+  selected: ReadonlyArray<{ cand: ArchiveCandidate; compact: boolean }>,
+): { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } {
+  const ordered = selected.slice().sort((a, b) => a.cand.tipLine - b.cand.tipLine);
+  const outboundPaths: string[] = [];
+  for (const t of activeData.recentTurns) {
+    for (const p of t.touchedPaths) outboundPaths.push(p);
+  }
+  for (const { cand, compact } of ordered) {
+    const paths = compact ? cand.touchedPaths.slice(0, 6) : cand.touchedPaths;
+    for (const p of paths) outboundPaths.push(p);
+  }
+  const pathBase = extractCommonPathBase(outboundPaths);
+  const formatPath = (rawPath: string): string => {
+    const shortened = shortenHomePath(rawPath);
+    return pathBase && shortened.startsWith(pathBase) ? shortened.slice(pathBase.length) : shortened;
+  };
+
+  const activeSummary = renderActiveBranchWireSummary(activeData, formatPath);
+  const archivedMap: JsonObject = {};
+  const kept: ArchiveCandidate[] = [];
+  for (const { cand, compact } of ordered) {
+    archivedMap[cand.semanticKey] = buildWireCard(cand, compact, formatPath);
+    kept.push(cand);
+  }
+
+  const state: JsonObject = {
+    current_user_ask: userAsk,
+    ...(pathBase ? { path_base: pathBase } : {}),
+    active_branch: activeSummary,
+    archived_branches: archivedMap,
+  };
+  const questions = buildClassifierQuestions(kept);
+  return { state, questions, kept };
+}
+
 function fitCandidatesToBudget(
   userAsk: string,
-  activeSummary: JsonObject,
+  activeData: ActiveBranchData,
   candidates: readonly ArchiveCandidate[],
-): { state: JsonObject; kept: ArchiveCandidate[] } {
-  const baseJsonLen = JSON.stringify({
-    current_user_ask: userAsk,
-    active_branch: activeSummary,
-    archived_branches: {},
-  }).length;
-  let remaining = Math.max(0, MAX_STATE_CHARS - baseJsonLen);
-
-  // Allocate budget newest-first using exact JSON-serialized lengths so overflow drops oldest
-  // branches first and final JSON.stringify(state).length never exceeds MAX_STATE_CHARS.
+): { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } {
+  // Allocate budget newest-first by evaluating the exact outbound wire state (with path_base
+  // derived from actually retained paths) and exact choice questions under both limits.
   const newestFirst = candidates.slice().sort((a, b) => b.tipLine - a.tipLine);
-  const keptPairs: Array<{ cand: ArchiveCandidate; wire: JsonObject }> = [];
+  const selected: Array<{ cand: ArchiveCandidate; compact: boolean }> = [];
+  let best: { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } | null = null;
+
+  const fits = (trial: { state: JsonObject; questions: Record<string, ClassifierQuestion> }): boolean =>
+    JSON.stringify(trial.state).length <= MAX_STATE_CHARS &&
+    estimateJevRequestTokens(trial.state, trial.questions) <= MAX_ESTIMATED_JEV_TOKENS;
 
   for (const cand of newestFirst) {
-    const keyLen = JSON.stringify(cand.semanticKey).length;
-    const commaLen = keptPairs.length > 0 ? 1 : 0;
-
-    const fullWire = buildWireCard(cand, false);
-    const fullEntryLen = commaLen + keyLen + 1 + JSON.stringify(fullWire).length;
-    if (fullEntryLen <= remaining) {
-      keptPairs.push({ cand, wire: fullWire });
-      remaining -= fullEntryLen;
+    const fullSelected = [...selected, { cand, compact: false }];
+    const fullTrial = renderWirePayload(userAsk, activeData, fullSelected);
+    if (fits(fullTrial)) {
+      selected.push({ cand, compact: false });
+      best = fullTrial;
       continue;
     }
 
-    const compactWire = buildWireCard(cand, true);
-    const compactEntryLen = commaLen + keyLen + 1 + JSON.stringify(compactWire).length;
-    if (compactEntryLen <= remaining) {
-      keptPairs.push({ cand, wire: compactWire });
-      remaining -= compactEntryLen;
+    const compactSelected = [...selected, { cand, compact: true }];
+    const compactTrial = renderWirePayload(userAsk, activeData, compactSelected);
+    if (fits(compactTrial)) {
+      selected.push({ cand, compact: true });
+      best = compactTrial;
       continue;
     }
     break;
   }
 
-  keptPairs.sort((a, b) => a.cand.tipLine - b.cand.tipLine);
-  const archivedMap: JsonObject = {};
-  const kept: ArchiveCandidate[] = [];
-  for (const { cand, wire } of keptPairs) {
-    archivedMap[cand.semanticKey] = wire;
-    kept.push(cand);
-  }
-
-  return {
-    kept,
-    state: {
-      current_user_ask: userAsk,
-      active_branch: activeSummary,
-      archived_branches: archivedMap,
-    },
-  };
+  return best ?? renderWirePayload(userAsk, activeData, []);
 }
 
 export interface EvaluateArchiveHintsInput {
@@ -1117,11 +1363,9 @@ export async function evaluateArchiveHints(input: EvaluateArchiveHintsInput): Pr
   const userAsk = clipText(input.userPrompt, USER_ASK_MAX_CHARS);
   if (!userAsk) return [];
 
-  const activeSummary = buildActiveBranchSummary(index, input.activeBranch);
-  const { state, kept } = fitCandidatesToBudget(userAsk, activeSummary, candidates);
+  const activeData = extractActiveBranchData(index, input.activeBranch);
+  const { state, questions, kept } = fitCandidatesToBudget(userAsk, activeData, candidates);
   if (kept.length === 0) return [];
-
-  const questions = buildClassifierQuestions(kept);
   const ac = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
 
