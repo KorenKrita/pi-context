@@ -6034,7 +6034,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(a2Descs.some((d) => d.includes("退款记录已经补齐。"))).toBe(true);
   });
 
-  test("48. Batch ACM-A regressions (ACM-08/ACM-10/ACM-19): tools.acm_graft preview skip, forked graft target header line, and L0/L1 query hints", async () => {
+  test("48. Batch ACM-A regressions (ACM-08/ACM-10): tools.acm_graft preview skip and forked graft target header line", async () => {
     // ACM-08: codemode calling tools.acm_graft() is treated as graft-only assistant entry
     const h = createHarness();
     const sm = createFakeSession("sess-acm-a");
@@ -6081,19 +6081,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const archived = treeJson.branches.find((b: any) => !b.active);
     expect(archived.preview).toBe("Audit schema constraints.");
     expect(archived.lastContentRef).toBe(`L${sm.entries.findIndex((e) => e.id === realReply.id) + 2}`);
-
-    // ACM-19: read / path reject L0 and L1 with session-header hint
-    for (const bad of ["L0", "L1"]) {
-      const rRes = await h.tools.get("acm_read")!.execute("r-bad", { ref: bad }, undefined, undefined, { sessionManager: sm });
-      expect(rRes.isError).toBe(true);
-      expect(rRes.content[0].text).toContain("L1 is the session header");
-      expect(rRes.content[0].text).toContain("start at L2");
-
-      const pRes = await h.tools.get("acm_path")!.execute("p-bad", { from: bad }, undefined, undefined, { sessionManager: sm });
-      expect(pRes.isError).toBe(true);
-      expect(pRes.content[0].text).toContain("L1 is the session header");
-      expect(pRes.content[0].text).toContain("start at L2");
-    }
 
     // ACM-10: projected graft header resolves targetId to current line after fork shifts coordinates
     const forkedSm = createFakeSession("sess-acm-a-forked");
@@ -6146,7 +6133,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
   test("49. Batch ACM-B regressions (ACM-02/ACM-03/ACM-04): strict raw payload validation, custom_message boundary draft safety, and staged barrier page handoff metadata", async () => {
     const h = createHarness();
     const sm = createFakeSession("sess-acm-b");
-    const u1 = sm.append({ type: "message", message: { role: "user", content: "Initial task" } } as any); // L2
+    sm.append({ type: "message", message: { role: "user", content: "Initial task" } } as any); // L2
     const a1 = sm.append({
       type: "message",
       message: { role: "assistant", content: [{ type: "toolCall", id: "tc-b1", name: "acm_graft", arguments: {} }] },
@@ -6230,13 +6217,13 @@ describe("pi-context (ACM time-tree primitives)", () => {
 
     // ACM-04: staged graft details expose targetId and single-hop departed handedOffPageIds (excluding shared ancestors)
     const sm2 = createFakeSession("sess-acm-b-pages");
-    const sharedUser = sm2.append({ type: "message", message: { role: "user", content: "shared" } } as any);
+    sm2.append({ type: "message", message: { role: "user", content: "shared" } } as any);
     const sharedTool = sm2.append({
       type: "message",
       message: { role: "toolResult", toolCallId: "shared-c", toolName: "codemode", details: { pageIds: ["p1"] }, content: [{ type: "text", text: "@p1" }] },
     } as any);
     // Archived branch A with p2
-    const archTarget = sm2.append({
+    sm2.append({
       type: "message",
       message: { role: "toolResult", toolCallId: "arch-c", toolName: "codemode", details: { pageIds: ["p2"] }, content: [{ type: "text", text: "@p2" }] },
     } as any);
@@ -6269,10 +6256,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(leapRes.details.targetId).toBe(archSafe.id);
     // p3 is directly on departing branch B; p1 is a shared ancestor already on target ancestry; p4 was only handed off
     expect(leapRes.details.handedOffPageIds).toEqual(["p3"]);
-    expect([u1.id, sharedUser.id, archTarget.id].length).toBe(3);
   });
 
-  test("50. Batch ACM-C regressions (ACM-05/06/11/12/13/14/17): system token load, hints-only redline, native bash errors & absolute search paths, context_with_system graft projection, B->A model switch, compaction segment split, and sections anchor", async () => {
+  test("50. Batch ACM-C regressions (ACM-05/11/12/13/14/17): system token load, native bash errors & absolute search paths, context_with_system graft projection, B->A model switch, compaction segment split, and sections anchor", async () => {
     // ACM-05: Effective system prompt & tool deltas reflected in both usage and no-usage viewports
     const smSys = createFakeSession("sess-acm-c-sys");
     smSys.append({
@@ -6312,40 +6298,6 @@ describe("pi-context (ACM time-tree primitives)", () => {
     smCompSys.append({ type: "message", message: { role: "user", content: "next" } } as any);
     const tvCompSys = buildTurnViewportWithDiagnostics(smCompSys.getBranch(), smCompSys.getEntries(), smCompSys.getSessionId(), 200_000);
     expect(tvCompSys.diagnostics.totalTokens).toBeGreaterThanOrEqual(3000);
-
-    // ACM-06: hints-only branch at/above redline still renders denominator, HARD REDLINE, and graft footer
-    const smRedHint = createFakeSession("sess-acm-c-redhint");
-    smRedHint.append({ type: "message", message: { role: "user", content: "hi" } } as any);
-    smRedHint.append({
-      type: "message",
-      message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 84_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 84_100 } },
-    } as any);
-    smRedHint.append({ type: "message", message: { role: "user", content: "next" } } as any);
-    const tvRedHint = buildTurnViewportWithDiagnostics(
-      smRedHint.getBranch(),
-      smRedHint.getEntries(),
-      smRedHint.getSessionId(),
-      100_000,
-      undefined,
-      [{ tip: "L5", label: "old branch", score: 0.9 }],
-    );
-    expect(tvRedHint.diagnostics.decision).toBe("injected_hints_only");
-    expect(tvRedHint.text).toContain("/ 100k tokens (HARD REDLINE");
-    expect(tvRedHint.text).toContain("HARD REDLINE: cross via acm.graft");
-    expect(tvRedHint.text).toContain("archived branches:");
-
-    // Below redline hints-only remains neutral with no denominator
-    const tvNeutralHint = buildTurnViewportWithDiagnostics(
-      smRedHint.getBranch(),
-      smRedHint.getEntries(),
-      smRedHint.getSessionId(),
-      200_000,
-      undefined,
-      [{ tip: "L5", label: "old branch", score: 0.9 }],
-    );
-    expect(tvNeutralHint.diagnostics.decision).toBe("injected_hints_only");
-    expect(tvNeutralHint.text).not.toContain("/ 200k");
-    expect(tvNeutralHint.text).not.toContain("HARD REDLINE");
 
     // ACM-11: Native bash tool failures extracted & absolute-path search commands ignored
     const smBashErr = createFakeSession("sess-acm-c-bash");

@@ -604,53 +604,15 @@ export function prepareGraft(
     };
   }
 
-  // Normalize & validate payload blocks
+  // Resolve & validate payload references (shape already verified by validateRawGraftPayload)
   const blocks: GraftBlock[] = [];
   if (typeof rawPayload === "string") {
-    const text = cleanText(rawPayload).trim();
-    if (!text) {
-      return { ok: false, code: "EMPTY_PAYLOAD", message: "Graft payload string must be non-empty.", diagnostics: targetDiag };
-    }
-    blocks.push({ kind: "synthesis", text });
-  } else if (Array.isArray(rawPayload)) {
-    if (rawPayload.length === 0) {
-      return { ok: false, code: "EMPTY_PAYLOAD", message: "Graft payload array must contain at least one block.", diagnostics: targetDiag };
-    }
-    if (rawPayload.length > MAX_GRAFT_BLOCKS) {
-      return {
-        diagnostics: targetDiag,
-        ok: false,
-        code: "TOO_MANY_BLOCKS",
-        message: `Graft payload has ${rawPayload.length} blocks (max ${MAX_GRAFT_BLOCKS}). Consolidate related synthesis notes.`,
-      };
-    }
-    for (let i = 0; i < rawPayload.length; i++) {
-      const item = rawPayload[i];
-      if (!item || typeof item !== "object" || Array.isArray(item)) {
-        return {
-          diagnostics: targetDiag,
-          ok: false,
-          code: "INVALID_BLOCK",
-          message: `Payload block #${i} must be { ref }, { range: [start, end] }, or { text, refs? }.`,
-        };
-      }
-      const rec = item as Record<string, unknown>;
-      const hasRef = "ref" in rec && rec.ref !== undefined;
-      const hasRange = "range" in rec && rec.range !== undefined;
-      const hasText = "text" in rec && rec.text !== undefined;
-      const kindCount = (hasRef ? 1 : 0) + (hasRange ? 1 : 0) + (hasText ? 1 : 0);
-      if (kindCount > 1) {
-        return {
-          diagnostics: targetDiag,
-          ok: false,
-          code: "INVALID_BLOCK",
-          message: `Payload block #${i} must specify exactly one of { ref }, { range: [start, end] }, or { text, refs? }.`,
-        };
-      }
-      if (hasRef) {
-        if (typeof rec.ref !== "string") {
-          return { ok: false, code: "INVALID_REF", message: `Payload block #${i} ref must be a string.` };
-        }
+    blocks.push({ kind: "synthesis", text: cleanText(rawPayload).trim() });
+  } else {
+    const rawBlocks = rawPayload as Array<Record<string, unknown>>;
+    for (let i = 0; i < rawBlocks.length; i++) {
+      const rec = rawBlocks[i]!;
+      if (typeof rec.ref === "string") {
         const resolved = resolveRefEntryId(rec.ref, i, "ref");
         if (!resolved.ok) return failWithTarget(resolved);
         const entry = index.byId.get(resolved.entryId)!;
@@ -665,21 +627,8 @@ export function prepareGraft(
         }
         const durable = makeDurableRef(index, resolved.entryId)!;
         blocks.push({ kind: "verbatim", ref: durable });
-      } else if (hasRange) {
-        const rawRange = rec.range;
-        if (
-          !Array.isArray(rawRange) ||
-          rawRange.length !== 2 ||
-          typeof rawRange[0] !== "string" ||
-          typeof rawRange[1] !== "string"
-        ) {
-          return {
-            diagnostics: targetDiag,
-            ok: false,
-            code: "INVALID_RANGE",
-            message: `Payload block #${i} range must be a 2-element tuple [start, end] of coordinate strings.`,
-          };
-        }
+      } else if (Array.isArray(rec.range)) {
+        const rawRange = rec.range as [string, string];
         const startRes = resolveRefEntryId(rawRange[0], i, "range start", false);
         if (!startRes.ok) return failWithTarget(startRes);
         const endRes = resolveRefEntryId(rawRange[1], i, "range end", true);
@@ -754,25 +703,13 @@ export function prepareGraft(
           end: refs[refs.length - 1]!,
           refs,
         });
-      } else if (hasText) {
-        if (typeof rec.text !== "string") {
-          return { ok: false, code: "INVALID_BLOCK", message: `Payload block #${i} text must be a string.` };
-        }
-        const text = cleanText((item as { text: string }).text).trim();
-        if (!text) {
-          return { ok: false, code: "EMPTY_BLOCK", message: `Payload block #${i} synthesis text must be non-empty.` };
-        }
-        const rawRefs = (item as { refs?: unknown }).refs;
+      } else {
+        const text = cleanText(rec.text as string).trim();
+        const rawRefs = rec.refs as string[] | undefined;
         let resolvedRefs: DurableRef[] | undefined;
         if (rawRefs !== undefined) {
-          if (!Array.isArray(rawRefs)) {
-            return { ok: false, code: "INVALID_REFS", message: `Payload block #${i} refs must be an array of "L<n>" strings.` };
-          }
           resolvedRefs = [];
           for (const rr of rawRefs) {
-            if (typeof rr !== "string") {
-              return { ok: false, code: "INVALID_REFS", message: `Payload block #${i} contains a non-string provenance ref.` };
-            }
             const resolved = resolveRefEntryId(rr, i, "provenance ref");
             if (!resolved.ok) return failWithTarget(resolved);
             resolvedRefs.push(makeDurableRef(index, resolved.entryId)!);
@@ -783,22 +720,8 @@ export function prepareGraft(
           text,
           ...(resolvedRefs && resolvedRefs.length > 0 ? { refs: resolvedRefs } : {}),
         });
-      } else {
-        return {
-          diagnostics: targetDiag,
-          ok: false,
-          code: "INVALID_BLOCK",
-          message: `Payload block #${i} must contain "ref", "range", or "text".`,
-        };
       }
     }
-  } else {
-    return {
-      diagnostics: targetDiag,
-      ok: false,
-      code: "INVALID_PAYLOAD",
-      message: "Graft payload must be a non-empty string or an array of { ref } / { range: [start, end] } / { text, refs? } blocks.",
-    };
   }
 
   // Budget pre-check: ensure system/tools overhead + calibrated target ancestry + expanded graft payload fits safe input budget
