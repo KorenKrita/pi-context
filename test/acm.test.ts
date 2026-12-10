@@ -25,7 +25,7 @@ import {
   type AcmGraftDetails,
   type MidTurnBaseline,
 } from "../src/index.js";
-import { collectDepartedPageIds } from "../src/graft.js";
+import { collectDepartedPageIds, projectAcmContextWithDiagnostics } from "../src/graft.js";
 import { estimateJevRequestTokens, extractCommonPathBase, shortenHomePath } from "../src/archive-hints.js";
 
 type HostSessionManagerSurface = Pick<
@@ -51,6 +51,7 @@ interface RegisteredToolEntry {
   promptSnippet?: string;
   parameters?: unknown;
   outputSchema?: unknown;
+  prepareArguments?: (args: unknown) => unknown;
   execute: (...args: any[]) => Promise<any>;
 }
 
@@ -6028,5 +6029,114 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(a2Descs.some((d) => d.includes("Capture webhook lacked idempotency key."))).toBe(true);
     expect(a2Descs.some((d) => d.includes("Refund job retried after partial write."))).toBe(true);
     expect(a2Descs.some((d) => d.includes("退款记录已经补齐。"))).toBe(true);
+  });
+
+  test("48. Batch ACM-A regressions (ACM-08/ACM-10/ACM-19): tools.acm_graft preview skip, forked graft target header line, and L0/L1 query hints", async () => {
+    // ACM-08: codemode calling tools.acm_graft() is treated as graft-only assistant entry
+    const h = createHarness();
+    const sm = createFakeSession("sess-acm-a");
+    sm.append({ type: "message", message: { role: "user", content: "Check schema constraints." } } as any);
+    const realReply = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Audit schema constraints." }] },
+    } as any);
+    const graftCall = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "cm-raw-graft",
+            name: "codemode",
+            arguments: { code: 'await tools.acm_graft({to:"root",headline:"Schema constraints",payload:"carry-D"});' },
+          },
+        ],
+      },
+    } as any);
+    await h.tools.get("acm_graft")!.execute(
+      "cm-raw-graft",
+      { to: "root", headline: "Schema constraints", payload: "carry-D" },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "cm-raw-graft",
+        toolName: "codemode",
+        content: [{ type: "text", text: "" }],
+        details: { barrier: { tool: "acm_graft", ok: true }, result: { ok: true } },
+      },
+    } as any);
+    await h.emit("turn_end", { outcome: "completed", messageEntryId: graftCall.id, toolResults: [{ isError: false }] }, { sessionManager: sm });
+
+    const treeRes = await h.tools.get("acm_tree")!.execute("t1", {}, undefined, undefined, { sessionManager: sm });
+    const treeJson = JSON.parse(treeRes.content[0].text);
+    const archived = treeJson.branches.find((b: any) => !b.active);
+    expect(archived.preview).toBe("Audit schema constraints.");
+    expect(archived.lastContentRef).toBe(`L${sm.entries.findIndex((e) => e.id === realReply.id) + 2}`);
+
+    // ACM-19: read / path reject L0 and L1 with session-header hint
+    for (const bad of ["L0", "L1"]) {
+      const rRes = await h.tools.get("acm_read")!.execute("r-bad", { ref: bad }, undefined, undefined, { sessionManager: sm });
+      expect(rRes.isError).toBe(true);
+      expect(rRes.content[0].text).toContain("L1 is the session header");
+      expect(rRes.content[0].text).toContain("start at L2");
+
+      const pRes = await h.tools.get("acm_path")!.execute("p-bad", { from: bad }, undefined, undefined, { sessionManager: sm });
+      expect(pRes.isError).toBe(true);
+      expect(pRes.content[0].text).toContain("L1 is the session header");
+      expect(pRes.content[0].text).toContain("start at L2");
+    }
+
+    // ACM-10: projected graft header resolves targetId to current line after fork shifts coordinates
+    const forkedSm = createFakeSession("sess-acm-a-forked");
+    const targetNode = forkedSm.append({ type: "message", message: { role: "user", content: "Anchor target" } } as any); // L2
+    const summaryEntry = forkedSm.append({
+      type: "branch_summary",
+      fromId: "missing-old-origin",
+      summary: "carried",
+      details: {
+        kind: "acm_graft",
+        target: "L15",
+        targetId: targetNode.id,
+        origin: { sessionId: "sess-old", entryId: "missing-old-origin", line: 18 },
+        blocks: [{ kind: "synthesis", text: "summary" }],
+      },
+    } as any);
+    const projected = projectAcmContextWithDiagnostics(
+      [{ role: "branchSummary", summary: "carried", fromId: "missing-old-origin", timestamp: new Date(summaryEntry.timestamp).getTime() } as any],
+      forkedSm.getBranch(),
+      forkedSm.getEntries(),
+      forkedSm.getSessionId(),
+    );
+    const headerText = (projected.messages[0] as any).content[0].text as string;
+    expect(headerText).toContain("[ACM GRAFT · to L2 · origin L18 (unavailable)]");
+    expect(headerText).not.toContain("to L15");
+
+    // When targetId is absent from the forked session, mark target unavailable instead of claiming old line
+    const missingSm = createFakeSession("sess-acm-a-missing");
+    const missingSummary = missingSm.append({
+      type: "branch_summary",
+      fromId: "missing-old-origin",
+      summary: "carried",
+      details: {
+        kind: "acm_graft",
+        target: "L15",
+        targetId: "nonexistent-target-id",
+        origin: { sessionId: "sess-old", entryId: "missing-old-origin", line: 18 },
+        blocks: [{ kind: "synthesis", text: "summary" }],
+      },
+    } as any);
+    const missingProj = projectAcmContextWithDiagnostics(
+      [{ role: "branchSummary", summary: "carried", fromId: "missing-old-origin", timestamp: new Date(missingSummary.timestamp).getTime() } as any],
+      missingSm.getBranch(),
+      missingSm.getEntries(),
+      missingSm.getSessionId(),
+    );
+    expect((missingProj.messages[0] as any).content[0].text).toContain("[ACM GRAFT · to L15 (unavailable) · origin L18 (unavailable)]");
   });
 });

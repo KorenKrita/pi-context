@@ -26,6 +26,7 @@ import {
   extractGraftSummaryPreview,
   extractVisibleToolResultText,
   isGraftOnlyAssistantEntry,
+  resolveGraftTargetDisplay,
   isGraftStagedToolResult,
   normalizeHeadline,
   resolveBranchHeadline,
@@ -208,16 +209,6 @@ export const SearchOutputSchema = Type.Object({
   ),
 });
 
-function resolveGraftTargetDisplay(d: Partial<AcmGraftDetails>, index: SessionIndex): string | undefined {
-  if (typeof d.target !== "string") return undefined;
-  if (parseLineRef(d.target) === null) return d.target;
-  if (typeof d.targetId === "string" && !index.hiddenIds.has(d.targetId)) {
-    const line = index.lineById.get(d.targetId);
-    if (line !== undefined) return formatLine(line);
-  }
-  return undefined;
-}
-
 export function buildTreePayload(index: SessionIndex, activeBranch: readonly SessionEntry[], activeLeafId: string | null) {
   const activeSet = new Set(activeBranch.map((e) => e.id));
   const headlineMaps = buildDepartedHeadlineMaps(index);
@@ -366,7 +357,10 @@ export function buildPathPayload(
   if (params.from !== undefined) {
     const fromLine = parseLineRef(params.from);
     if (fromLine === null) {
-      return { error: `Invalid from coordinate ${JSON.stringify(params.from)}; expected "L<n>".` };
+      const headerHint = /^L[01]$/i.test(params.from.trim())
+        ? " (L1 is the session header; valid node coordinates start at L2)"
+        : "";
+      return { error: `Invalid from coordinate ${JSON.stringify(params.from)}${headerHint}; expected "L<n>".` };
     }
     const fromId = index.idByLine.get(fromLine);
     if (!fromId || index.hiddenIds.has(fromId)) {
@@ -699,7 +693,10 @@ export function buildTurnsPathPayload(
 export function buildReadPayload(index: SessionIndex, params: Static<typeof ReadParams>) {
   const line = parseLineRef(params.ref);
   if (line === null) {
-    return { error: `Invalid ref ${JSON.stringify(params.ref)}; expected "L<n>".` };
+    const headerHint = /^L[01]$/i.test(params.ref.trim())
+      ? " (L1 is the session header; valid node coordinates start at L2)"
+      : "";
+    return { error: `Invalid ref ${JSON.stringify(params.ref)}${headerHint}; expected "L<n>".` };
   }
   const entryId = index.idByLine.get(line);
   if (!entryId || index.hiddenIds.has(entryId)) {

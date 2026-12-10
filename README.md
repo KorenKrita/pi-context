@@ -46,7 +46,7 @@ git clone https://github.com/KorenKrita/pi-context.git
 pi -e ./pi-context/src/index.ts
 ```
 
-安装后，Pi 会自动注册 5 个 `acm_*` 工具，并在系统提示中注入 `<acm_core>` 引导与临时 `<acm_view>` 视口。
+安装后，Pi 会自动注册 5 个 `acm_*` 工具，在系统提示中注入 `<acm_core>` 引导，并在轮界用户消息和轮中尾部工具结果上附带临时 `<acm_view>` 视口。
 
 ### 2. 搭配 `pi-codemode`（推荐）
 

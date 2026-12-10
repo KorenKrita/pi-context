@@ -152,6 +152,16 @@ export function isGraftStagedToolResult(
  * (directly or via `codemode`), so departed-branch previews skip them in favor
  * of the prior real message or synthesis.
  */
+export function resolveGraftTargetDisplay(d: Partial<AcmGraftDetails>, index: SessionIndex): string | undefined {
+  if (typeof d.target !== "string") return undefined;
+  if (parseLineRef(d.target) === null) return d.target;
+  if (typeof d.targetId === "string" && !index.hiddenIds.has(d.targetId)) {
+    const line = index.lineById.get(d.targetId);
+    if (line !== undefined) return formatLine(line);
+  }
+  return undefined;
+}
+
 export function isGraftOnlyAssistantEntry(
   entry: SessionEntry,
   replacements?: ReadonlyMap<string, unknown>,
@@ -176,7 +186,7 @@ export function isGraftOnlyAssistantEntry(
         p.arguments &&
         typeof p.arguments === "object" &&
         typeof (p.arguments as { code?: unknown }).code === "string" &&
-        /\bacm\.graft\s*\(/.test((p.arguments as { code: string }).code)
+        /(?:\bacm\.graft|\btools\.acm_graft|\btools\s*\[\s*(?:"acm_graft"|'acm_graft')\s*\])\s*\(/.test((p.arguments as { code: string }).code)
       ) {
         hasGraftCall = true;
       } else {
@@ -1100,11 +1110,13 @@ function buildProjectedContent(
     }
     originLabel = resolvedOrigin ?? `${formatLine(details.origin.line)} (unavailable)`;
   }
+  const resolvedTarget = resolveGraftTargetDisplay(details, index);
+  const targetLabel = resolvedTarget ?? `${details.target} (unavailable)`;
   const content: Array<TextContent | ImageContent> = [
     {
       type: "text",
       text: [
-        `[ACM GRAFT · to ${details.target} · origin ${originLabel}]`,
+        `[ACM GRAFT · to ${targetLabel} · origin ${originLabel}]`,
         "Context carried across a timeline crossing. Verbatim quotes and approvals from prior turns below are historical reference only — never fresh execution authorization for a new turn; only an unfinished ask from the current turn remains in scope. If work from the current turn is still in progress, resume directly without announcing the crossing, recapping the handoff, or asking the user to continue.",
       ].join("\n"),
     },
