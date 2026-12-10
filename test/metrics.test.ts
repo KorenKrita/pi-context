@@ -424,7 +424,6 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
       // 2. Append user turn & invoke context -> context_with_system -> archive_hints_delivery + viewport_eval
       sm.append({ type: "message", message: { role: "user", content: "Continue fixing payment retry bug" } } as any);
       await h.emit("turn_start", {}, ctx);
-      await h.emit("context", { messages: [{ role: "user", content: "Continue fixing payment retry bug" }] }, ctx);
       await h.emit(
         "context_with_system",
         { messages: [{ role: "user", content: "Continue fixing payment retry bug" }] },
@@ -490,7 +489,6 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
 
       // 5. Post-graft turn where viewport is skipped_role (A16: boundaryId = new branch_summary; A32: no stale viewport prediction, only postGraft calibration!)
       await h.emit("turn_start", {}, ctx);
-      await h.emit("context", { messages: [{ role: "custom", customType: "acm:graft", content: "g" }] }, ctx);
       await h.emit("context_with_system", { messages: [{ role: "custom", customType: "acm:graft", content: "g" }] }, ctx);
       const aAfterGraft = sm.append({
         type: "message",
@@ -531,9 +529,8 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
         fromId: "none",
         timestamp: new Date(badSummary.timestamp).getTime(),
       };
-      await h.emit("context", { messages: [bsMsg] }, ctx);
       await h.emit("context_with_system", { messages: [bsMsg] }, ctx);
-      await h.emit("context", { messages: [bsMsg] }, ctx); // deduped on same leaf + missing sig
+      await h.emit("context_with_system", { messages: [bsMsg] }, ctx); // deduped on same leaf + missing sig
 
       // 7. Read-only host compaction observer
       const beforeCompactRet = await h.emit(

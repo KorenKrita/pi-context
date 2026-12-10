@@ -401,7 +401,11 @@ function isBenignSearchCommand(cmd: string): boolean {
   pipes.push(trimmed.slice(segStart).trim());
   if (pipes.some((p) => !p)) return false;
 
-  const stripEnv = (seg: string) => seg.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+/, "").trim();
+  const stripEnv = (seg: string) =>
+    seg
+      .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+/, "")
+      .replace(/^\/(?:[^\s/]+\/)+(?=\S)/, "")
+      .trim();
   const isSearchCmd = (s: string) => /^(?:rg|grep|egrep|fgrep|ag|git\s+grep|fd|fdfind|diff|cmp)\b/.test(s);
   const isFilterCmd = (s: string) =>
     isSearchCmd(s) || /^(?:head|tail|wc|sort|uniq|cut|tr)\b/.test(s);
@@ -518,6 +522,16 @@ function extractTouchedPathsAndErrors(
 ): { touchedPaths: string[]; errors: string[] } {
   const paths = new Set<string>();
   const errors: string[] = [];
+  const bashCmdByCallId = new Map<string, string>();
+  const pushCmdError = (cmdName: string, exitCode: number, errTail?: string) => {
+    if (exitCode === 0 || maxErrors <= 0) return;
+    if (isBenignSearchCommand(cmdName)) return;
+    const tail = errTail ? errTail.trim() : "";
+    const msg = clipText(`${cmdName} (exit=${exitCode})${tail ? `: ${tail}` : ""}`, 120);
+    if (errors.length < maxErrors && !errors.includes(msg)) {
+      errors.push(msg);
+    }
+  };
 
   const addPath = (raw: string) => {
     const cleaned = raw.trim().replace(/^['"`]|['"`]$/g, "");
@@ -537,22 +551,68 @@ function extractTouchedPathsAndErrors(
       for (const c of fx.commands) {
         if (c.exitCode !== undefined && c.exitCode !== null && c.exitCode !== 0) {
           const cmdName = c.command || c.cmd || "cmd";
-          if (isBenignSearchCommand(cmdName)) continue;
-          const msg = clipText(`${cmdName} (exit=${c.exitCode})${c.errTail ? `: ${c.errTail}` : ""}`, 120);
-          if (errors.length < maxErrors && !errors.includes(msg)) {
-            errors.push(msg);
-          }
+          pushCmdError(cmdName, c.exitCode, c.errTail);
+        }
+      }
+    }
+
+    if (maxErrors > 0 && e.type === "message" && e.message.role === "bashExecution") {
+      const bm = e.message as { command?: unknown; exitCode?: unknown; output?: unknown };
+      const exitCode = typeof bm.exitCode === "number" ? bm.exitCode : null;
+      if (exitCode !== null && exitCode !== 0) {
+        const cmdName = typeof bm.command === "string" && bm.command.trim() ? bm.command.trim() : "bash";
+        const outLines =
+          typeof bm.output === "string"
+            ? cleanText(bm.output)
+                .split("\n")
+                .map((l) => l.trim())
+                .filter(Boolean)
+            : [];
+        pushCmdError(cmdName, exitCode, outLines.at(-1));
+      }
+    }
+
+    if (maxErrors > 0 && e.type === "message" && e.message.role === "toolResult") {
+      const tr = e.message as {
+        toolName?: unknown;
+        toolCallId?: unknown;
+        isError?: unknown;
+        details?: { exitCode?: unknown };
+      };
+      if (tr.toolName === "bash") {
+        const rawText = cleanText(extractNodeText(e, replacements));
+        const exitMatch = /Command exited with code (-?\d+)/i.exec(rawText);
+        const exitCode =
+          typeof tr.details?.exitCode === "number"
+            ? tr.details.exitCode
+            : exitMatch
+              ? Number(exitMatch[1])
+              : tr.isError === true
+                ? 1
+                : 0;
+        if (exitCode !== 0) {
+          const cmdName =
+            (typeof tr.toolCallId === "string" ? bashCmdByCallId.get(tr.toolCallId) : undefined) ?? "bash";
+          const tailLines = rawText
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0 && !/^Command exited with code -?\d+/i.test(l));
+          pushCmdError(cmdName, exitCode, tailLines.at(-1));
         }
       }
     }
 
     if (e.type === "message" && e.message.role === "assistant" && Array.isArray(e.message.content)) {
       const isCommittedGraftBarrier = committedGraftAssistantIds?.has(e.id) === true;
-      for (const block of e.message.content as Array<{ type?: unknown; name?: unknown; arguments?: unknown }>) {
+      for (const block of e.message.content as Array<{ type?: unknown; id?: unknown; name?: unknown; arguments?: unknown }>) {
         if (block?.type !== "toolCall") continue;
         const args = (block.arguments && typeof block.arguments === "object"
           ? block.arguments
           : {}) as Record<string, unknown>;
+        if (block.name === "bash" && typeof block.id === "string" && typeof args.command === "string") {
+          const cmd = cleanText(args.command).replace(/\s+/g, " ").trim();
+          if (cmd) bashCmdByCallId.set(block.id, cmd);
+        }
         if (typeof args.path === "string") addPath(args.path);
         if (typeof args.file_path === "string") addPath(args.file_path);
         if (block.name === "codemode" && typeof args.code === "string") {

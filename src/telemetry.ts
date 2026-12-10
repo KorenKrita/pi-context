@@ -63,7 +63,11 @@ function scanBranchBoundaries(branch: readonly SessionEntry[]): {
   for (let i = 0; i < branch.length; i++) {
     const e = branch[i]!;
     rawPos.set(e.id, i);
-    if (e.type === "compaction" || e.type === "branch_summary" || e.type === "context_edit") {
+    if (e.type === "compaction" || e.type === "branch_summary") {
+      boundaryRawIdx = i;
+      selectedModelKey = null;
+      physicalModelKey = null;
+    } else if (e.type === "context_edit") {
       boundaryRawIdx = i;
     } else if (e.type === "model_change") {
       const key = modelIdentityKey(e);
@@ -87,6 +91,7 @@ function scanBranchBoundaries(branch: readonly SessionEntry[]): {
         if (physicalModelKey !== null && key !== physicalModelKey) {
           // Physical provider/model switched under an unchanged virtual selection: start new segment at this reply.
           boundaryRawIdx = i - 1;
+          selectedModelKey = null;
         }
         physicalModelKey = key;
       }
@@ -622,6 +627,87 @@ function formatSegmentLine(seg: ScaledSegment): string {
   return `  ${range}  ${fmtK(seg.scaledTokens)} (${bits.join(" · ")})${label}`;
 }
 
+interface EffectiveSystemState {
+  contentParts: string[];
+  sections: Map<string, string>;
+  tools: Map<string, unknown>;
+}
+
+function createEffectiveSystemState(): EffectiveSystemState {
+  return { contentParts: [], sections: new Map(), tools: new Map() };
+}
+
+function applySystemMessageState(state: EffectiveSystemState, msg: unknown): void {
+  if (!msg || typeof msg !== "object") return;
+  const m = msg as {
+    content?: unknown;
+    sections?: Record<string, unknown>;
+    toolsAdded?: Array<unknown>;
+    toolsRemoved?: Array<unknown>;
+  };
+  if (typeof m.content === "string") {
+    if (m.content.length > 0) state.contentParts.push(m.content);
+  } else if (Array.isArray(m.content)) {
+    const parts: string[] = [];
+    for (const b of m.content) {
+      if (
+        b &&
+        typeof b === "object" &&
+        (b as { type?: unknown }).type === "text" &&
+        typeof (b as { text?: unknown }).text === "string"
+      ) {
+        parts.push((b as { text: string }).text);
+      }
+    }
+    const joined = parts.join("\n");
+    if (joined.length > 0) state.contentParts.push(joined);
+  }
+  if (m.sections && typeof m.sections === "object" && !Array.isArray(m.sections)) {
+    for (const [k, v] of Object.entries(m.sections)) {
+      if (v === null) state.sections.delete(k);
+      else if (typeof v === "string") state.sections.set(k, v);
+    }
+  }
+  if (Array.isArray(m.toolsRemoved)) {
+    for (const t of m.toolsRemoved) {
+      const name =
+        typeof t === "string"
+          ? t
+          : t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string"
+            ? (t as { name: string }).name
+            : null;
+      if (name) state.tools.delete(name);
+    }
+  }
+  if (Array.isArray(m.toolsAdded)) {
+    for (const t of m.toolsAdded) {
+      const name =
+        typeof t === "string"
+          ? t
+          : t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string"
+            ? (t as { name: string }).name
+            : null;
+      if (name) state.tools.set(name, t);
+    }
+  }
+}
+
+function estimateEffectiveSystemTokens(state: EffectiveSystemState): number {
+  let tokens = 0;
+  for (const part of state.contentParts) {
+    tokens += estimateTextTokens(part);
+  }
+  for (const sec of state.sections.values()) {
+    tokens += estimateTextTokens(sec);
+  }
+  if (state.tools.size > 0) {
+    try {
+      tokens += estimateTextTokens(JSON.stringify([...state.tools.values()]));
+    } catch {}
+  }
+  return tokens;
+}
+
 function collectBranchMetrics(
   branch: readonly SessionEntry[],
   allEntries: readonly SessionEntry[],
@@ -643,9 +729,19 @@ function collectBranchMetrics(
   let lastSegUsageRawIdx = -1;
 
   const boundaryId = boundaryRawIdx >= 0 ? branch[boundaryRawIdx]!.id : "root";
+  const compactionRawIdx =
+    active.length > 0 && active[0]!.type === "compaction" ? (rawPos.get(active[0]!.id) ?? -1) : -1;
+  const effectiveSystemEvents: Array<{ pos: number; msg: unknown }> = [];
+  if (active.length > 0 && active[0]!.type === "compaction" && !index.hiddenIds.has(active[0]!.id)) {
+    const compSys = (active[0] as { systemMessage?: unknown }).systemMessage;
+    if (compSys && typeof compSys === "object") {
+      effectiveSystemEvents.push({ pos: compactionRawIdx, msg: compSys });
+    }
+  }
   const items: Array<{ id: string; pos: number; tok: number }> = [];
   const rawSegments: BranchSegment[] = [];
   let curSeg: BranchSegment | null = null;
+  let curSegPreCompaction = false;
   let lastNonCustomRole: string | null = null;
   let curTurnSteps: RawTurnStep[] = [];
   let openStep: RawTurnStep | null = null;
@@ -656,7 +752,20 @@ function collectBranchMetrics(
 
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
-    if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
+    if (index.hiddenIds.has(e.id)) continue;
+    if (e.type === "message" && (e.message as { role?: unknown }).role === "system") {
+      const sysPos = rawPos.get(e.id) ?? -1;
+      // Pi's buildContextEntries omits pre-compaction system entries in the kept range
+      // because compaction.systemMessage already holds their replayed state.
+      if (compactionRawIdx < 0 || sysPos > compactionRawIdx) {
+        const msg = index.replacements.has(e.id)
+          ? { ...(e.message as Record<string, unknown>), content: index.replacements.get(e.id) }
+          : e.message;
+        effectiveSystemEvents.push({ pos: sysPos, msg });
+      }
+      continue;
+    }
+    if (!isContentBearingEntry(e)) continue;
     if (isExcludedBashExecution(e) || isUnreplayedAssistant(e)) continue;
     // Superseded compaction entries inside a later compaction's kept range do not enter model context
     if (e.type === "compaction" && i > 0) continue;
@@ -705,11 +814,15 @@ function collectBranchMetrics(
     const entryToolResults = role === "toolResult" ? 1 : 0;
 
     const isBoundaryEntry = role === "summary" || role === "compaction";
+    const entryPreCompaction = compactionRawIdx >= 0 && pos >= 0 && pos < compactionRawIdx;
+    const crossedCompactionBoundary =
+      curSeg !== null && !curSeg.isBoundary && entryPreCompaction !== curSegPreCompaction;
     const startsNewSegment =
       role === "user" ||
       isBoundaryEntry ||
       curSeg === null ||
       curSeg.isBoundary ||
+      crossedCompactionBoundary ||
       line < curSeg.endLine;
 
     if (startsNewSegment || curSeg === null) {
@@ -752,6 +865,7 @@ function collectBranchMetrics(
         isBoundary: isBoundaryEntry,
       };
       rawSegments.push(curSeg);
+      curSegPreCompaction = entryPreCompaction;
       curTurnSteps = [];
       openStep = null;
       curTurnFirstUsageInput = null;
@@ -892,12 +1006,29 @@ function collectBranchMetrics(
   }
 
   const hasBranchUsage = lastSegUsage !== null;
+  let sysTokensAtEnd = 0;
+  let sysDeltaAfterLastUsage = 0;
+  if (effectiveSystemEvents.length > 0) {
+    const endState = createEffectiveSystemState();
+    const usageState = hasBranchUsage ? createEffectiveSystemState() : null;
+    for (const ev of effectiveSystemEvents) {
+      applySystemMessageState(endState, ev.msg);
+      if (usageState && ev.pos <= lastSegUsageRawIdx) {
+        applySystemMessageState(usageState, ev.msg);
+      }
+    }
+    sysTokensAtEnd = estimateEffectiveSystemTokens(endState);
+    if (usageState) {
+      sysDeltaAfterLastUsage = sysTokensAtEnd - estimateEffectiveSystemTokens(usageState);
+    }
+  }
+
   const totalTokens =
     lastSegUsage !== null
-      ? Math.round(lastSegUsage.totalTokens + trailingAfterLastUsage * liveScale)
-      : Math.round(estimatedTotal * liveScale);
+      ? Math.max(0, Math.round(lastSegUsage.totalTokens + (trailingAfterLastUsage + sysDeltaAfterLastUsage) * liveScale))
+      : Math.round((estimatedTotal + sysTokensAtEnd) * liveScale);
   const totalSource: "actual" | "projected" | "estimated" = hasBranchUsage
-    ? trailingAfterLastUsage === 0
+    ? trailingAfterLastUsage === 0 && sysDeltaAfterLastUsage === 0
       ? "actual"
       : "projected"
     : "estimated";
@@ -1068,10 +1199,17 @@ export function buildTurnViewportWithDiagnostics(
         },
       };
     }
+    const branchHead = pastRedline
+      ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (HARD REDLINE — window ceiling reached)`
+      : `branch: ~${fmtK(m.totalTokens)} tokens`;
+    const footer = pastRedline
+      ? `HARD REDLINE: cross via acm.graft before any further tool calls or work — do not defer into host compaction.`
+      : null;
     const text = [
       `<acm_view>`,
-      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+      `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
       ...hintLines,
+      ...(footer ? [footer] : []),
       `</acm_view>`,
     ].join("\n");
     return {

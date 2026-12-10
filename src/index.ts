@@ -295,6 +295,19 @@ function isHostToolSetUpdateSystemMessage(message: unknown): boolean {
   return hasAdded || hasRemoved;
 }
 
+function isHostPreUserSystemPatchMessage(message: unknown): boolean {
+  if (isHostToolSetUpdateSystemMessage(message)) return true;
+  if (!message || typeof message !== "object") return false;
+  const m = message as { role?: unknown; sections?: unknown };
+  if (m.role !== "system") return false;
+  return Boolean(
+    m.sections &&
+      typeof m.sections === "object" &&
+      !Array.isArray(m.sections) &&
+      Object.keys(m.sections as Record<string, unknown>).length > 0,
+  );
+}
+
 function findLastNonCustomMessageIndex(messages: readonly AgentMessage[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -579,7 +592,7 @@ function findTrailingUserAnchorParentId(branch: readonly SessionEntry[]): string
   for (let i = userIdx - 1; i >= 0; i--) {
     const e = branch[i]!;
     if (e.id !== anchorParent) break;
-    if (e.type === "message" && isHostToolSetUpdateSystemMessage(e.message)) {
+    if (e.type === "message" && isHostPreUserSystemPatchMessage(e.message)) {
       anchorParent = e.parentId ?? null;
       continue;
     }
@@ -1499,22 +1512,27 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       return sysResult;
     });
 
-    pi.on("context", (event, ctx) => {
+    pi.on("context_with_system", (event, ctx) => {
       const sm = ctx.sessionManager as unknown as HostSessionManager;
       const state = getMetricState(sm as object);
       state.llmCallSeq++;
-      state.llmCallSeqAssignedInContext = true;
-      const original = event.messages as AgentMessage[];
+      state.llmCallSeqAssignedInContext = false;
       const allEntries = sm.getEntries();
-      const activeBranch = sm.getBranch();
-      const { messages: projected, diagnostics } = projectAcmContextWithDiagnostics(
+      const branch = sm.getBranch();
+      const sessionId = sm.getSessionId();
+      const winInfo = resolveContextWindowInfo(ctx);
+
+      // Project ACM graft branch_summary entries inside context_with_system so Pi never runs
+      // restoreSystemMessages(), preserving mid-conversation system patches and tool-set deltas in place.
+      const original = event.messages as AgentMessage[];
+      const { messages, diagnostics: projDiag } = projectAcmContextWithDiagnostics(
         original,
-        activeBranch,
+        branch,
         allEntries,
-        sm.getSessionId(),
+        sessionId,
       );
-      if (diagnostics.missingRefs.length > 0) {
-        const anomalyKey = `${sm.getLeafId() ?? "root"}::${diagnostics.missingRefs
+      if (projDiag.missingRefs.length > 0) {
+        const anomalyKey = `${sm.getLeafId() ?? "root"}::${projDiag.missingRefs
           .map((r) => `${r.summaryEntryId}:${r.entryId}:${r.line}`)
           .join(",")}`;
         if (state.lastProjectionAnomalyKey !== anomalyKey) {
@@ -1524,29 +1542,18 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             sm,
             {
               event: "context_projection_anomaly",
-              graftCount: diagnostics.graftCount,
-              projectedCount: diagnostics.projectedCount,
-              missingRefCount: diagnostics.missingRefs.length,
-              missingRefs: diagnostics.missingRefs.slice(0, 32),
+              graftCount: projDiag.graftCount,
+              projectedCount: projDiag.projectedCount,
+              missingRefCount: projDiag.missingRefs.length,
+              missingRefs: projDiag.missingRefs.slice(0, 32),
             },
-            { entries: allEntries, branch: activeBranch },
+            { entries: allEntries, branch },
           );
         }
       }
-      return projected.length !== original.length || projected.some((m, i) => m !== original[i])
-        ? { messages: projected as typeof event.messages }
-        : undefined;
-    });
-
-    pi.on("context_with_system", (event, ctx) => {
-      const sm = ctx.sessionManager as unknown as HostSessionManager;
-      const state = getMetricState(sm as object);
-      if (!state.llmCallSeqAssignedInContext) {
-        state.llmCallSeq++;
-      }
-      state.llmCallSeqAssignedInContext = false;
-      const allEntries = sm.getEntries();
-      const winInfo = resolveContextWindowInfo(ctx);
+      const graftChanged =
+        messages.length !== original.length || messages.some((m, i) => m !== original[i]);
+      const returnBase = () => (graftChanged ? { messages: messages as typeof event.messages } : undefined);
 
       if (disableTelemetry) {
         emitMetric(
@@ -1561,12 +1568,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { entries: allEntries, windowInfo: winInfo },
         );
-        return undefined;
+        return returnBase();
       }
-
-      const branch = sm.getBranch();
-      const sessionId = sm.getSessionId();
-      const messages = event.messages as AgentMessage[];
 
       const lastNonCustomIdx = findLastNonCustomMessageIndex(messages);
       if (lastNonCustomIdx < 0) {
@@ -1582,7 +1585,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { entries: allEntries, windowInfo: winInfo },
         );
-        return undefined;
+        return returnBase();
       }
       const lastRole = (messages[lastNonCustomIdx] as { role?: unknown }).role;
       const lastRoleStr = typeof lastRole === "string" ? lastRole : undefined;
@@ -1625,7 +1628,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { entries: allEntries, branch, windowInfo: winInfo },
         );
-        return undefined;
+        return returnBase();
       }
       const targetIdx = lastRole === "user" ? lastNonCustomIdx : midToolIdx;
       // Idempotency across re-entry using an ephemeral marker key preserved across
@@ -1662,7 +1665,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { entries: allEntries, windowInfo: winInfo },
         );
-        return undefined;
+        return returnBase();
       }
 
       if (lastRole === "user") {
@@ -1835,7 +1838,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             windowInfo: winInfo,
           },
         );
-        if (!actuallyInjected) return undefined;
+        if (!actuallyInjected) return returnBase();
         const projected = messages.slice();
         projected[lastNonCustomIdx] = updatedUser as unknown as AgentMessage;
         return { messages: projected as typeof event.messages };
@@ -1918,7 +1921,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
       if (!midView) {
         stagedMidViews.delete(sm as object);
-        return undefined;
+        return returnBase();
       }
 
       const targetTool = messages[midToolIdx] as { role: "toolResult"; content: unknown };
@@ -1934,7 +1937,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             : targetTool;
       if (updatedTool === targetTool) {
         stagedMidViews.delete(sm as object);
-        return undefined;
+        return returnBase();
       }
       stagedMidViews.set(sm as object, { staged: midView.staged, leafId: sm.getLeafId() });
       const projected = messages.slice();

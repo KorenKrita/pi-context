@@ -11,6 +11,7 @@ import {
   buildActiveBranchSummary,
   buildArchiveCandidates,
   buildTurnViewport,
+  buildTurnViewportWithDiagnostics,
   evaluateArchiveHints,
   selectArchiveHints,
   createBranchIndexView,
@@ -18,6 +19,7 @@ import {
   createAcmExtension,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewport,
+  evaluateMidTurnViewportWithDiagnostics,
   isSafeGraftTarget,
   prepareGraft,
   projectAcmContext,
@@ -27,6 +29,7 @@ import {
 } from "../src/index.js";
 import { collectDepartedPageIds, projectAcmContextWithDiagnostics } from "../src/graft.js";
 import { estimateJevRequestTokens, extractCommonPathBase, shortenHomePath } from "../src/archive-hints.js";
+import { resolveCurrentBoundaryId } from "../src/telemetry.js";
 
 type HostSessionManagerSurface = Pick<
   SessionManager,
@@ -793,14 +796,14 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const kindBlocks = [{ kind: "verbatim", ref: { sessionId: smKind.getSessionId(), entryId: rootU, line: 2 } }];
     smKind.branchWithSummary(null, "target: root | origin: L3", { kind: "acm_graft", target: "root", targetId: null, origin: null, blocks: kindBlocks });
     const ctxNoHook = buildSessionContext(smKind.getEntries(), smKind.getLeafId()).messages;
-    const projNoHook = await pi.emit("context", { messages: ctxNoHook }, { sessionManager: smKind });
+    const projNoHook = await pi.emit("context_with_system", { messages: ctxNoHook }, { sessionManager: smKind });
     expect((projNoHook?.messages?.[0] as { role?: string; customType?: string })?.customType).toBe("acm:graft");
     expect(JSON.stringify(projNoHook?.messages?.[0])).toContain("ORIG_PAYLOAD_A25");
 
     smKind.branch(leafU);
     smKind.branchWithSummary(null, "<!-- ACM-GRAFT:v1 -->\nlegacy text only", undefined, true);
     const ctxMarkerOnly = buildSessionContext(smKind.getEntries(), smKind.getLeafId()).messages;
-    const projMarkerOnly = await pi.emit("context", { messages: ctxMarkerOnly }, { sessionManager: smKind });
+    const projMarkerOnly = await pi.emit("context_with_system", { messages: ctxMarkerOnly }, { sessionManager: smKind });
     expect(projMarkerOnly).toBeUndefined();
     expect((ctxMarkerOnly[0] as { role?: string })?.role).toBe("branchSummary");
 
@@ -6267,5 +6270,213 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // p3 is directly on departing branch B; p1 is a shared ancestor already on target ancestry; p4 was only handed off
     expect(leapRes.details.handedOffPageIds).toEqual(["p3"]);
     expect([u1.id, sharedUser.id, archTarget.id].length).toBe(3);
+  });
+
+  test("50. Batch ACM-C regressions (ACM-05/06/11/12/13/14/17): system token load, hints-only redline, native bash errors & absolute search paths, context_with_system graft projection, B->A model switch, compaction segment split, and sections anchor", async () => {
+    // ACM-05: Effective system prompt & tool deltas reflected in both usage and no-usage viewports
+    const smSys = createFakeSession("sess-acm-c-sys");
+    smSys.append({
+      type: "message",
+      message: { role: "system", content: "base system", toolsAdded: [{ name: "read", description: "r".repeat(400) }] },
+    } as any);
+    smSys.append({ type: "message", message: { role: "user", content: "hi" } } as any);
+    smSys.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], usage: { input: 5000, output: 200, cacheRead: 0, cacheWrite: 0, totalTokens: 5200 } },
+    } as any);
+    smSys.append({ type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "ok" }] } } as any);
+    // Add a large tool declaration AFTER last usage
+    smSys.append({
+      type: "message",
+      message: { role: "system", content: "", toolsAdded: [{ name: "huge_tool", description: "X".repeat(800) }] },
+    } as any);
+    const midSys = evaluateMidTurnViewportWithDiagnostics(
+      smSys.getBranch(),
+      smSys.getEntries(),
+      smSys.getSessionId(),
+      200_000,
+      undefined,
+    );
+    expect(midSys.diagnostics.totalTokens).toBeGreaterThan(5350);
+
+    // No-usage compaction with systemMessage snapshot
+    const smCompSys = createFakeSession("sess-acm-c-comp-sys");
+    const preUser = smCompSys.append({ type: "message", message: { role: "user", content: "old" } } as any);
+    smCompSys.append({
+      type: "compaction",
+      summary: "short",
+      firstKeptEntryId: preUser.id,
+      tokensBefore: 10_000,
+      systemMessage: { role: "system", content: "S".repeat(12_000) },
+    } as any);
+    smCompSys.append({ type: "message", message: { role: "user", content: "next" } } as any);
+    const tvCompSys = buildTurnViewportWithDiagnostics(smCompSys.getBranch(), smCompSys.getEntries(), smCompSys.getSessionId(), 200_000);
+    expect(tvCompSys.diagnostics.totalTokens).toBeGreaterThanOrEqual(3000);
+
+    // ACM-06: hints-only branch at/above redline still renders denominator, HARD REDLINE, and graft footer
+    const smRedHint = createFakeSession("sess-acm-c-redhint");
+    smRedHint.append({ type: "message", message: { role: "user", content: "hi" } } as any);
+    smRedHint.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 84_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 84_100 } },
+    } as any);
+    smRedHint.append({ type: "message", message: { role: "user", content: "next" } } as any);
+    const tvRedHint = buildTurnViewportWithDiagnostics(
+      smRedHint.getBranch(),
+      smRedHint.getEntries(),
+      smRedHint.getSessionId(),
+      100_000,
+      undefined,
+      [{ tip: "L5", label: "old branch", score: 0.9 }],
+    );
+    expect(tvRedHint.diagnostics.decision).toBe("injected_hints_only");
+    expect(tvRedHint.text).toContain("/ 100k tokens (HARD REDLINE");
+    expect(tvRedHint.text).toContain("HARD REDLINE: cross via acm.graft");
+    expect(tvRedHint.text).toContain("archived branches:");
+
+    // Below redline hints-only remains neutral with no denominator
+    const tvNeutralHint = buildTurnViewportWithDiagnostics(
+      smRedHint.getBranch(),
+      smRedHint.getEntries(),
+      smRedHint.getSessionId(),
+      200_000,
+      undefined,
+      [{ tip: "L5", label: "old branch", score: 0.9 }],
+    );
+    expect(tvNeutralHint.diagnostics.decision).toBe("injected_hints_only");
+    expect(tvNeutralHint.text).not.toContain("/ 200k");
+    expect(tvNeutralHint.text).not.toContain("HARD REDLINE");
+
+    // ACM-11: Native bash tool failures extracted & absolute-path search commands ignored
+    const smBashErr = createFakeSession("sess-acm-c-bash");
+    const r0 = smBashErr.append({ type: "message", message: { role: "user", content: "root" } } as any);
+    smBashErr.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "b-wc", name: "bash", arguments: { command: "wc -l missing.txt" } },
+          { type: "toolCall", id: "b-grep", name: "bash", arguments: { command: "/usr/bin/grep NOMATCH native.txt" } },
+        ],
+      },
+    } as any);
+    smBashErr.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "b-wc",
+        toolName: "bash",
+        isError: true,
+        content: [{ type: "text", text: "wc: missing.txt: No such file or directory\n\nCommand exited with code 1" }],
+      },
+    } as any);
+    smBashErr.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "b-grep",
+        toolName: "bash",
+        isError: true,
+        content: [{ type: "text", text: "Command exited with code 1" }],
+      },
+    } as any);
+    smBashErr.leafId = r0.id;
+    smBashErr.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "active" }] } } as any);
+    const { candidates: bashCands } = buildArchiveCandidates(smBashErr.getEntries(), smBashErr.getBranch(), smBashErr.getSessionId(), smBashErr.getLeafId());
+    expect(bashCands[0]!.errors).toHaveLength(1);
+    expect(bashCands[0]!.errors[0]).toContain("wc -l missing.txt (exit=1)");
+    expect(bashCands[0]!.errors[0]).not.toContain("grep");
+
+    // ACM-12: Graft projection runs in context_with_system, preserving mid-conversation system & trailing plain system
+    const h12 = createHarness();
+    const sm12 = createFakeSession("sess-acm-c-12");
+    const u12 = sm12.append({ type: "message", message: { role: "user", content: "ORIG_TASK" } } as any);
+    const bs12 = sm12.append({
+      type: "branch_summary",
+      fromId: u12.id,
+      summary: "carried",
+      details: {
+        kind: "acm_graft",
+        version: 1,
+        headline: "h",
+        preserveVm: false,
+        target: "root",
+        targetId: null,
+        origin: null,
+        blocks: [{ kind: "synthesis", text: "Synthesized state" }],
+      },
+    } as any);
+    const msgs12: any[] = [
+      { role: "system", content: "lead" },
+      { role: "branchSummary", summary: "carried", fromId: u12.id, timestamp: new Date(bs12.timestamp).getTime() },
+      { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }] },
+      { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "ok" }] },
+      { role: "system", content: "", sections: { tools: "updated" } },
+    ];
+    const res12 = await h12.emit("context_with_system", { messages: msgs12 }, { sessionManager: sm12, model: { contextWindow: 200_000 } });
+    expect(res12?.messages).toHaveLength(5);
+    expect((res12.messages[1] as any).customType).toBe("acm:graft");
+    expect((res12.messages[4] as any).role).toBe("system");
+    // Trailing plain/sections system message suppresses mid-turn viewport injection onto toolResult
+    expect(JSON.stringify(res12.messages[3])).not.toContain("<acm_view>");
+
+    // ACM-13: Direct B -> A switch after grafting to root with pre-graft model_change(A) opens new boundary
+    const sm13 = createFakeSession("sess-acm-c-13");
+    sm13.append({ type: "model_change", provider: "local-claude", modelId: "model-a" } as any);
+    sm13.append({ type: "branch_summary", fromId: "prev", summary: "graft", details: { kind: "acm_graft", version: 1, preserveVm: false, target: "root", targetId: null, origin: null, blocks: [] } } as any);
+    sm13.append({ type: "message", message: { role: "user", content: "u" } } as any);
+    sm13.append({
+      type: "message",
+      message: { role: "assistant", provider: "local-openai", model: "model-b", content: [{ type: "text", text: "from B" }], usage: { input: 85_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 85_100 } },
+    } as any);
+    const mcA = sm13.append({ type: "model_change", provider: "local-claude", modelId: "model-a" } as any);
+    const idx13 = buildSessionIndex(sm13.getEntries(), sm13.getSessionId(), sm13.getBranch());
+    const cal13 = computeBranchCalibration(idx13, sm13.getBranch());
+    expect(cal13.hasUsage).toBe(false);
+    expect(resolveCurrentBoundaryId(sm13.getBranch())).toBe(mcA.id);
+
+    // ACM-14: Pre-compaction kept entries and post-compaction entries do not merge across compaction boundary
+    const sm14 = createFakeSession("sess-acm-c-14");
+    const keptU = sm14.append({ type: "message", message: { role: "user", content: "Pre-compaction ask" } } as any); // L2
+    sm14.append({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c14", name: "read", arguments: {} }] } } as any); // L3
+    sm14.append({ type: "message", message: { role: "toolResult", toolCallId: "c14", toolName: "read", content: [{ type: "text", text: "r".repeat(40_000) }] } } as any); // L4
+    sm14.append({ type: "compaction", summary: "Compact summary of file checks.", firstKeptEntryId: keptU.id, tokensBefore: 50_000 } as any); // L5
+    sm14.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "After-compaction final reply" }] } } as any); // L6
+    sm14.append({ type: "message", message: { role: "user", content: "Next question" } } as any); // L7
+    const tv14 = buildTurnViewportWithDiagnostics(sm14.getBranch(), sm14.getEntries(), sm14.getSessionId(), 20_000);
+    expect(tv14.text).toContain("L5");
+    expect(tv14.text).not.toContain("L2..L6");
+    expect(tv14.text).toContain("L2..L4");
+    expect(tv14.text).toContain("L6");
+
+    // ACM-17: Host sections system patch between before_agent_start and user message still delivers archive hints
+    const h17 = createHarness();
+    const sm17 = createFakeSession("sess-acm-c-17");
+    const r17 = sm17.append({ type: "message", message: { role: "user", content: "root" } } as any);
+    sm17.append({ type: "message", message: { role: "user", content: "Benchmark Redis latency" } } as any);
+    sm17.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Redis p99 was 12ms." }] } } as any);
+    sm17.leafId = r17.id;
+    sm17.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "active" }] } } as any);
+    const mockReg17 = {
+      findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+      classify: async () => ({
+        stopReason: "stop",
+        model: "jev-latest",
+        answers: {
+          resumes_archived: { type: "bool", probability: 0.1 },
+          recalls_archived: { type: "bool", probability: 0.91 },
+          repeats_dead_end: { type: "bool", probability: 0.05 },
+        },
+      }),
+    };
+    const ctx17 = { sessionManager: sm17, model: { contextWindow: 200_000 }, modelRegistry: mockReg17 };
+    const ask17 = "What was the Redis p99 latency?";
+    await h17.emit("before_agent_start", { messageType: "user", prompt: ask17, systemPrompt: "base", systemPromptOptions: { sections: {} } }, ctx17);
+    // Host inserts sections-only system patch before persisting user message
+    sm17.append({ type: "message", message: { role: "system", content: "", sections: { review_style: "concise" } } } as any);
+    sm17.append({ type: "message", message: { role: "user", content: ask17 } } as any);
+    const res17 = await h17.emit("context_with_system", { messages: [{ role: "user", content: ask17 }] }, ctx17);
+    expect(res17).toBeDefined();
+    expect(JSON.stringify(res17.messages[0])).toContain("archived branches:");
   });
 });
