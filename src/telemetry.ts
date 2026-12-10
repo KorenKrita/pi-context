@@ -95,6 +95,18 @@ function scanBranchBoundaries(branch: readonly SessionEntry[]): {
   return { rawPos, boundaryRawIdx };
 }
 
+export function resolveCurrentBoundaryId(branch: readonly SessionEntry[]): string {
+  if (branch.length === 0) return "root";
+  const { boundaryRawIdx } = scanBranchBoundaries(branch);
+  return boundaryRawIdx >= 0 ? branch[boundaryRawIdx]!.id : "root";
+}
+
+export function resolveMidTurnStepBounds(cfg: TelemetryConfig): { minSteps: number; maxSteps: number } {
+  const minSteps = Math.max(1, cfg.minMidTurnSteps ?? DEFAULT_TELEMETRY_CONFIG.minMidTurnSteps);
+  const maxSteps = Math.max(minSteps, cfg.maxMidTurnSteps ?? DEFAULT_TELEMETRY_CONFIG.maxMidTurnSteps);
+  return { minSteps, maxSteps };
+}
+
 export function isExcludedBashExecution(entry: SessionEntry): boolean {
   return (
     entry.type === "message" &&
@@ -953,21 +965,91 @@ function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[
   ];
 }
 
-export function buildTurnViewport(
+export interface TurnViewportDiagnostics {
+  decision: "injected_expanded" | "injected_compact" | "injected_hints_only" | "suppressed";
+  triggerReason?: "redline" | "fog" | "tokens_bucket" | "hints_only";
+  suppressReason?: "invalid_window" | "no_content" | "no_prior_tools_no_hints";
+  boundaryId?: string;
+  totalTokens?: number;
+  totalSource?: "actual" | "projected" | "estimated";
+  estimatedTotal?: number;
+  liveScale?: number;
+  overheadTokens?: number;
+  hasBranchUsage?: boolean;
+  utilizationRatio?: number;
+  zone?: "normal" | "fog" | "redline";
+  toolTokensScaled?: number;
+  assistantTokensScaled?: number;
+  userTokensScaled?: number;
+  stepTokensThreshold?: number;
+  crossedToolBucket?: boolean;
+  priorSegmentCount?: number;
+  compactedSegmentCount?: number;
+  archiveHintsAttached: number;
+  viewChars?: number;
+  viewTokens?: number;
+}
+
+export function buildTurnViewportWithDiagnostics(
   branch: readonly SessionEntry[],
   allEntries: readonly SessionEntry[],
   sessionId: string,
   contextWindow: number,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
   archiveHints?: readonly ArchiveHint[],
-): string | null {
-  if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) return null;
+): { text: string | null; diagnostics: TurnViewportDiagnostics } {
+  const hintCount = archiveHints?.length ?? 0;
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
+    return {
+      text: null,
+      diagnostics: {
+        decision: "suppressed",
+        suppressReason: "invalid_window",
+        archiveHintsAttached: hintCount,
+      },
+    };
+  }
 
   const m = collectBranchMetrics(branch, allEntries, sessionId);
-  if (m.lastNonCustomRole !== "user" || m.segments.length === 0) return null;
+  const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
+  const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
+  const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
+  const pastRedline = m.totalTokens >= redlineThreshold;
+  const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
+  const zone: "normal" | "fog" | "redline" = pastRedline ? "redline" : pastFog ? "fog" : "normal";
+  const utilizationRatio = Math.round((m.totalTokens / contextWindow) * 10_000) / 10_000;
+
+  const baseDiag = {
+    boundaryId: m.boundaryId,
+    totalTokens: m.totalTokens,
+    totalSource: m.totalSource,
+    estimatedTotal: m.estimatedTotal,
+    liveScale: Math.round(m.liveScale * 10_000) / 10_000,
+    overheadTokens: m.overheadTokens,
+    hasBranchUsage: m.hasBranchUsage,
+    utilizationRatio,
+    zone,
+    toolTokensScaled: m.toolTokensScaled,
+    assistantTokensScaled: m.assistantTokensScaled,
+    userTokensScaled: m.userTokensScaled,
+    stepTokensThreshold: stepTokens,
+    archiveHintsAttached: hintCount,
+  };
+
+  if (m.lastNonCustomRole !== "user" || m.segments.length === 0) {
+    return {
+      text: null,
+      diagnostics: { ...baseDiag, decision: "suppressed", suppressReason: "no_content" },
+    };
+  }
 
   const lastSeg = m.segments[m.segments.length - 1]!;
-  if (!lastSeg.isUserTurn) return null;
+  if (!lastSeg.isUserTurn) {
+    return {
+      text: null,
+      diagnostics: { ...baseDiag, decision: "suppressed", suppressReason: "no_content" },
+    };
+  }
 
   const hintLines = formatArchiveHintsLines(archiveHints);
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
@@ -975,20 +1057,35 @@ export function buildTurnViewport(
   const priorSegments = m.segments.slice(0, -1);
   const hasPriorToolActivity = priorSegments.some((s) => s.toolCalls > 0 || s.toolResults > 0 || s.toolTokens > 0);
   if (priorSegments.length === 0 || !hasPriorToolActivity) {
-    if (hintLines.length === 0) return null;
-    return [
+    if (hintLines.length === 0) {
+      return {
+        text: null,
+        diagnostics: {
+          ...baseDiag,
+          decision: "suppressed",
+          suppressReason: "no_prior_tools_no_hints",
+          priorSegmentCount: priorSegments.length,
+        },
+      };
+    }
+    const text = [
       `<acm_view>`,
       `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
       ...hintLines,
       `</acm_view>`,
     ].join("\n");
+    return {
+      text,
+      diagnostics: {
+        ...baseDiag,
+        decision: "injected_hints_only",
+        triggerReason: "hints_only",
+        priorSegmentCount: priorSegments.length,
+        viewChars: text.length,
+        viewTokens: estimateTextTokens(text),
+      },
+    };
   }
-
-  const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
-  const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
-  const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
-  const pastRedline = m.totalTokens >= redlineThreshold;
-  const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
 
   const priorToolTotal = priorSegments.reduce((sum, s) => sum + s.scaledTool, 0);
   const lastPriorTool = priorSegments[priorSegments.length - 1]!.scaledTool;
@@ -997,12 +1094,23 @@ export function buildTurnViewport(
     stepTokens <= 0 || Math.floor(priorToolTotal / stepTokens) > Math.floor(prevPriorToolTotal / stepTokens);
 
   if (!pastRedline && !pastFog && !crossedToolBucket) {
-    return [
+    const text = [
       `<acm_view>`,
       `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
       ...hintLines,
       `</acm_view>`,
     ].join("\n");
+    return {
+      text,
+      diagnostics: {
+        ...baseDiag,
+        decision: "injected_compact",
+        crossedToolBucket: false,
+        priorSegmentCount: priorSegments.length,
+        viewChars: text.length,
+        viewTokens: estimateTextTokens(text),
+      },
+    };
   }
 
   const shownPrior = compactSegments(priorSegments, 5, 2);
@@ -1030,7 +1138,36 @@ export function buildTurnViewport(
     ...(footer ? [footer] : []),
     `</acm_view>`,
   ];
-  return lines.join("\n");
+  const text = lines.join("\n");
+  const triggerReason: "redline" | "fog" | "tokens_bucket" = pastRedline
+    ? "redline"
+    : pastFog
+      ? "fog"
+      : "tokens_bucket";
+  return {
+    text,
+    diagnostics: {
+      ...baseDiag,
+      decision: "injected_expanded",
+      triggerReason,
+      crossedToolBucket,
+      priorSegmentCount: priorSegments.length,
+      compactedSegmentCount: shownPrior.length,
+      viewChars: text.length,
+      viewTokens: estimateTextTokens(text),
+    },
+  };
+}
+
+export function buildTurnViewport(
+  branch: readonly SessionEntry[],
+  allEntries: readonly SessionEntry[],
+  sessionId: string,
+  contextWindow: number,
+  cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
+  archiveHints?: readonly ArchiveHint[],
+): string | null {
+  return buildTurnViewportWithDiagnostics(branch, allEntries, sessionId, contextWindow, cfg, archiveHints).text;
 }
 
 /**
@@ -1044,21 +1181,87 @@ export function buildTurnViewport(
  * - Hard redline enforcement: while totalTokens >= 84% redline, bypasses the step floor and
  *   surfaces on every step until context drops below redline.
  */
-export function evaluateMidTurnViewport(
+export interface MidTurnViewportDiagnostics {
+  decision: "injected_expanded" | "suppressed";
+  triggerReason?: "redline" | "fog" | "tokens_delta" | "steps";
+  suppressReason?: "invalid_window" | "no_content" | "step_floor" | "no_trigger";
+  boundaryId?: string;
+  totalTokens?: number;
+  totalSource?: "actual" | "projected" | "estimated";
+  estimatedTotal?: number;
+  liveScale?: number;
+  overheadTokens?: number;
+  hasBranchUsage?: boolean;
+  utilizationRatio?: number;
+  zone?: "normal" | "fog" | "redline";
+  toolTokensScaled?: number;
+  assistantTokensScaled?: number;
+  userTokensScaled?: number;
+  scopeKey?: string;
+  stepCount?: number;
+  stepsSinceLastView?: number;
+  deltaTokens?: number;
+  stepTokensThreshold?: number;
+  priorSegmentCount?: number;
+  compactedSegmentCount?: number;
+  viewChars?: number;
+  viewTokens?: number;
+}
+
+export function evaluateMidTurnViewportWithDiagnostics(
   branch: readonly SessionEntry[],
   allEntries: readonly SessionEntry[],
   sessionId: string,
   contextWindow: number,
   baseline: MidTurnBaseline | ReadonlyMap<string, MidTurnBaseline> | undefined,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
-): MidTurnViewportResult | null {
-  if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) return null;
+): { result: MidTurnViewportResult | null; diagnostics: MidTurnViewportDiagnostics } {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
+    return {
+      result: null,
+      diagnostics: { decision: "suppressed", suppressReason: "invalid_window" },
+    };
+  }
 
   const m = collectBranchMetrics(branch, allEntries, sessionId);
-  if (m.lastNonCustomRole !== "toolResult" || m.segments.length === 0) return null;
+  const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
+  const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
+  const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
+  const pastRedline = m.totalTokens >= redlineThreshold;
+  const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
+  const zone: "normal" | "fog" | "redline" = pastRedline ? "redline" : pastFog ? "fog" : "normal";
+  const utilizationRatio = Math.round((m.totalTokens / contextWindow) * 10_000) / 10_000;
+
+  const baseDiag = {
+    boundaryId: m.boundaryId,
+    totalTokens: m.totalTokens,
+    totalSource: m.totalSource,
+    estimatedTotal: m.estimatedTotal,
+    liveScale: Math.round(m.liveScale * 10_000) / 10_000,
+    overheadTokens: m.overheadTokens,
+    hasBranchUsage: m.hasBranchUsage,
+    utilizationRatio,
+    zone,
+    toolTokensScaled: m.toolTokensScaled,
+    assistantTokensScaled: m.assistantTokensScaled,
+    userTokensScaled: m.userTokensScaled,
+    stepTokensThreshold: stepTokens,
+  };
+
+  if (m.lastNonCustomRole !== "toolResult" || m.segments.length === 0) {
+    return {
+      result: null,
+      diagnostics: { ...baseDiag, decision: "suppressed", suppressReason: "no_content" },
+    };
+  }
 
   const lastSeg = m.segments[m.segments.length - 1]!;
-  if (lastSeg.isBoundary || m.currentTurnSteps.length === 0) return null;
+  if (lastSeg.isBoundary || m.currentTurnSteps.length === 0) {
+    return {
+      result: null,
+      diagnostics: { ...baseDiag, decision: "suppressed", suppressReason: "no_content" },
+    };
+  }
 
   const scopeKey = `${m.boundaryId}::${lastSeg.baseEntryId}`;
   const candidate = baseline instanceof Map ? baseline.get(scopeKey) : (baseline as MidTurnBaseline | undefined);
@@ -1089,17 +1292,25 @@ export function evaluateMidTurnViewport(
         : m.currentTurnNonUserTokensScaled;
   }
 
-  const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
-  const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
-  const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
-  const minSteps = Math.max(1, cfg.minMidTurnSteps ?? DEFAULT_TELEMETRY_CONFIG.minMidTurnSteps);
-  const maxSteps = Math.max(minSteps, cfg.maxMidTurnSteps ?? DEFAULT_TELEMETRY_CONFIG.maxMidTurnSteps);
+  const { minSteps, maxSteps } = resolveMidTurnStepBounds(cfg);
 
-  const pastRedline = m.totalTokens >= redlineThreshold;
-  const pastFog = !pastRedline && m.totalTokens >= fogThreshold;
+  const priorSegments = m.segments.slice(0, -1);
+  const stepDiag = {
+    ...baseDiag,
+    scopeKey,
+    stepCount,
+    stepsSinceLastView,
+    deltaTokens,
+    priorSegmentCount: priorSegments.length,
+  };
 
   const hitRedline = pastRedline;
-  if (!hitRedline && stepsSinceLastView < minSteps) return null;
+  if (!hitRedline && stepsSinceLastView < minSteps) {
+    return {
+      result: null,
+      diagnostics: { ...stepDiag, decision: "suppressed", suppressReason: "step_floor" },
+    };
+  }
 
   const hitFog = pastFog && !(activeBaseline?.fogEmitted ?? false);
   const hitTokens = deltaTokens >= stepTokens;
@@ -1110,7 +1321,12 @@ export function evaluateMidTurnViewport(
   else if (hitFog) reason = "fog";
   else if (hitTokens) reason = "tokens";
   else if (hitSteps) reason = "steps";
-  if (!reason) return null;
+  if (!reason) {
+    return {
+      result: null,
+      diagnostics: { ...stepDiag, decision: "suppressed", suppressReason: "no_trigger" },
+    };
+  }
 
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
 
@@ -1120,7 +1336,6 @@ export function evaluateMidTurnViewport(
       ? `branch: ~${fmtK(m.totalTokens)} tokens (in fog zone)`
       : `branch: ~${fmtK(m.totalTokens)} tokens`;
 
-  const priorSegments = m.segments.slice(0, -1);
   const shownPrior = priorSegments.length > 0 ? compactSegments(priorSegments, 4, 2) : [];
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
 
@@ -1151,18 +1366,40 @@ export function evaluateMidTurnViewport(
   }
   lines.push(`</acm_view>`);
   const text = lines.join("\n");
+  const viewTokens = estimateTextTokens(text);
 
   return {
-    text,
-    reason,
-    staged: {
-      scopeKey,
-      lastViewStepCount: stepCount,
-      baselineTokens: m.totalTokens,
-      baselineSource: m.totalSource,
-      fogEmitted: (activeBaseline?.fogEmitted ?? false) || pastFog || pastRedline,
-      checkpointEntryId: m.lastVisibleEntryId,
-      viewTokens: estimateTextTokens(text),
+    result: {
+      text,
+      reason,
+      staged: {
+        scopeKey,
+        lastViewStepCount: stepCount,
+        baselineTokens: m.totalTokens,
+        baselineSource: m.totalSource,
+        fogEmitted: (activeBaseline?.fogEmitted ?? false) || pastFog || pastRedline,
+        checkpointEntryId: m.lastVisibleEntryId,
+        viewTokens,
+      },
+    },
+    diagnostics: {
+      ...stepDiag,
+      decision: "injected_expanded",
+      triggerReason: reason === "tokens" ? "tokens_delta" : reason,
+      compactedSegmentCount: shownPrior.length,
+      viewChars: text.length,
+      viewTokens,
     },
   };
+}
+
+export function evaluateMidTurnViewport(
+  branch: readonly SessionEntry[],
+  allEntries: readonly SessionEntry[],
+  sessionId: string,
+  contextWindow: number,
+  baseline: MidTurnBaseline | ReadonlyMap<string, MidTurnBaseline> | undefined,
+  cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
+): MidTurnViewportResult | null {
+  return evaluateMidTurnViewportWithDiagnostics(branch, allEntries, sessionId, contextWindow, baseline, cfg).result;
 }

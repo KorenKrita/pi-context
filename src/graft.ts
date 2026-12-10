@@ -24,6 +24,7 @@ import {
   type DurableRef,
   type SessionIndex,
 } from "./coords.js";
+import type { GraftBlockStats, ProjectionMissingRef } from "./metrics.js";
 import {
   computeBranchCalibration,
   isExcludedBashExecution,
@@ -240,9 +241,23 @@ export function resolveBranchHeadline(
   return undefined;
 }
 
+export interface PrepareGraftDiagnostics {
+  rawTo: string;
+  targetKind: "root" | "before_current_turn" | "ancestor" | "other_branch_tip" | "same_branch" | "unknown";
+  resolvedTarget?: string;
+  resolvedTargetId?: string | null;
+  headlineChars: number;
+  blockStats?: GraftBlockStats;
+  overheadTokens?: number;
+  targetTokens?: number;
+  payloadTokens?: number;
+  estimatedResultTokens?: number;
+  projectedBudgetLimit?: number | null;
+}
+
 export type PrepareGraftResult =
-  | { ok: true; prepared: PreparedGraft }
-  | { ok: false; code: string; message: string };
+  | { ok: true; prepared: PreparedGraft; diagnostics?: PrepareGraftDiagnostics }
+  | { ok: false; code: string; message: string; diagnostics?: PrepareGraftDiagnostics };
 
 const MAX_GRAFT_BLOCKS = 64;
 const MAX_RANGE_NODES = 256;
@@ -434,15 +449,20 @@ export function prepareGraft(
   const effectiveActive = sliceEffectiveBranch(activeBranch);
   const lowerTo = trimmedTo.toLowerCase();
 
+  const activeIds = new Set(activeBranch.map((e) => e.id));
+  const activeLeafId = activeBranch.at(-1)?.id ?? null;
   let targetId: string | null;
   let targetDisplay: string;
+  let targetKind: PrepareGraftDiagnostics["targetKind"] = "unknown";
   if (lowerTo === "root") {
     targetId = resolveSetupRootId(activeBranch);
     targetDisplay = "root";
+    targetKind = "root";
   } else if (lowerTo === "before_current_turn") {
     const resolved = resolveBeforeCurrentTurnTarget(index, activeBranch, effectiveActive);
     targetId = resolved.targetId;
     targetDisplay = resolved.targetDisplay;
+    targetKind = "before_current_turn";
   } else {
     const line = parseLineRef(trimmedTo);
     if (line === null) {
@@ -453,6 +473,7 @@ export function prepareGraft(
         ok: false,
         code: "INVALID_TARGET",
         message: `Invalid target ${JSON.stringify(rawTo)}${headerHint}. Expected "root", "before_current_turn", or a line coordinate like "L14" (L2+) from acm.path()/acm.tree().`,
+        diagnostics: { rawTo: trimmedTo, targetKind: "unknown", headlineChars: headline.length },
       };
     }
     const entryId = index.idByLine.get(line);
@@ -461,6 +482,7 @@ export function prepareGraft(
         ok: false,
         code: "TARGET_NOT_FOUND",
         message: `Node ${formatLine(line)} does not exist in this session. Inspect acm.path() or acm.tree() for valid coordinates.`,
+        diagnostics: { rawTo: trimmedTo, targetKind: "unknown", headlineChars: headline.length },
       };
     }
     if (index.hiddenIds.has(entryId)) {
@@ -468,6 +490,7 @@ export function prepareGraft(
         ok: false,
         code: "TARGET_HIDDEN",
         message: `Node ${formatLine(line)} was redacted and cannot be grafted onto. Inspect acm.path() or acm.tree() for a visible node.`,
+        diagnostics: { rawTo: trimmedTo, targetKind: "unknown", resolvedTargetId: entryId, headlineChars: headline.length },
       };
     }
     const safety = isSafeGraftTarget(index.byId, entryId, index.hiddenIds);
@@ -476,11 +499,25 @@ export function prepareGraft(
         ok: false,
         code: "UNSAFE_TARGET",
         message: `Cannot graft directly onto ${formatLine(line)}: unresolved toolCall(s) on its ancestry (${safety.unresolvedToolCalls.slice(0, 3).join(", ")}). Pick the completed toolResult node after it or an earlier safe node.`,
+        diagnostics: { rawTo: trimmedTo, targetKind: "unknown", resolvedTargetId: entryId, headlineChars: headline.length },
       };
     }
     targetId = entryId;
     targetDisplay = formatLine(line);
+    targetKind = entryId === activeLeafId ? "same_branch" : activeIds.has(entryId) ? "ancestor" : "other_branch_tip";
   }
+
+  const targetDiag: PrepareGraftDiagnostics = {
+    rawTo: trimmedTo,
+    targetKind,
+    resolvedTarget: targetDisplay,
+    resolvedTargetId: targetId,
+    headlineChars: headline.length,
+  };
+  const failWithTarget = (res: { ok: false; code: string; message: string }): PrepareGraftResult => ({
+    ...res,
+    diagnostics: targetDiag,
+  });
 
   const resolveRefEntryId = (
     rawRef: string,
@@ -552,15 +589,16 @@ export function prepareGraft(
   if (typeof rawPayload === "string") {
     const text = cleanText(rawPayload).trim();
     if (!text) {
-      return { ok: false, code: "EMPTY_PAYLOAD", message: "Graft payload string must be non-empty." };
+      return { ok: false, code: "EMPTY_PAYLOAD", message: "Graft payload string must be non-empty.", diagnostics: targetDiag };
     }
     blocks.push({ kind: "synthesis", text });
   } else if (Array.isArray(rawPayload)) {
     if (rawPayload.length === 0) {
-      return { ok: false, code: "EMPTY_PAYLOAD", message: "Graft payload array must contain at least one block." };
+      return { ok: false, code: "EMPTY_PAYLOAD", message: "Graft payload array must contain at least one block.", diagnostics: targetDiag };
     }
     if (rawPayload.length > MAX_GRAFT_BLOCKS) {
       return {
+        diagnostics: targetDiag,
         ok: false,
         code: "TOO_MANY_BLOCKS",
         message: `Graft payload has ${rawPayload.length} blocks (max ${MAX_GRAFT_BLOCKS}). Consolidate related synthesis notes.`,
@@ -570,6 +608,7 @@ export function prepareGraft(
       const item = rawPayload[i];
       if (!item || typeof item !== "object" || Array.isArray(item)) {
         return {
+          diagnostics: targetDiag,
           ok: false,
           code: "INVALID_BLOCK",
           message: `Payload block #${i} must be { ref }, { range: [start, end] }, or { text, refs? }.`,
@@ -582,6 +621,7 @@ export function prepareGraft(
       const kindCount = (hasRef ? 1 : 0) + (hasRange ? 1 : 0) + (hasText ? 1 : 0);
       if (kindCount > 1) {
         return {
+          diagnostics: targetDiag,
           ok: false,
           code: "INVALID_BLOCK",
           message: `Payload block #${i} must specify exactly one of { ref }, { range: [start, end] }, or { text, refs? }.`,
@@ -592,11 +632,12 @@ export function prepareGraft(
           return { ok: false, code: "INVALID_REF", message: `Payload block #${i} ref must be a string.` };
         }
         const resolved = resolveRefEntryId(rec.ref, i, "ref");
-        if (!resolved.ok) return resolved;
+        if (!resolved.ok) return failWithTarget(resolved);
         const entry = index.byId.get(resolved.entryId)!;
         if (!isContentBearingEntry(entry)) {
           const rLine = index.lineById.get(resolved.entryId);
           return {
+            diagnostics: targetDiag,
             ok: false,
             code: "REF_NOT_CONTENT",
             message: `Payload block #${i} ref ${rLine ? formatLine(rLine) : resolved.entryId} is metadata (${entry.type}), not a content message.`,
@@ -613,20 +654,22 @@ export function prepareGraft(
           typeof rawRange[1] !== "string"
         ) {
           return {
+            diagnostics: targetDiag,
             ok: false,
             code: "INVALID_RANGE",
             message: `Payload block #${i} range must be a 2-element tuple [start, end] of coordinate strings.`,
           };
         }
         const startRes = resolveRefEntryId(rawRange[0], i, "range start", false);
-        if (!startRes.ok) return startRes;
+        if (!startRes.ok) return failWithTarget(startRes);
         const endRes = resolveRefEntryId(rawRange[1], i, "range end", true);
-        if (!endRes.ok) return endRes;
+        if (!endRes.ok) return failWithTarget(endRes);
 
         const startEntry = index.byId.get(startRes.entryId)!;
         if (!isContentBearingEntry(startEntry)) {
           const sLine = index.lineById.get(startRes.entryId);
           return {
+            diagnostics: targetDiag,
             ok: false,
             code: "REF_NOT_CONTENT",
             message: `Payload block #${i} range start ${sLine ? formatLine(sLine) : startRes.entryId} is metadata (${startEntry.type}), not a content message.`,
@@ -636,6 +679,7 @@ export function prepareGraft(
         if (!isContentBearingEntry(endEntry)) {
           const eLine = index.lineById.get(endRes.entryId);
           return {
+            diagnostics: targetDiag,
             ok: false,
             code: "REF_NOT_CONTENT",
             message: `Payload block #${i} range end ${eLine ? formatLine(eLine) : endRes.entryId} is metadata (${endEntry.type}), not a content message.`,
@@ -652,6 +696,7 @@ export function prepareGraft(
           const startPath = getPathToEntry(index.byId, startRes.entryId);
           const reversed = startPath.some((e) => e.id === endRes.entryId);
           return {
+            diagnostics: targetDiag,
             ok: false,
             code: "INVALID_RANGE",
             message: reversed
@@ -668,6 +713,7 @@ export function prepareGraft(
           const sLine = index.lineById.get(startRes.entryId);
           const eLine = index.lineById.get(endRes.entryId);
           return {
+            diagnostics: targetDiag,
             ok: false,
             code: "EMPTY_RANGE",
             message: `Payload block #${i} range [${sLine ? formatLine(sLine) : startRes.entryId}, ${eLine ? formatLine(eLine) : endRes.entryId}] contains no eligible visible content nodes after filtering excluded commands.`,
@@ -675,6 +721,7 @@ export function prepareGraft(
         }
         if (slice.length > MAX_RANGE_NODES) {
           return {
+            diagnostics: targetDiag,
             ok: false,
             code: "RANGE_TOO_LARGE",
             message: `Payload block #${i} range expands to ${slice.length} nodes (max ${MAX_RANGE_NODES}). Narrow the range or summarize earlier nodes into a { text, refs } block.`,
@@ -707,7 +754,7 @@ export function prepareGraft(
               return { ok: false, code: "INVALID_REFS", message: `Payload block #${i} contains a non-string provenance ref.` };
             }
             const resolved = resolveRefEntryId(rr, i, "provenance ref");
-            if (!resolved.ok) return resolved;
+            if (!resolved.ok) return failWithTarget(resolved);
             resolvedRefs.push(makeDurableRef(index, resolved.entryId)!);
           }
         }
@@ -718,6 +765,7 @@ export function prepareGraft(
         });
       } else {
         return {
+          diagnostics: targetDiag,
           ok: false,
           code: "INVALID_BLOCK",
           message: `Payload block #${i} must contain "ref", "range", or "text".`,
@@ -726,6 +774,7 @@ export function prepareGraft(
     }
   } else {
     return {
+      diagnostics: targetDiag,
       ok: false,
       code: "INVALID_PAYLOAD",
       message: "Graft payload must be a non-empty string or an array of { ref } / { range: [start, end] } / { text, refs? } blocks.",
@@ -771,6 +820,42 @@ export function prepareGraft(
       ? Math.floor(contextWindowTokens * BUDGET_GUARD_RATIO)
       : null;
 
+  const blockStats: GraftBlockStats = {
+    total: blocks.length,
+    verbatim: 0,
+    verbatimRange: 0,
+    rangeExpandedNodes: 0,
+    synthesis: 0,
+    synthesisWithRefs: 0,
+    synthesisChars: 0,
+    imageCount: projectedPayload.filter((p) => p.type === "image").length,
+  };
+  for (const b of blocks) {
+    if (b.kind === "verbatim") {
+      blockStats.verbatim++;
+    } else if (b.kind === "verbatim_range") {
+      blockStats.verbatimRange++;
+      blockStats.rangeExpandedNodes += b.refs.length;
+    } else {
+      blockStats.synthesis++;
+      if (b.refs && b.refs.length > 0) blockStats.synthesisWithRefs++;
+      blockStats.synthesisChars += b.text.length;
+    }
+  }
+  const diagnostics: PrepareGraftDiagnostics = {
+    rawTo: trimmedTo,
+    targetKind,
+    resolvedTarget: targetDisplay,
+    resolvedTargetId: targetId,
+    headlineChars: headline.length,
+    blockStats,
+    overheadTokens: cal.overheadTokens,
+    targetTokens,
+    payloadTokens,
+    estimatedResultTokens,
+    projectedBudgetLimit,
+  };
+
   if (projectedBudgetLimit !== null && estimatedResultTokens > projectedBudgetLimit) {
     const remedy =
       targetDisplay === "root"
@@ -781,6 +866,7 @@ export function prepareGraft(
       ok: false,
       code: "BUDGET_EXCEEDED",
       message: `Refused graft: projected context (~${estimatedResultTokens.toLocaleString()} tokens: ${overheadPart}target ancestry ~${targetTokens.toLocaleString()} + payload ~${payloadTokens.toLocaleString()}) exceeds safe limit (~${projectedBudgetLimit.toLocaleString()} tokens). ${remedy}`,
+      diagnostics,
     };
   }
 
@@ -794,6 +880,7 @@ export function prepareGraft(
       estimatedResultTokens,
       projectedBudgetLimit,
     },
+    diagnostics,
   };
 }
 
@@ -889,10 +976,20 @@ function appendProjectedVerbatimRef(
   index: SessionIndex,
   content: Array<TextContent | ImageContent>,
   visited: Set<string>,
+  missingRefs?: ProjectionMissingRef[],
+  summaryEntryId?: string,
 ): void {
   const resolvedLine = resolveDurableRefLine(ref, index);
   const entry = resolvedLine ? index.byId.get(ref.entryId) : undefined;
   if (!resolvedLine || !entry) {
+    if (missingRefs && summaryEntryId) {
+      missingRefs.push({
+        summaryEntryId,
+        targetSessionId: ref.sessionId,
+        entryId: ref.entryId,
+        line: ref.line,
+      });
+    }
     content.push({
       type: "text",
       text: `[missing ref · ${formatLine(ref.line)}: source node unavailable in this session or redacted]`,
@@ -906,7 +1003,7 @@ function appendProjectedVerbatimRef(
       if (!visited.has(entry.id)) {
         visited.add(entry.id);
         try {
-          appendProjectedBlocks(nested.blocks, index, content, visited);
+          appendProjectedBlocks(nested.blocks, index, content, visited, missingRefs, summaryEntryId);
         } finally {
           visited.delete(entry.id);
         }
@@ -949,18 +1046,31 @@ function appendProjectedBlocks(
   index: SessionIndex,
   content: Array<TextContent | ImageContent>,
   visited: Set<string>,
+  missingRefs?: ProjectionMissingRef[],
+  summaryEntryId?: string,
 ): void {
   for (const block of blocks) {
     if (block.kind === "verbatim") {
-      appendProjectedVerbatimRef(block.ref, index, content, visited);
+      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId);
     } else if (block.kind === "verbatim_range") {
       for (const ref of block.refs) {
-        appendProjectedVerbatimRef(ref, index, content, visited);
+        appendProjectedVerbatimRef(ref, index, content, visited, missingRefs, summaryEntryId);
       }
     } else {
       const refsLabel = block.refs?.length
         ? ` · refs ${block.refs
-            .map((r) => resolveDurableRefLine(r, index) ?? `${formatLine(r.line)} (missing)`)
+            .map((r) => {
+              const resolved = resolveDurableRefLine(r, index);
+              if (!resolved && missingRefs && summaryEntryId) {
+                missingRefs.push({
+                  summaryEntryId,
+                  targetSessionId: r.sessionId,
+                  entryId: r.entryId,
+                  line: r.line,
+                });
+              }
+              return resolved ?? `${formatLine(r.line)} (missing)`;
+            })
             .join(", ")}`
         : "";
       content.push({
@@ -974,10 +1084,22 @@ function appendProjectedBlocks(
 function buildProjectedContent(
   details: AcmGraftDetails,
   index: SessionIndex,
+  missingRefs?: ProjectionMissingRef[],
+  summaryEntryId?: string,
 ): Array<TextContent | ImageContent> {
-  const originLabel = details.origin
-    ? (resolveDurableRefLine(details.origin, index) ?? `${formatLine(details.origin.line)} (unavailable)`)
-    : "none";
+  let originLabel = "none";
+  if (details.origin) {
+    const resolvedOrigin = resolveDurableRefLine(details.origin, index);
+    if (!resolvedOrigin && missingRefs && summaryEntryId) {
+      missingRefs.push({
+        summaryEntryId,
+        targetSessionId: details.origin.sessionId,
+        entryId: details.origin.entryId,
+        line: details.origin.line,
+      });
+    }
+    originLabel = resolvedOrigin ?? `${formatLine(details.origin.line)} (unavailable)`;
+  }
   const content: Array<TextContent | ImageContent> = [
     {
       type: "text",
@@ -987,8 +1109,73 @@ function buildProjectedContent(
       ].join("\n"),
     },
   ];
-  appendProjectedBlocks(details.blocks, index, content, new Set<string>());
+  appendProjectedBlocks(details.blocks, index, content, new Set<string>(), missingRefs, summaryEntryId);
   return coalesceAdjacentTextBlocks(content);
+}
+
+export interface ProjectAcmContextDiagnostics {
+  graftCount: number;
+  projectedCount: number;
+  missingRefs: ProjectionMissingRef[];
+}
+
+export function projectAcmContextWithDiagnostics(
+  messages: readonly AgentMessage[],
+  branch: readonly SessionEntry[],
+  allEntries: readonly SessionEntry[],
+  sessionId: string,
+): { messages: AgentMessage[]; diagnostics: ProjectAcmContextDiagnostics } {
+  const graftByKey = new Map<string, { entryId: string; details: AcmGraftDetails }>();
+  for (const entry of branch) {
+    if (entry.type !== "branch_summary") continue;
+    const d = entry.details as Partial<AcmGraftDetails> | undefined;
+    if (d?.kind !== "acm_graft" || !Array.isArray(d.blocks)) continue;
+    graftByKey.set(JSON.stringify([entry.summary, entry.fromId, new Date(entry.timestamp).getTime()]), {
+      entryId: entry.id,
+      details: d as AcmGraftDetails,
+    });
+  }
+  if (graftByKey.size === 0) {
+    return {
+      messages: [...messages],
+      diagnostics: { graftCount: 0, projectedCount: 0, missingRefs: [] },
+    };
+  }
+
+  const index = buildSessionIndex(allEntries, sessionId, branch);
+  const out: AgentMessage[] = [];
+  const missingRefs: ProjectionMissingRef[] = [];
+  let projectedCount = 0;
+  for (const msg of messages) {
+    if (msg.role === "branchSummary") {
+      const matched = graftByKey.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
+      if (matched) {
+        projectedCount++;
+        out.push({
+          role: "custom",
+          customType: "acm:graft",
+          content: buildProjectedContent(matched.details, index, missingRefs, matched.entryId),
+          display: false,
+          details: {
+            kind: "acm_graft_projected",
+            target: matched.details.target,
+            origin: matched.details.origin,
+          },
+          timestamp: msg.timestamp,
+        });
+        continue;
+      }
+    }
+    out.push(msg);
+  }
+  return {
+    messages: out,
+    diagnostics: {
+      graftCount: graftByKey.size,
+      projectedCount,
+      missingRefs,
+    },
+  };
 }
 
 /**
@@ -1001,37 +1188,5 @@ export function projectAcmContext(
   allEntries: readonly SessionEntry[],
   sessionId: string,
 ): AgentMessage[] {
-  const graftByKey = new Map<string, AcmGraftDetails>();
-  for (const entry of branch) {
-    if (entry.type !== "branch_summary") continue;
-    const d = entry.details as Partial<AcmGraftDetails> | undefined;
-    if (d?.kind !== "acm_graft" || !Array.isArray(d.blocks)) continue;
-    graftByKey.set(JSON.stringify([entry.summary, entry.fromId, new Date(entry.timestamp).getTime()]), d as AcmGraftDetails);
-  }
-  if (graftByKey.size === 0) return [...messages];
-
-  const index = buildSessionIndex(allEntries, sessionId, branch);
-  const out: AgentMessage[] = [];
-  for (const msg of messages) {
-    if (msg.role === "branchSummary") {
-      const details = graftByKey.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
-      if (details) {
-        out.push({
-          role: "custom",
-          customType: "acm:graft",
-          content: buildProjectedContent(details, index),
-          display: false,
-          details: {
-            kind: "acm_graft_projected",
-            target: details.target,
-            origin: details.origin,
-          },
-          timestamp: msg.timestamp,
-        });
-        continue;
-      }
-    }
-    out.push(msg);
-  }
-  return out;
+  return projectAcmContextWithDiagnostics(messages, branch, allEntries, sessionId).messages;
 }

@@ -820,7 +820,7 @@ export function buildArchiveCandidates(
   sessionId: string,
   activeLeafId: string | null,
   maxCandidates = DEFAULT_ARCHIVE_HINTS_CONFIG.maxCandidates,
-): { index: SessionIndex; candidates: ArchiveCandidate[] } {
+): { index: SessionIndex; candidates: ArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number } {
   const index = buildSessionIndex(allEntries, sessionId, activeBranch);
   const activeSet = new Set(activeBranch.map((e) => e.id));
   const archivedTips: Array<{ entry: SessionEntry; line: number }> = [];
@@ -834,7 +834,7 @@ export function buildArchiveCandidates(
   }
 
   if (archivedTips.length === 0 || maxCandidates <= 0) {
-    return { index, candidates: [] };
+    return { index, candidates: [], totalArchivedTips: archivedTips.length, redactedOmitted: 0 };
   }
 
   // Evaluate newest-first and only count valid, non-redacted candidates toward maxCandidates,
@@ -843,6 +843,7 @@ export function buildArchiveCandidates(
 
   const headlineMaps = buildDepartedHeadlineMaps(index);
   const candidates: ArchiveCandidate[] = [];
+  let redactedOmitted = 0;
 
   for (const { entry: tip, line: tipLine } of archivedTips) {
     if (candidates.length >= maxCandidates) break;
@@ -992,12 +993,18 @@ export function buildArchiveCandidates(
     }
 
     // If the entire exclusive tail was redacted (no headline, userAsk, conclusion, paths, or excerpt), omit candidate.
-    if (!headline && !userAsk && !conclusion && touchedPaths.length === 0 && !excerpt) continue;
+    if (!headline && !userAsk && !conclusion && touchedPaths.length === 0 && !excerpt) {
+      redactedOmitted++;
+      continue;
+    }
 
     const tipStr = formatLine(tipLine);
     const labelSource = headline ?? userAsk ?? conclusion ?? excerpt ?? touchedPaths[0] ?? "";
     const displayLabel = previewText(labelSource, 72);
-    if (!displayLabel) continue;
+    if (!displayLabel) {
+      redactedOmitted++;
+      continue;
+    }
 
     candidates.push({
       tip: tipStr,
@@ -1037,7 +1044,7 @@ export function buildArchiveCandidates(
     c.semanticKey = key;
   }
 
-  return { index, candidates };
+  return { index, candidates, totalArchivedTips: archivedTips.length, redactedOmitted };
 }
 
 function buildChoiceCriterion(cand: ArchiveCandidate, isDuplicateTitle: boolean, preferConclusion = false): string {
@@ -1149,56 +1156,80 @@ function readBoolProb(answers: Record<string, ClassifierAnswer | undefined>, key
  * against the uniform threshold, then selects the winning branch from `which_archived_branch`
  * (emitting a 2nd branch only on a clear dual-peak split).
  */
-export function selectArchiveHints(
+interface SelectArchiveHintsResult {
+  hints: ArchiveHint[];
+  boolProbs: {
+    resumes_archived: number;
+    recalls_archived: number;
+    repeats_dead_end: number;
+  };
+  gateScore: number;
+  choiceTopK?: Array<{ tip: string; prob: number }>;
+}
+
+function selectArchiveHintsDetailed(
   candidates: readonly ArchiveCandidate[],
   answers: Record<string, ClassifierAnswer | undefined>,
   threshold = DEFAULT_ARCHIVE_HINTS_CONFIG.threshold,
   maxHints = DEFAULT_ARCHIVE_HINTS_CONFIG.maxHints,
-): ArchiveHint[] {
-  if (candidates.length === 0 || maxHints <= 0) return [];
-
-  const gateScore = Math.max(
-    readBoolProb(answers, "resumes_archived"),
-    readBoolProb(answers, "recalls_archived"),
-    readBoolProb(answers, "repeats_dead_end"),
-  );
-  if (gateScore < threshold) return [];
-
-  if (candidates.length === 1) {
-    const only = candidates[0]!;
-    return [
-      {
-        tip: only.tip,
-        ...(only.forkTip ? { forkTip: only.forkTip } : {}),
-        label: only.displayLabel,
-        score: gateScore,
-      },
-    ];
-  }
-
-  const choiceAns = answers.which_archived_branch;
-  if (!choiceAns || choiceAns.type !== "choice") return [];
+): SelectArchiveHintsResult {
+  const boolProbs = {
+    resumes_archived: readBoolProb(answers, "resumes_archived"),
+    recalls_archived: readBoolProb(answers, "recalls_archived"),
+    repeats_dead_end: readBoolProb(answers, "repeats_dead_end"),
+  };
+  const gateScore = Math.max(boolProbs.resumes_archived, boolProbs.recalls_archived, boolProbs.repeats_dead_end);
 
   const byKey = new Map(candidates.map((c) => [c.semanticKey, c]));
   const ranked: Array<{ cand: ArchiveCandidate; prob: number }> = [];
-
-  if (choiceAns.probabilities && typeof choiceAns.probabilities === "object") {
-    for (const [k, p] of Object.entries(choiceAns.probabilities)) {
-      const cand = byKey.get(k);
-      if (cand && typeof p === "number" && Number.isFinite(p)) {
-        ranked.push({ cand, prob: p });
+  const choiceAns = answers.which_archived_branch;
+  if (choiceAns && choiceAns.type === "choice") {
+    if (choiceAns.probabilities && typeof choiceAns.probabilities === "object") {
+      for (const [k, p] of Object.entries(choiceAns.probabilities)) {
+        const cand = byKey.get(k);
+        if (cand && typeof p === "number" && Number.isFinite(p)) {
+          ranked.push({ cand, prob: p });
+        }
       }
     }
-  }
-  if (ranked.length === 0 && typeof choiceAns.choice === "string") {
-    const fallbackCand = byKey.get(choiceAns.choice);
-    if (fallbackCand) {
-      ranked.push({ cand: fallbackCand, prob: 1 });
+    if (ranked.length === 0 && typeof choiceAns.choice === "string") {
+      const fallbackCand = byKey.get(choiceAns.choice);
+      if (fallbackCand) {
+        ranked.push({ cand: fallbackCand, prob: 1 });
+      }
     }
+    ranked.sort((a, b) => b.prob - a.prob || b.cand.tipLine - a.cand.tipLine);
   }
-  if (ranked.length === 0) return [];
+  const choiceTopK =
+    ranked.length > 0
+      ? ranked.slice(0, 5).map(({ cand, prob }) => ({ tip: cand.tip, prob: Math.round(prob * 10_000) / 10_000 }))
+      : undefined;
 
-  ranked.sort((a, b) => b.prob - a.prob || b.cand.tipLine - a.cand.tipLine);
+  if (candidates.length === 0 || maxHints <= 0 || gateScore < threshold) {
+    return { hints: [], boolProbs, gateScore, ...(choiceTopK ? { choiceTopK } : {}) };
+  }
+
+  if (candidates.length === 1) {
+    const only = candidates[0]!;
+    return {
+      hints: [
+        {
+          tip: only.tip,
+          ...(only.forkTip ? { forkTip: only.forkTip } : {}),
+          label: only.displayLabel,
+          score: gateScore,
+        },
+      ],
+      boolProbs,
+      gateScore,
+      ...(choiceTopK ? { choiceTopK } : {}),
+    };
+  }
+
+  if (ranked.length === 0) {
+    return { hints: [], boolProbs, gateScore };
+  }
+
   const picked: ArchiveHint[] = [];
   const top1 = ranked[0]!;
   picked.push({
@@ -1220,7 +1251,21 @@ export function selectArchiveHints(
     }
   }
 
-  return picked.slice(0, maxHints);
+  return {
+    hints: picked.slice(0, maxHints),
+    boolProbs,
+    gateScore,
+    ...(choiceTopK ? { choiceTopK } : {}),
+  };
+}
+
+export function selectArchiveHints(
+  candidates: readonly ArchiveCandidate[],
+  answers: Record<string, ClassifierAnswer | undefined>,
+  threshold = DEFAULT_ARCHIVE_HINTS_CONFIG.threshold,
+  maxHints = DEFAULT_ARCHIVE_HINTS_CONFIG.maxHints,
+): ArchiveHint[] {
+  return selectArchiveHintsDetailed(candidates, answers, threshold, maxHints).hints;
 }
 
 function buildWireCard(
@@ -1288,37 +1333,82 @@ function fitCandidatesToBudget(
   userAsk: string,
   activeData: ActiveBranchData,
   candidates: readonly ArchiveCandidate[],
-): { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } {
+): {
+  state: JsonObject;
+  questions: Record<string, ClassifierQuestion>;
+  kept: ArchiveCandidate[];
+  keptFull: number;
+  keptCompact: number;
+  droppedByBudget: number;
+  wireStateChars: number;
+  estJevTokens: number;
+  keptTips: Array<{ tip: string; forkTip?: string; mode: "full" | "compact" }>;
+} {
   // Allocate budget newest-first by evaluating the exact outbound wire state (with path_base
   // derived from actually retained paths) and exact choice questions under both limits.
   const newestFirst = candidates.slice().sort((a, b) => b.tipLine - a.tipLine);
   const selected: Array<{ cand: ArchiveCandidate; compact: boolean }> = [];
   let best: { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } | null = null;
+  let bestChars = 0;
+  let bestTokens = 0;
 
-  const fits = (trial: { state: JsonObject; questions: Record<string, ClassifierQuestion> }): boolean =>
-    JSON.stringify(trial.state).length <= MAX_STATE_CHARS &&
-    estimateJevRequestTokens(trial.state, trial.questions) <= MAX_ESTIMATED_JEV_TOKENS;
+  const measure = (trial: { state: JsonObject; questions: Record<string, ClassifierQuestion> }) => {
+    const chars = JSON.stringify(trial.state).length;
+    const tokens = estimateJevRequestTokens(trial.state, trial.questions);
+    return { chars, tokens, fits: chars <= MAX_STATE_CHARS && tokens <= MAX_ESTIMATED_JEV_TOKENS };
+  };
 
   for (const cand of newestFirst) {
     const fullSelected = [...selected, { cand, compact: false }];
     const fullTrial = renderWirePayload(userAsk, activeData, fullSelected);
-    if (fits(fullTrial)) {
+    const fullM = measure(fullTrial);
+    if (fullM.fits) {
       selected.push({ cand, compact: false });
       best = fullTrial;
+      bestChars = fullM.chars;
+      bestTokens = fullM.tokens;
       continue;
     }
 
     const compactSelected = [...selected, { cand, compact: true }];
     const compactTrial = renderWirePayload(userAsk, activeData, compactSelected);
-    if (fits(compactTrial)) {
+    const compactM = measure(compactTrial);
+    if (compactM.fits) {
       selected.push({ cand, compact: true });
       best = compactTrial;
+      bestChars = compactM.chars;
+      bestTokens = compactM.tokens;
       continue;
     }
     break;
   }
 
-  return best ?? renderWirePayload(userAsk, activeData, []);
+  const finalPayload = best ?? renderWirePayload(userAsk, activeData, []);
+  if (!best) {
+    const m = measure(finalPayload);
+    bestChars = m.chars;
+    bestTokens = m.tokens;
+  }
+  const keptFull = selected.filter((s) => !s.compact).length;
+  const keptCompact = selected.filter((s) => s.compact).length;
+  const keptTips = selected
+    .slice()
+    .sort((a, b) => a.cand.tipLine - b.cand.tipLine)
+    .map(({ cand, compact }) => ({
+      tip: cand.tip,
+      ...(cand.forkTip ? { forkTip: cand.forkTip } : {}),
+      mode: compact ? ("compact" as const) : ("full" as const),
+    }));
+
+  return {
+    ...finalPayload,
+    keptFull,
+    keptCompact,
+    droppedByBudget: Math.max(0, candidates.length - selected.length),
+    wireStateChars: bestChars,
+    estJevTokens: bestTokens,
+    keptTips,
+  };
 }
 
 export interface EvaluateArchiveHintsInput {
@@ -1331,52 +1421,147 @@ export interface EvaluateArchiveHintsInput {
   config: Required<ArchiveHintsConfig>;
 }
 
+export interface EvaluateArchiveHintsDiagnostics {
+  outcome:
+    | "hit"
+    | "below_threshold"
+    | "no_candidates"
+    | "budget_empty"
+    | "skipped_disabled"
+    | "skipped_empty_prompt"
+    | "no_classifier"
+    | "timeout"
+    | "error"
+    | "bad_response";
+  elapsedMs: number;
+  totalArchivedTips?: number;
+  validCandidates?: number;
+  redactedOmitted?: number;
+  keptFull?: number;
+  keptCompact?: number;
+  droppedByBudget?: number;
+  wireStateChars?: number;
+  estJevTokens?: number;
+  keptTips?: Array<{ tip: string; forkTip?: string; mode: "full" | "compact" }>;
+  classifierProvider: string;
+  classifierModel: string;
+  stopReason?: string;
+  threshold: number;
+  boolProbs?: {
+    resumes_archived: number;
+    recalls_archived: number;
+    repeats_dead_end: number;
+  };
+  gateScore?: number;
+  choiceTopK?: Array<{ tip: string; prob: number }>;
+  errorMessage?: string;
+}
+
 /**
- * Single-pass L1 archive terrain evaluator. Runs at most one classifier call per user turn
- * when archived branches exist; fails open silently on missing classifier, timeout, or error.
+ * Single-pass L1 archive terrain evaluator with full decision diagnostics for out-of-band metrics.
  */
-export async function evaluateArchiveHints(input: EvaluateArchiveHintsInput): Promise<ArchiveHint[]> {
-  if (!input.config.enabled || input.config.maxHints <= 0 || input.config.timeoutMs <= 0) return [];
+export async function evaluateArchiveHintsWithDiagnostics(
+  input: EvaluateArchiveHintsInput,
+): Promise<{ hints: ArchiveHint[]; diagnostics: EvaluateArchiveHintsDiagnostics }> {
+  const startedAt = performance.now();
+  const baseDiag = {
+    classifierProvider: input.config.provider,
+    classifierModel: input.config.model,
+    threshold: input.config.threshold,
+  };
+  const finish = (
+    hints: ArchiveHint[],
+    extra: Omit<EvaluateArchiveHintsDiagnostics, "elapsedMs" | "classifierProvider" | "classifierModel" | "threshold">,
+  ) => ({
+    hints,
+    diagnostics: {
+      ...baseDiag,
+      ...extra,
+      elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
+    },
+  });
+
+  if (!input.config.enabled || input.config.maxHints <= 0 || input.config.timeoutMs <= 0) {
+    return finish([], { outcome: "skipped_disabled" });
+  }
 
   const registry = (input.ctx as { modelRegistry?: unknown }).modelRegistry as ClassifierRegistryLike | undefined;
   if (!registry || typeof registry.findOfType !== "function" || typeof registry.classify !== "function") {
-    return [];
+    return finish([], { outcome: "no_classifier" });
   }
 
   let model: unknown;
   try {
     model = registry.findOfType("classifier", input.config.provider, input.config.model);
-  } catch {
-    return [];
+  } catch (err) {
+    return finish([], {
+      outcome: "no_classifier",
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
   }
-  if (!model) return [];
+  if (!model) return finish([], { outcome: "no_classifier" });
 
-  const { index, candidates } = buildArchiveCandidates(
+  const { index, candidates, totalArchivedTips, redactedOmitted } = buildArchiveCandidates(
     input.allEntries,
     input.activeBranch,
     input.sessionId,
     input.activeLeafId,
     input.config.maxCandidates,
   );
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) {
+    return finish([], {
+      outcome: "no_candidates",
+      totalArchivedTips,
+      validCandidates: 0,
+      redactedOmitted,
+    });
+  }
 
   const userAsk = clipText(input.userPrompt, USER_ASK_MAX_CHARS);
-  if (!userAsk) return [];
+  if (!userAsk) {
+    return finish([], {
+      outcome: "skipped_empty_prompt",
+      totalArchivedTips,
+      validCandidates: candidates.length,
+      redactedOmitted,
+    });
+  }
 
   const activeData = extractActiveBranchData(index, input.activeBranch);
-  const { state, questions, kept } = fitCandidatesToBudget(userAsk, activeData, candidates);
-  if (kept.length === 0) return [];
+  const { state, questions, kept, keptFull, keptCompact, droppedByBudget, wireStateChars, estJevTokens, keptTips } =
+    fitCandidatesToBudget(userAsk, activeData, candidates);
+  const packDiag = {
+    totalArchivedTips,
+    validCandidates: candidates.length,
+    redactedOmitted,
+    keptFull,
+    keptCompact,
+    droppedByBudget,
+    wireStateChars,
+    estJevTokens,
+    keptTips,
+  };
+  if (kept.length === 0) {
+    return finish([], { outcome: "budget_empty", ...packDiag });
+  }
+
   const ac = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const deadline = new Promise<null>((resolve) => {
+  type RaceResult =
+    | { kind: "timeout" }
+    | { kind: "error"; errorMessage: string }
+    | { kind: "bad_response"; stopReason?: string }
+    | { kind: "scored"; stopReason: string; selected: SelectArchiveHintsResult };
+
+  const deadline = new Promise<RaceResult>((resolve) => {
     timer = setTimeout(() => {
       ac.abort();
-      resolve(null);
+      resolve({ kind: "timeout" });
     }, input.config.timeoutMs);
   });
 
-  const call = (async () => {
+  const call = (async (): Promise<RaceResult> => {
     const res = await registry.classify!(
       model,
       { state, questions },
@@ -1385,14 +1570,55 @@ export async function evaluateArchiveHints(input: EvaluateArchiveHintsInput): Pr
         timeoutMs: input.config.timeoutMs,
       },
     );
-    if (!res || res.stopReason !== "stop" || !res.answers) return null;
-    return selectArchiveHints(kept, res.answers, input.config.threshold, input.config.maxHints);
-  })().catch(() => null);
+    if (!res || res.stopReason !== "stop" || !res.answers) {
+      return {
+        kind: "bad_response",
+        ...(typeof res?.stopReason === "string" ? { stopReason: res.stopReason } : {}),
+      };
+    }
+    return {
+      kind: "scored",
+      stopReason: res.stopReason,
+      selected: selectArchiveHintsDetailed(kept, res.answers, input.config.threshold, input.config.maxHints),
+    };
+  })().catch((err): RaceResult => ({
+    kind: "error",
+    errorMessage: err instanceof Error ? err.message : String(err),
+  }));
 
   try {
-    const hints = await Promise.race([call, deadline]);
-    return hints ?? [];
+    const raced = await Promise.race([call, deadline]);
+    if (raced.kind === "timeout") {
+      return finish([], { outcome: "timeout", ...packDiag });
+    }
+    if (raced.kind === "error") {
+      return finish([], { outcome: "error", ...packDiag, errorMessage: raced.errorMessage });
+    }
+    if (raced.kind === "bad_response") {
+      return finish([], {
+        outcome: "bad_response",
+        ...packDiag,
+        ...(raced.stopReason !== undefined ? { stopReason: raced.stopReason } : {}),
+      });
+    }
+    const { hints, boolProbs, gateScore, choiceTopK } = raced.selected;
+    return finish(hints, {
+      outcome: hints.length > 0 ? "hit" : "below_threshold",
+      ...packDiag,
+      stopReason: raced.stopReason,
+      boolProbs,
+      gateScore: Math.round(gateScore * 10_000) / 10_000,
+      ...(choiceTopK ? { choiceTopK } : {}),
+    });
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+/**
+ * Single-pass L1 archive terrain evaluator. Runs at most one classifier call per user turn
+ * when archived branches exist; fails open silently on missing classifier, timeout, or error.
+ */
+export async function evaluateArchiveHints(input: EvaluateArchiveHintsInput): Promise<ArchiveHint[]> {
+  return (await evaluateArchiveHintsWithDiagnostics(input)).hints;
 }

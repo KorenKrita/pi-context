@@ -1,12 +1,15 @@
+import { existsSync } from "node:fs";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { JsonValue } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import {
   buildSessionIndex,
+  estimateEntryTokens,
   findContainingAssistantBatch,
   findNearestSafeEntry,
   getPathToEntry,
+  isContentBearingEntry,
   makeDurableRef,
   type SessionIndex,
 } from "./coords.js";
@@ -15,13 +18,24 @@ import {
   formatPlainGraftSummary,
   normalizeHeadline,
   prepareGraft,
-  projectAcmContext,
+  projectAcmContextWithDiagnostics,
   type AcmGraftDetails,
   type GraftBlock,
+  type PrepareGraftDiagnostics,
   type PreparedGraft,
   type RawGraftPayload,
 } from "./graft.js";
 import { ACM_DAO_GUIDANCE } from "./guidance.js";
+import {
+  ACM_METRICS_SCHEMA_VERSION,
+  ACM_VERSION,
+  AcmMetricsWriter,
+  createBootProcId,
+  createRunId,
+  type AcmMetricEnvelope,
+  type AcmMetricEvent,
+  type AcmMetricsConfig,
+} from "./metrics.js";
 import {
   buildPathPayload,
   buildReadPayload,
@@ -38,15 +52,17 @@ import {
 } from "./queries.js";
 import {
   DEFAULT_ARCHIVE_HINTS_CONFIG,
-  evaluateArchiveHints,
+  evaluateArchiveHintsWithDiagnostics,
   normalizePromptKey,
   type ArchiveHint,
   type ArchiveHintsConfig,
 } from "./archive-hints.js";
 import {
-  buildTurnViewport,
+  buildTurnViewportWithDiagnostics,
   DEFAULT_TELEMETRY_CONFIG,
-  evaluateMidTurnViewport,
+  evaluateMidTurnViewportWithDiagnostics,
+  resolveCurrentBoundaryId,
+  resolveMidTurnStepBounds,
   type MidTurnBaseline,
   type StagedMidTurnView,
   type TelemetryConfig,
@@ -61,28 +77,54 @@ export {
   parseLineRef,
   resolveSetupRootId,
 } from "./coords.js";
-export { prepareGraft, projectAcmContext, type AcmGraftDetails, type GraftBlock, type PrepareGraftOptions } from "./graft.js";
+export {
+  prepareGraft,
+  projectAcmContext,
+  projectAcmContextWithDiagnostics,
+  type AcmGraftDetails,
+  type GraftBlock,
+  type PrepareGraftDiagnostics,
+  type PrepareGraftOptions,
+  type ProjectAcmContextDiagnostics,
+} from "./graft.js";
 export {
   buildActiveBranchSummary,
   buildArchiveCandidates,
   DEFAULT_ARCHIVE_HINTS_CONFIG,
   evaluateArchiveHints,
+  evaluateArchiveHintsWithDiagnostics,
   selectArchiveHints,
   type ArchiveCandidate,
   type ArchiveHint,
   type ArchiveHintsConfig,
+  type EvaluateArchiveHintsDiagnostics,
 } from "./archive-hints.js";
 export {
   buildTurnViewport,
+  buildTurnViewportWithDiagnostics,
   computeBranchCalibration,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewport,
+  evaluateMidTurnViewportWithDiagnostics,
   type BranchCalibration,
   type MidTurnBaseline,
+  type MidTurnViewportDiagnostics,
   type MidTurnViewportResult,
   type StagedMidTurnView,
   type TelemetryConfig,
+  type TurnViewportDiagnostics,
 } from "./telemetry.js";
+export {
+  ACM_METRICS_SCHEMA_VERSION,
+  ACM_VERSION,
+  AcmMetricsWriter,
+  DEFAULT_ACM_METRICS_DIR,
+  sanitizeMetricText,
+  type AcmMetricEnvelope,
+  type AcmMetricEvent,
+  type AcmMetricRecord,
+  type AcmMetricsConfig,
+} from "./metrics.js";
 
 export interface AcmExtensionOptions {
   telemetry?: Partial<TelemetryConfig>;
@@ -90,6 +132,8 @@ export interface AcmExtensionOptions {
   disableTelemetry?: boolean;
   /** Single-pass L1 archive terrain reminder configuration (uses Pi's classifier registry). */
   archiveHints?: ArchiveHintsConfig;
+  /** Out-of-band JSONL metrics / observability configuration (independent of <acm_view>). */
+  metrics?: AcmMetricsConfig;
 }
 
 interface HostSessionManager {
@@ -97,6 +141,10 @@ interface HostSessionManager {
   getEntries(): SessionEntry[];
   getBranch(leafId?: string): SessionEntry[];
   getLeafId(): string | null;
+  getSessionFile?(): string | undefined;
+  getCwd?(): string;
+  getHeader?(): { parentSession?: string } | null;
+  isPersisted?(): boolean;
   branchWithSummary(
     branchFromId: string | null,
     summary: string,
@@ -110,6 +158,8 @@ interface HostSessionManager {
 
 interface PendingGraft {
   batchEntryId: string;
+  toolCallId: string;
+  rawTo: string;
   prepared: PreparedGraft;
   preserveVm: boolean;
 }
@@ -126,6 +176,42 @@ interface PostBarrierPayload {
   errorKind?: unknown;
   errorCode?: unknown;
 }
+
+interface PostBarrierAppendStats {
+  count: number;
+  okCount: number;
+  errorCount: number;
+  entryIds: string[];
+}
+
+interface LastViewportSnapshot {
+  zone: "normal" | "fog" | "redline";
+  totalTokens: number;
+  totalSource: "actual" | "projected" | "estimated";
+  contextWindow: number;
+  runId: string | null;
+  llmCallSeq: number;
+  boundaryId?: string;
+}
+
+interface LastCommittedGraftSnapshot {
+  summaryEntryId: string;
+  summaryLine: number | null;
+  estimatedResultTokens: number;
+}
+
+interface SessionMetricState {
+  runId: string | null;
+  turnSeq: number;
+  llmCallSeq: number;
+  llmCallSeqAssignedInContext: boolean;
+  turnTools: string[];
+  executedToolCallIds: Set<string>;
+  lastViewport: LastViewportSnapshot | null;
+  lastCommittedGraft: LastCommittedGraftSnapshot | null;
+  lastProjectionAnomalyKey: string | null;
+}
+
 const GraftBlockSchema = Type.Union([
   Type.Object({
     ref: Type.String({
@@ -184,7 +270,6 @@ const GraftParams = Type.Object({
   ),
 });
 
-
 const ACM_VIEW_INJECTED = "__acmViewInjected";
 
 function isAcmInjectedMessage(message: unknown): boolean {
@@ -209,17 +294,91 @@ function findLastNonCustomMessageIndex(messages: readonly AgentMessage[]): numbe
   return -1;
 }
 
-function resolveContextWindow(ctx: ExtensionContext): number | undefined {
-  const usageWindow = (ctx as { getContextUsage?: () => { contextWindow?: number } | undefined })
-    .getContextUsage?.()?.contextWindow;
+interface ResolvedWindowInfo {
+  contextWindow: number | undefined;
+  source: "usage" | "model" | "none";
+  hostUsageTokens?: number | null;
+  hostUsagePercent?: number | null;
+}
+
+function resolveContextWindowInfo(ctx: ExtensionContext): ResolvedWindowInfo {
+  const usage = (
+    ctx as { getContextUsage?: () => { contextWindow?: number; tokens?: number | null; percent?: number | null } | undefined }
+  ).getContextUsage?.();
+  const usageWindow = usage?.contextWindow;
   if (typeof usageWindow === "number" && Number.isFinite(usageWindow) && usageWindow > 0) {
-    return usageWindow;
+    return {
+      contextWindow: usageWindow,
+      source: "usage",
+      ...(usage?.tokens !== undefined ? { hostUsageTokens: usage.tokens } : {}),
+      ...(usage?.percent !== undefined ? { hostUsagePercent: usage.percent } : {}),
+    };
   }
   const modelWindow = (ctx as { model?: { contextWindow?: number } }).model?.contextWindow;
   if (typeof modelWindow === "number" && Number.isFinite(modelWindow) && modelWindow > 0) {
-    return modelWindow;
+    return {
+      contextWindow: modelWindow,
+      source: "model",
+      ...(usage?.tokens !== undefined ? { hostUsageTokens: usage.tokens } : {}),
+      ...(usage?.percent !== undefined ? { hostUsagePercent: usage.percent } : {}),
+    };
   }
-  return undefined;
+  return {
+    contextWindow: undefined,
+    source: "none",
+    ...(usage?.tokens !== undefined ? { hostUsageTokens: usage.tokens } : {}),
+    ...(usage?.percent !== undefined ? { hostUsagePercent: usage.percent } : {}),
+  };
+}
+
+function findLineNumber(entries: readonly SessionEntry[], entryId: string | null): number | null {
+  if (!entryId) return null;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]!.id === entryId) return i + 2;
+  }
+  return null;
+}
+
+function extractMessageUsage(message: unknown): {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+} | null {
+  if (!message || typeof message !== "object") return null;
+  const m = message as { role?: unknown; usage?: Record<string, unknown> };
+  if (m.role !== "assistant" || !m.usage || typeof m.usage !== "object") return null;
+  const u = m.usage;
+  const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  const inputTokens = num(u.input) + num(u.cacheRead) + num(u.cacheWrite);
+  const outputTokens = num(u.output);
+  const rawTotal = num(u.totalTokens);
+  const totalTokens = rawTotal > 0 ? rawTotal : inputTokens + outputTokens;
+  if (inputTokens <= 0 && totalTokens <= 0) return null;
+  return { inputTokens, outputTokens, totalTokens };
+}
+
+function extractErrorCodeFromMessage(text: string): string | undefined {
+  const m = /\(([A-Z][A-Z0-9_]{2,})\)/.exec(text);
+  return m?.[1];
+}
+
+function extractToolResultText(result: unknown): string {
+  if (typeof result === "string") return result;
+  if (!result || typeof result !== "object") return "";
+  const r = result as { message?: unknown; error?: unknown; content?: unknown };
+  if (typeof r.message === "string" && r.message) return r.message;
+  if (typeof r.error === "string" && r.error) return r.error;
+  if (Array.isArray(r.content)) {
+    const parts: string[] = [];
+    for (const part of r.content) {
+      if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
+        const t = (part as { text?: unknown }).text;
+        if (typeof t === "string" && t) parts.push(t);
+      }
+    }
+    return parts.join("\n");
+  }
+  return "";
 }
 
 function collectGraftExposedIds(
@@ -271,8 +430,9 @@ function appendPostBarrierEntries(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
   event: { toolResults: readonly unknown[]; toolResultEntryIds?: unknown },
-): void {
-  if (typeof sm.appendCustomMessageEntry !== "function") return;
+): PostBarrierAppendStats {
+  const stats: PostBarrierAppendStats = { count: 0, okCount: 0, errorCount: 0, entryIds: [] };
+  if (typeof sm.appendCustomMessageEntry !== "function") return stats;
 
   const hostResultEntryIdByCallId = new Map<string, string>();
   const rawResultEntryIds = Array.isArray(event.toolResultEntryIds)
@@ -352,12 +512,18 @@ function appendPostBarrierEntries(
       ...(typeof pb.errorKind === "string" ? { errorKind: pb.errorKind } : {}),
       ...(typeof pb.errorCode === "string" ? { errorCode: pb.errorCode } : {}),
     };
-    sm.appendCustomMessageEntry("acm:post_barrier", content, false, postDetails);
+    const entryId = sm.appendCustomMessageEntry("acm:post_barrier", content, false, postDetails);
+    stats.count++;
+    if (postOk) stats.okCount++;
+    else stats.errorCount++;
+    if (typeof entryId === "string" && entryId) stats.entryIds.push(entryId);
   }
+  return stats;
 }
 
 interface CachedArchiveHints {
   key: string;
+  evalRunId: string | null;
   leafIdBeforeUser: string | null;
   normalizedPrompt: string;
   hints: ArchiveHint[];
@@ -412,6 +578,29 @@ function findTrailingUserAnchorParentId(branch: readonly SessionEntry[]): string
   return anchorParent;
 }
 
+function summarizeDepartedBranch(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  targetId: string | null,
+): { departedEntryCount: number; departedUserTurns: number; departedTokens: number } {
+  const targetPathIds = new Set<string>();
+  if (targetId) {
+    for (const e of getPathToEntry(index.byId, targetId)) targetPathIds.add(e.id);
+  }
+  let departedEntryCount = 0;
+  let departedUserTurns = 0;
+  let departedTokens = 0;
+  for (const entry of activeBranch) {
+    if (targetPathIds.has(entry.id)) continue;
+    departedEntryCount++;
+    if (entry.type === "message" && entry.message.role === "user") departedUserTurns++;
+    if (!index.hiddenIds.has(entry.id) && isContentBearingEntry(entry)) {
+      departedTokens += estimateEntryTokens(entry, index);
+    }
+  }
+  return { departedEntryCount, departedUserTurns, departedTokens };
+}
+
 export function createAcmExtension(opts: AcmExtensionOptions = {}) {
   const telemetryCfg: TelemetryConfig = {
     ...DEFAULT_TELEMETRY_CONFIG,
@@ -422,6 +611,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     ...DEFAULT_ARCHIVE_HINTS_CONFIG,
     ...opts.archiveHints,
   };
+  const metricsWriter = new AcmMetricsWriter(opts.metrics);
+  const procId = createBootProcId();
 
   return function registerAcmExtension(pi: ExtensionAPI): void {
     const pendingGrafts = new WeakMap<object, PendingGraft>();
@@ -429,6 +620,145 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
     const archiveHintCache = new WeakMap<object, CachedArchiveHints>();
     const archiveHintEpoch = new WeakMap<object, number>();
+    const metricStates = new WeakMap<object, SessionMetricState>();
+
+    const getMetricState = (smKey: object): SessionMetricState => {
+      let state = metricStates.get(smKey);
+      if (!state) {
+        state = {
+          runId: null,
+          turnSeq: 0,
+          llmCallSeq: 0,
+          llmCallSeqAssignedInContext: false,
+          turnTools: [],
+          executedToolCallIds: new Set<string>(),
+          lastViewport: null,
+          lastCommittedGraft: null,
+          lastProjectionAnomalyKey: null,
+        };
+        metricStates.set(smKey, state);
+      }
+      return state;
+    };
+
+    const trackExecutedToolCall = (state: SessionMetricState, toolCallId: string): void => {
+      if (!toolCallId) return;
+      if (state.executedToolCallIds.size >= 200) {
+        const oldest = state.executedToolCallIds.values().next().value;
+        if (oldest !== undefined) state.executedToolCallIds.delete(oldest);
+      }
+      state.executedToolCallIds.add(toolCallId);
+    };
+
+    const buildEnvelope = (
+      ctx: ExtensionContext,
+      sm: HostSessionManager,
+      optsEnv: {
+        entries?: readonly SessionEntry[];
+        branch?: readonly SessionEntry[];
+        index?: SessionIndex;
+        leafId?: string | null;
+        boundaryId?: string;
+        toolCallId?: string;
+        batchEntryId?: string;
+        windowInfo?: ResolvedWindowInfo;
+      } = {},
+    ): AcmMetricEnvelope => {
+      const state = getMetricState(sm as object);
+      const entries = optsEnv.entries ?? sm.getEntries();
+      const leafId = optsEnv.leafId !== undefined ? optsEnv.leafId : sm.getLeafId();
+      const sessionFile = typeof sm.getSessionFile === "function" ? (sm.getSessionFile() ?? null) : null;
+      let sessionFileExists = false;
+      if (sessionFile !== null) {
+        try {
+          sessionFileExists = existsSync(sessionFile);
+        } catch {
+          sessionFileExists = false;
+        }
+      }
+      const leafLine =
+        !sessionFileExists || leafId === null
+          ? null
+          : optsEnv.index
+            ? (optsEnv.index.lineById.get(leafId) ?? findLineNumber(entries, leafId))
+            : findLineNumber(entries, leafId);
+      const parentSessionFile =
+        typeof sm.getHeader === "function" ? sm.getHeader()?.parentSession : undefined;
+      const cwd =
+        typeof sm.getCwd === "function"
+          ? sm.getCwd()
+          : typeof (ctx as { cwd?: unknown }).cwd === "string"
+            ? (ctx as { cwd: string }).cwd
+            : undefined;
+      const isPersisted =
+        typeof sm.isPersisted === "function" ? sm.isPersisted() : Boolean(sessionFile);
+      const runtimeMode =
+        typeof (ctx as { mode?: unknown }).mode === "string"
+          ? (ctx as { mode: string }).mode
+          : undefined;
+      const model = (ctx as { model?: { provider?: string; id?: string } }).model;
+      const thinkingLevel =
+        typeof (ctx as { thinkingLevel?: unknown }).thinkingLevel === "string"
+          ? (ctx as { thinkingLevel: string }).thinkingLevel
+          : undefined;
+      const winInfo = optsEnv.windowInfo ?? resolveContextWindowInfo(ctx);
+      const branchForBoundary =
+        optsEnv.boundaryId !== undefined
+          ? undefined
+          : (optsEnv.branch ?? (leafId !== null ? sm.getBranch(leafId) : []));
+      const boundaryId =
+        optsEnv.boundaryId ?? resolveCurrentBoundaryId(branchForBoundary ?? []);
+
+      return {
+        v: ACM_METRICS_SCHEMA_VERSION,
+        ts: new Date().toISOString(),
+        monoMs: Math.round(performance.now() * 100) / 100,
+        procId,
+        acmVersion: ACM_VERSION,
+        sessionId: sm.getSessionId(),
+        sessionFile,
+        sessionFileExists,
+        ...(parentSessionFile ? { parentSessionFile } : {}),
+        ...(cwd ? { cwd } : {}),
+        isPersisted,
+        ...(runtimeMode ? { runtimeMode } : {}),
+        inT3: Boolean(process.env.T3_MCP_URL),
+        disableTelemetry,
+        entriesCount: entries.length,
+        leafId,
+        leafLine,
+        ...(boundaryId ? { boundaryId } : {}),
+        ...(state.runId ? { runId: state.runId } : {}),
+        ...(state.turnSeq > 0 ? { turnSeq: state.turnSeq } : {}),
+        ...(state.llmCallSeq > 0 ? { llmCallSeq: state.llmCallSeq } : {}),
+        ...(optsEnv.toolCallId ? { toolCallId: optsEnv.toolCallId } : {}),
+        ...(optsEnv.batchEntryId ? { batchEntryId: optsEnv.batchEntryId } : {}),
+        ...(model?.provider ? { provider: model.provider } : {}),
+        ...(model?.id ? { modelId: model.id } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        ...(winInfo.contextWindow !== undefined ? { contextWindow: winInfo.contextWindow } : {}),
+        contextWindowSource: winInfo.source,
+      };
+    };
+
+    const emitMetric = (
+      ctx: ExtensionContext,
+      sm: HostSessionManager,
+      ev: AcmMetricEvent,
+      optsEnv?: Parameters<typeof buildEnvelope>[2],
+    ): void => {
+      try {
+        const isPersisted =
+          typeof sm.isPersisted === "function"
+            ? sm.isPersisted()
+            : Boolean(typeof sm.getSessionFile === "function" ? sm.getSessionFile() : false);
+        if (!metricsWriter.shouldRecord(isPersisted)) return;
+        metricsWriter.record(buildEnvelope(ctx, sm, optsEnv), ev);
+      } catch {
+        // Metrics must never interfere with ACM behavior.
+      }
+    };
+
     const bumpArchiveEpoch = (key: object): number => {
       const next = (archiveHintEpoch.get(key) ?? 0) + 1;
       archiveHintEpoch.set(key, next);
@@ -442,11 +772,32 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       promptSnippet: "Map branches -> { activeLeaf, branches: [{ tip, forkFrom, tokens, ... }] }",
       parameters: TreeParams,
       outputSchema: TreeOutputSchema,
-      async execute(_id, _params, _sig, _upd, ctx) {
+      async execute(toolCallId, _params, _sig, _upd, ctx) {
+        const startedAt = performance.now();
         const sm = ctx.sessionManager as unknown as HostSessionManager;
+        const state = getMetricState(sm as object);
+        trackExecutedToolCall(state, toolCallId);
+        state.turnTools.push("acm_tree");
+
+        const entries = sm.getEntries();
         const activeBranch = sm.getBranch();
-        const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), activeBranch);
+        const batch = findContainingAssistantBatch(activeBranch, toolCallId);
+        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
         const data = buildTreePayload(index, activeBranch, sm.getLeafId());
+        const activeEntry = data.branches.find((b) => b.active);
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "acm_query",
+            tool: "acm_tree",
+            ok: true,
+            elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
+            branchCount: data.branchCount,
+            ...(activeEntry ? { activeBranchTokens: activeEntry.tokens } : {}),
+          },
+          { entries, branch: activeBranch, index, toolCallId, ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}) },
+        );
         return {
           content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
           structuredContent: data as unknown as JsonValue,
@@ -480,18 +831,72 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         assertIntegerArgs("acm_path", args, ["offset", "limit"]);
         return args as Static<typeof PathParams>;
       },
-      async execute(_id, params: Static<typeof PathParams>, _sig, _upd, ctx) {
+      async execute(toolCallId, params: Static<typeof PathParams>, _sig, _upd, ctx) {
+        const startedAt = performance.now();
         const sm = ctx.sessionManager as unknown as HostSessionManager;
+        const state = getMetricState(sm as object);
+        trackExecutedToolCall(state, toolCallId);
+        state.turnTools.push("acm_path");
+
+        const entries = sm.getEntries();
         const activeBranch = sm.getBranch();
-        const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), activeBranch);
+        const batch = findContainingAssistantBatch(activeBranch, toolCallId);
+        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
         const res = buildPathPayload(index, activeBranch, params);
+        const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        const envOpts = {
+          entries,
+          branch: activeBranch,
+          index,
+          toolCallId,
+          ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}),
+        };
         if ("error" in res) {
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "acm_query",
+              tool: "acm_path",
+              ok: false,
+              errorCode: "PATH_ERROR",
+              errorMessage: res.error ?? "Invalid acm_path request",
+              elapsedMs,
+              view: params.view ?? "nodes",
+              ...(params.from !== undefined ? { from: params.from } : {}),
+              ...(params.role !== undefined ? { role: params.role } : {}),
+              ...(params.offset !== undefined ? { offset: params.offset } : {}),
+              ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            },
+            envOpts,
+          );
           return {
             content: [{ type: "text" as const, text: res.error ?? "Invalid acm_path request" }],
             isError: true,
             details: { error: res.error },
           };
         }
+        const returned = res.view === "turns" ? res.turns.length : res.nodes.length;
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "acm_query",
+            tool: "acm_path",
+            ok: true,
+            elapsedMs,
+            view: res.view,
+            ...(params.from !== undefined ? { from: params.from } : {}),
+            ...(params.role !== undefined ? { role: params.role } : {}),
+            offset: res.offset,
+            ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            ...(params.includeText !== undefined ? { includeText: params.includeText } : {}),
+            total: res.total,
+            returned,
+            truncated: res.truncated,
+          },
+          envOpts,
+        );
         return {
           content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }],
           structuredContent: res as unknown as JsonValue,
@@ -512,17 +917,75 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         assertIntegerArgs("acm_read", args, ["offset", "limit", "charOffset", "maxChars"]);
         return args as Static<typeof ReadParams>;
       },
-      async execute(_id, params: Static<typeof ReadParams>, _sig, _upd, ctx) {
+      async execute(toolCallId, params: Static<typeof ReadParams>, _sig, _upd, ctx) {
+        const startedAt = performance.now();
         const sm = ctx.sessionManager as unknown as HostSessionManager;
-        const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+        const state = getMetricState(sm as object);
+        trackExecutedToolCall(state, toolCallId);
+        state.turnTools.push("acm_read");
+
+        const entries = sm.getEntries();
+        const activeBranch = sm.getBranch();
+        const batch = findContainingAssistantBatch(activeBranch, toolCallId);
+        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
         const res = buildReadPayload(index, params);
+        const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        const envOpts = {
+          entries,
+          branch: activeBranch,
+          index,
+          toolCallId,
+          ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}),
+        };
         if ("error" in res) {
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "acm_query",
+              tool: "acm_read",
+              ok: false,
+              errorCode: "READ_ERROR",
+              errorMessage: res.error ?? "Invalid acm_read request",
+              elapsedMs,
+              ref: params.ref,
+              ...(params.offset !== undefined ? { offset: params.offset } : {}),
+              ...(params.limit !== undefined ? { limit: params.limit } : {}),
+              ...(params.charOffset !== undefined ? { charOffset: params.charOffset } : {}),
+              ...(params.maxChars !== undefined ? { maxChars: params.maxChars } : {}),
+            },
+            envOpts,
+          );
           return {
             content: [{ type: "text" as const, text: res.error ?? "Invalid acm_read request" }],
             isError: true,
             details: { error: res.error },
           };
         }
+        const parsedLine = /^L(\d+)$/i.exec(res.data.ref);
+        const targetEntryId = parsedLine ? index.idByLine.get(Number(parsedLine[1])) : undefined;
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "acm_query",
+            tool: "acm_read",
+            ok: true,
+            elapsedMs,
+            ref: res.data.ref,
+            ...(targetEntryId ? { targetEntryId } : {}),
+            targetRole: res.data.role,
+            ...(params.offset !== undefined ? { offset: params.offset } : {}),
+            ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            ...(params.charOffset !== undefined ? { charOffset: params.charOffset } : {}),
+            ...(params.maxChars !== undefined ? { maxChars: params.maxChars } : {}),
+            totalLines: res.data.totalLines,
+            returnedChars: res.data.text.length,
+            truncated: res.data.truncated,
+            imageCount: res.images.length,
+          },
+          envOpts,
+        );
         const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [
           { type: "text" as const, text: JSON.stringify(res.data, null, 2) },
           ...res.images,
@@ -548,18 +1011,83 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         return args as Static<typeof SearchParams>;
       },
       async execute(toolCallId, params: Static<typeof SearchParams>, _sig, _upd, ctx) {
+        const startedAt = performance.now();
         const sm = ctx.sessionManager as unknown as HostSessionManager;
+        const state = getMetricState(sm as object);
+        trackExecutedToolCall(state, toolCallId);
+        state.turnTools.push("acm_search");
+
+        const entries = sm.getEntries();
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
-        const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), activeBranch);
+        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
         const res = buildSearchPayload(index, activeBranch, params, batch?.entryId);
+        const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        const isRegex =
+          params.regex !== undefined
+            ? Boolean(params.regex)
+            : params.literal !== undefined
+              ? !Boolean(params.literal)
+              : false;
+        const ignoreCase =
+          params.ignoreCase !== undefined
+            ? Boolean(params.ignoreCase)
+            : params.caseSensitive !== undefined
+              ? !Boolean(params.caseSensitive)
+              : true;
         if ("error" in res) {
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "acm_query",
+              tool: "acm_search",
+              ok: false,
+              errorCode: "SEARCH_ERROR",
+              errorMessage: res.error ?? "Invalid acm_search request",
+              elapsedMs,
+              scope: params.scope ?? "all",
+              ...(params.role !== undefined ? { role: params.role } : {}),
+              isRegex,
+              ignoreCase,
+              ...(params.limit !== undefined ? { limit: params.limit } : {}),
+              patternLen: params.pattern.length,
+            },
+            { entries, index, toolCallId, ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}) },
+          );
           return {
             content: [{ type: "text" as const, text: res.error ?? "Invalid acm_search request" }],
             isError: true,
             details: { error: res.error },
           };
         }
+        let activeMatchCount = 0;
+        let archiveMatchCount = 0;
+        for (const m of res.matches) {
+          if (m.onActivePath) activeMatchCount++;
+          else archiveMatchCount++;
+        }
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "acm_query",
+            tool: "acm_search",
+            ok: true,
+            elapsedMs,
+            scope: res.scope,
+            ...(params.role !== undefined ? { role: params.role } : {}),
+            isRegex,
+            ignoreCase,
+            ...(params.limit !== undefined ? { limit: params.limit } : {}),
+            patternLen: params.pattern.length,
+            count: res.count,
+            truncated: res.truncated,
+            activeMatchCount,
+            archiveMatchCount,
+          },
+          { entries, index, toolCallId, ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}) },
+        );
         return {
           content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }],
           structuredContent: res as unknown as JsonValue,
@@ -588,29 +1116,87 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       },
       async execute(toolCallId, params: Static<typeof GraftParams>, _sig, _upd, ctx) {
         const sm = ctx.sessionManager as unknown as HostSessionManager;
+        const state = getMetricState(sm as object);
+        trackExecutedToolCall(state, toolCallId);
+        state.turnTools.push("acm_graft");
+
+        const entries = sm.getEntries();
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
+        const preTokens = state.lastViewport?.totalTokens;
+        const preserveVm = params.preserveVm === true;
+        const rawHeadlineChars = typeof params.headline === "string" ? params.headline.trim().length : 0;
+
         if (!batch) {
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "acm_graft_attempt",
+              stage: "preflight_rejected",
+              ok: false,
+              errorCode: "NO_ACTIVE_BATCH",
+              errorMessage: "acm_graft failed: could not locate enclosing assistant turn.",
+              rawTo: params.to,
+              preserveVm,
+              headlineChars: rawHeadlineChars,
+              ...(preTokens !== undefined ? { preTokens } : {}),
+            },
+            { entries, toolCallId },
+          );
           return {
             content: [{ type: "text" as const, text: "acm_graft failed: could not locate enclosing assistant turn." }],
             isError: true,
             details: { code: "NO_ACTIVE_BATCH" },
           };
         }
-        const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), activeBranch);
-        const contextWindow = resolveContextWindow(ctx);
+        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+        const winInfo = resolveContextWindowInfo(ctx);
         const prep = prepareGraft(
           index,
           activeBranch,
           params.to,
           params.headline,
           params.payload as RawGraftPayload,
-          contextWindow,
+          winInfo.contextWindow,
           {
             activeBatchEntryId: batch.entryId,
           },
         );
+        const diag: PrepareGraftDiagnostics | undefined = prep.diagnostics;
+        const commonAttemptFields = {
+          rawTo: diag?.rawTo ?? params.to,
+          ...(diag?.targetKind ? { targetKind: diag.targetKind } : {}),
+          ...(diag?.resolvedTarget !== undefined ? { resolvedTarget: diag.resolvedTarget } : {}),
+          ...(diag?.resolvedTargetId !== undefined ? { resolvedTargetId: diag.resolvedTargetId } : {}),
+          preserveVm,
+          headlineChars: diag?.headlineChars ?? rawHeadlineChars,
+          ...(diag?.blockStats ? { blockStats: diag.blockStats } : {}),
+          ...(preTokens !== undefined ? { preTokens } : {}),
+          ...(diag?.overheadTokens !== undefined ? { overheadTokens: diag.overheadTokens } : {}),
+          ...(diag?.targetTokens !== undefined ? { targetTokens: diag.targetTokens } : {}),
+          ...(diag?.payloadTokens !== undefined ? { payloadTokens: diag.payloadTokens } : {}),
+          ...(diag?.estimatedResultTokens !== undefined ? { estimatedResultTokens: diag.estimatedResultTokens } : {}),
+          ...(diag?.projectedBudgetLimit !== undefined ? { projectedBudgetLimit: diag.projectedBudgetLimit } : {}),
+          ...(preTokens !== undefined && diag?.estimatedResultTokens !== undefined
+            ? { estimatedSavings: preTokens - diag.estimatedResultTokens }
+            : {}),
+        };
+
         if (!prep.ok) {
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "acm_graft_attempt",
+              stage: "preflight_rejected",
+              ok: false,
+              errorCode: prep.code,
+              errorMessage: prep.message,
+              ...commonAttemptFields,
+            },
+            { entries, index, toolCallId, batchEntryId: batch.entryId, windowInfo: winInfo },
+          );
           return {
             content: [{ type: "text" as const, text: `acm_graft refused (${prep.code}): ${prep.message}` }],
             isError: true,
@@ -620,19 +1206,44 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
         const existing = pendingGrafts.get(sm as object);
         if (existing && existing.batchEntryId === batch.entryId) {
+          const msg = `acm_graft refused (GRAFT_ALREADY_STAGED): a graft (-> ${existing.prepared.targetDisplay}) is already staged for this turn; wait for this turn to finish before grafting again.`;
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "acm_graft_attempt",
+              stage: "already_staged",
+              ok: false,
+              errorCode: "GRAFT_ALREADY_STAGED",
+              errorMessage: msg,
+              ...commonAttemptFields,
+            },
+            { entries, index, toolCallId, batchEntryId: batch.entryId, windowInfo: winInfo },
+          );
           return {
-            content: [
-              {
-                type: "text" as const,
-                text: `acm_graft refused (GRAFT_ALREADY_STAGED): a graft (-> ${existing.prepared.targetDisplay}) is already staged for this turn; wait for this turn to finish before grafting again.`,
-              },
-            ],
+            content: [{ type: "text" as const, text: msg }],
             isError: true,
             details: { code: "GRAFT_ALREADY_STAGED" },
           };
         }
-        const preserveVm = params.preserveVm === true;
-        pendingGrafts.set(sm as object, { batchEntryId: batch.entryId, prepared: prep.prepared, preserveVm });
+        pendingGrafts.set(sm as object, {
+          batchEntryId: batch.entryId,
+          toolCallId,
+          rawTo: params.to,
+          prepared: prep.prepared,
+          preserveVm,
+        });
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "acm_graft_attempt",
+            stage: "staged",
+            ok: true,
+            ...commonAttemptFields,
+          },
+          { entries, index, toolCallId, batchEntryId: batch.entryId, windowInfo: winInfo },
+        );
         return {
           content: [
             {
@@ -651,53 +1262,174 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       },
     });
 
+    pi.on("tool_execution_end", (event, ctx) => {
+      if (!event.isError || !event.toolName.startsWith("acm_")) return;
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      const state = getMetricState(sm as object);
+      if (state.executedToolCallIds.has(event.toolCallId)) return;
+
+      state.turnTools.push(event.toolName);
+      const activeBranch = sm.getBranch();
+      const parentToolCallId =
+        typeof (event as { parentToolCallId?: unknown }).parentToolCallId === "string"
+          ? (event as { parentToolCallId: string }).parentToolCallId
+          : undefined;
+      const batch =
+        findContainingAssistantBatch(activeBranch, event.toolCallId) ??
+        (parentToolCallId ? findContainingAssistantBatch(activeBranch, parentToolCallId) : null);
+      const envOpts = {
+        branch: activeBranch,
+        toolCallId: event.toolCallId,
+        ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}),
+      };
+
+      const errText = extractToolResultText(event.result);
+      const parsedCode = extractErrorCodeFromMessage(errText) ?? "ARG_VALIDATION_ERROR";
+      if (event.toolName === "acm_graft") {
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "acm_graft_attempt",
+            stage: "arg_rejected",
+            ok: false,
+            errorCode: parsedCode,
+            ...(errText ? { errorMessage: errText } : {}),
+          },
+          envOpts,
+        );
+      } else if (
+        event.toolName === "acm_tree" ||
+        event.toolName === "acm_path" ||
+        event.toolName === "acm_read" ||
+        event.toolName === "acm_search"
+      ) {
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "acm_query",
+            tool: event.toolName,
+            ok: false,
+            errorCode: parsedCode,
+            ...(errText ? { errorMessage: errText } : {}),
+            elapsedMs: event.durationMs ?? 0,
+          },
+          envOpts,
+        );
+      }
+    });
+
+    pi.on("turn_start", (_event, ctx) => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      const state = getMetricState(sm as object);
+      state.turnSeq++;
+      state.turnTools = [];
+    });
+
     pi.on("before_agent_start", async (event, ctx) => {
       let sysResult: { systemPrompt: string } | undefined;
+      let guidanceAction: "injected_section" | "appended_forced" | "already_present" = "already_present";
       if (event.systemPromptOptions.forceSystemPrompt !== undefined) {
         if (!event.systemPromptOptions.forceSystemPrompt.includes(ACM_DAO_GUIDANCE)) {
           sysResult = { systemPrompt: `${event.systemPromptOptions.forceSystemPrompt}\n\n${ACM_DAO_GUIDANCE}` };
+          guidanceAction = "appended_forced";
         }
       } else if (!event.systemPrompt.includes(ACM_DAO_GUIDANCE)) {
         event.systemPromptOptions.sections = {
           ...event.systemPromptOptions.sections,
           acm_core: ACM_DAO_GUIDANCE,
         };
+        guidanceAction = "injected_section";
       }
 
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return sysResult;
       const smKey = sm as object;
+      const state = getMetricState(smKey);
+      state.runId = createRunId();
+      state.turnSeq = 0;
+      state.llmCallSeq = 0;
+      state.llmCallSeqAssignedInContext = false;
+      state.turnTools = [];
+      state.lastProjectionAnomalyKey = null;
+
+      const ev = event as { messageType?: unknown; prompt?: unknown };
+      const messageType = typeof ev.messageType === "string" ? ev.messageType : undefined;
+      emitMetric(ctx, sm, {
+        event: "prompt_guidance",
+        action: guidanceAction,
+        ...(messageType ? { messageType } : {}),
+      });
+
+      const leafIdBeforeUser = sm.getLeafId();
+      const rawPrompt = typeof ev.prompt === "string" ? ev.prompt : "";
 
       if (disableTelemetry || !archiveHintsCfg.enabled) {
         bumpArchiveEpoch(smKey);
         archiveHintCache.delete(smKey);
+        emitMetric(ctx, sm, {
+          event: "archive_hints_eval",
+          outcome: "skipped_disabled",
+          elapsedMs: 0,
+          leafIdBeforeUser,
+          promptChars: rawPrompt.length,
+          selectedHints: [],
+        });
         return sysResult;
       }
 
-      const ev = event as { messageType?: unknown; prompt?: unknown };
       if (ev.messageType !== "user") {
         bumpArchiveEpoch(smKey);
         archiveHintCache.delete(smKey);
+        emitMetric(ctx, sm, {
+          event: "archive_hints_eval",
+          outcome: "skipped_non_user",
+          elapsedMs: 0,
+          leafIdBeforeUser,
+          promptChars: rawPrompt.length,
+          selectedHints: [],
+        });
         return sysResult;
       }
 
-      const rawPrompt = typeof ev.prompt === "string" ? ev.prompt : "";
       const normalizedPrompt = normalizePromptKey(rawPrompt);
       if (!normalizedPrompt) {
         bumpArchiveEpoch(smKey);
         archiveHintCache.delete(smKey);
+        emitMetric(ctx, sm, {
+          event: "archive_hints_eval",
+          outcome: "skipped_empty_prompt",
+          elapsedMs: 0,
+          leafIdBeforeUser,
+          promptChars: rawPrompt.length,
+          selectedHints: [],
+        });
         return sysResult;
       }
 
-      const leafIdBeforeUser = sm.getLeafId();
       const cacheKey = `${leafIdBeforeUser ?? "root"}\0${normalizedPrompt}`;
       const existing = archiveHintCache.get(smKey);
       if (existing && existing.key === cacheKey) {
+        emitMetric(ctx, sm, {
+          event: "archive_hints_eval",
+          outcome: "cache_hit",
+          elapsedMs: 0,
+          leafIdBeforeUser,
+          promptChars: rawPrompt.length,
+          selectedHints: existing.hints.map((h) => ({
+            tip: h.tip,
+            ...(h.forkTip ? { forkTip: h.forkTip } : {}),
+            score: h.score,
+          })),
+        });
         return sysResult;
       }
 
       const runEpoch = bumpArchiveEpoch(smKey);
-      const hints = await evaluateArchiveHints({
+      const { hints, diagnostics } = await evaluateArchiveHintsWithDiagnostics({
         allEntries: sm.getEntries(),
         activeBranch: sm.getBranch(),
         sessionId: sm.getSessionId(),
@@ -708,85 +1440,385 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       });
 
       // Only commit cache if no newer run / session_tree / agent_settled intervened and leaf stayed put.
-      if (archiveHintEpoch.get(smKey) === runEpoch && sm.getLeafId() === leafIdBeforeUser) {
+      const committed = archiveHintEpoch.get(smKey) === runEpoch && sm.getLeafId() === leafIdBeforeUser;
+      if (committed) {
         archiveHintCache.set(smKey, {
           key: cacheKey,
+          evalRunId: state.runId,
           leafIdBeforeUser,
           normalizedPrompt,
           hints,
         });
       }
+      emitMetric(ctx, sm, {
+        event: "archive_hints_eval",
+        outcome: !committed && diagnostics.outcome === "hit" ? "stale_dropped" : diagnostics.outcome,
+        elapsedMs: diagnostics.elapsedMs,
+        leafIdBeforeUser,
+        promptChars: rawPrompt.length,
+        ...(diagnostics.totalArchivedTips !== undefined ? { totalArchivedTips: diagnostics.totalArchivedTips } : {}),
+        ...(diagnostics.validCandidates !== undefined ? { validCandidates: diagnostics.validCandidates } : {}),
+        ...(diagnostics.redactedOmitted !== undefined ? { redactedOmitted: diagnostics.redactedOmitted } : {}),
+        ...(diagnostics.keptFull !== undefined ? { keptFull: diagnostics.keptFull } : {}),
+        ...(diagnostics.keptCompact !== undefined ? { keptCompact: diagnostics.keptCompact } : {}),
+        ...(diagnostics.droppedByBudget !== undefined ? { droppedByBudget: diagnostics.droppedByBudget } : {}),
+        ...(diagnostics.wireStateChars !== undefined ? { wireStateChars: diagnostics.wireStateChars } : {}),
+        ...(diagnostics.estJevTokens !== undefined ? { estJevTokens: diagnostics.estJevTokens } : {}),
+        ...(diagnostics.keptTips !== undefined ? { keptTips: diagnostics.keptTips } : {}),
+        classifierProvider: diagnostics.classifierProvider,
+        classifierModel: diagnostics.classifierModel,
+        ...(diagnostics.stopReason !== undefined ? { stopReason: diagnostics.stopReason } : {}),
+        threshold: diagnostics.threshold,
+        ...(diagnostics.boolProbs !== undefined ? { boolProbs: diagnostics.boolProbs } : {}),
+        ...(diagnostics.gateScore !== undefined ? { gateScore: diagnostics.gateScore } : {}),
+        ...(diagnostics.choiceTopK !== undefined ? { choiceTopK: diagnostics.choiceTopK } : {}),
+        selectedHints: hints.map((h) => ({
+          tip: h.tip,
+          ...(h.forkTip ? { forkTip: h.forkTip } : {}),
+          score: h.score,
+        })),
+        ...(diagnostics.errorMessage !== undefined ? { errorMessage: diagnostics.errorMessage } : {}),
+      });
       return sysResult;
     });
 
     pi.on("context", (event, ctx) => {
       const sm = ctx.sessionManager as unknown as HostSessionManager;
+      const state = getMetricState(sm as object);
+      state.llmCallSeq++;
+      state.llmCallSeqAssignedInContext = true;
       const original = event.messages as AgentMessage[];
-      const projected = projectAcmContext(original, sm.getBranch(), sm.getEntries(), sm.getSessionId());
+      const allEntries = sm.getEntries();
+      const activeBranch = sm.getBranch();
+      const { messages: projected, diagnostics } = projectAcmContextWithDiagnostics(
+        original,
+        activeBranch,
+        allEntries,
+        sm.getSessionId(),
+      );
+      if (diagnostics.missingRefs.length > 0) {
+        const anomalyKey = `${sm.getLeafId() ?? "root"}::${diagnostics.missingRefs
+          .map((r) => `${r.summaryEntryId}:${r.entryId}:${r.line}`)
+          .join(",")}`;
+        if (state.lastProjectionAnomalyKey !== anomalyKey) {
+          state.lastProjectionAnomalyKey = anomalyKey;
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "context_projection_anomaly",
+              graftCount: diagnostics.graftCount,
+              projectedCount: diagnostics.projectedCount,
+              missingRefCount: diagnostics.missingRefs.length,
+              missingRefs: diagnostics.missingRefs.slice(0, 32),
+            },
+            { entries: allEntries, branch: activeBranch },
+          );
+        }
+      }
       return projected.length !== original.length || projected.some((m, i) => m !== original[i])
         ? { messages: projected as typeof event.messages }
         : undefined;
     });
 
     pi.on("context_with_system", (event, ctx) => {
-      if (disableTelemetry) return undefined;
       const sm = ctx.sessionManager as unknown as HostSessionManager;
-      const branch = sm.getBranch();
+      const state = getMetricState(sm as object);
+      if (!state.llmCallSeqAssignedInContext) {
+        state.llmCallSeq++;
+      }
+      state.llmCallSeqAssignedInContext = false;
       const allEntries = sm.getEntries();
+      const winInfo = resolveContextWindowInfo(ctx);
+
+      if (disableTelemetry) {
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "viewport_eval",
+            route: "skipped_disabled",
+            decision: "suppressed",
+            suppressReason: "disabled",
+            archiveHintsAttached: 0,
+          },
+          { entries: allEntries, windowInfo: winInfo },
+        );
+        return undefined;
+      }
+
+      const branch = sm.getBranch();
       const sessionId = sm.getSessionId();
       const messages = event.messages as AgentMessage[];
 
       const lastNonCustomIdx = findLastNonCustomMessageIndex(messages);
-      if (lastNonCustomIdx < 0) return undefined;
+      if (lastNonCustomIdx < 0) {
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "viewport_eval",
+            route: "skipped_role",
+            decision: "suppressed",
+            suppressReason: "role",
+            archiveHintsAttached: 0,
+          },
+          { entries: allEntries, windowInfo: winInfo },
+        );
+        return undefined;
+      }
       const lastRole = (messages[lastNonCustomIdx] as { role?: unknown }).role;
+      const lastRoleStr = typeof lastRole === "string" ? lastRole : undefined;
       const midToolIdx =
         lastRole === "toolResult"
           ? lastNonCustomIdx
           : isHostToolSetUpdateSystemMessage(messages[lastNonCustomIdx])
             ? findTrailingMidTurnToolResultIndex(messages, lastNonCustomIdx - 1)
             : -1;
+      if (lastRole !== "user") {
+        const pendingCached = archiveHintCache.get(sm as object);
+        if (pendingCached && pendingCached.hints.length > 0) {
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "archive_hints_delivery",
+              status: "dropped_non_user_tail",
+              ...(pendingCached.evalRunId ? { evalRunId: pendingCached.evalRunId } : {}),
+              cachedLeafId: pendingCached.leafIdBeforeUser,
+              hintCount: pendingCached.hints.length,
+              tips: pendingCached.hints.map((h) => h.tip),
+            },
+            { entries: allEntries, branch, windowInfo: winInfo },
+          );
+        }
+      }
       if (lastRole !== "user" && midToolIdx < 0) {
         stagedMidViews.delete(sm as object);
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "viewport_eval",
+            route: "skipped_role",
+            decision: "suppressed",
+            suppressReason: "role",
+            ...(lastRoleStr ? { lastNonCustomRole: lastRoleStr } : {}),
+            archiveHintsAttached: 0,
+          },
+          { entries: allEntries, branch, windowInfo: winInfo },
+        );
         return undefined;
       }
       const targetIdx = lastRole === "user" ? lastNonCustomIdx : midToolIdx;
       // Idempotency across re-entry using an ephemeral marker key preserved across
       // structuredClone in ExtensionRunner.emitContext (never scans literal prose).
-      if (isAcmInjectedMessage(messages[targetIdx])) return undefined;
+      if (isAcmInjectedMessage(messages[targetIdx])) {
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "viewport_eval",
+            route: "skipped_reentry",
+            decision: "suppressed",
+            suppressReason: "reentry",
+            ...(lastRoleStr ? { lastNonCustomRole: lastRoleStr } : {}),
+            archiveHintsAttached: 0,
+          },
+          { entries: allEntries, windowInfo: winInfo },
+        );
+        return undefined;
+      }
 
-      const contextWindow = resolveContextWindow(ctx) ?? 0;
+      const contextWindow = winInfo.contextWindow ?? 0;
+      if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "viewport_eval",
+            route: "skipped_no_window",
+            decision: "suppressed",
+            suppressReason: "invalid_window",
+            ...(lastRoleStr ? { lastNonCustomRole: lastRoleStr } : {}),
+            archiveHintsAttached: 0,
+          },
+          { entries: allEntries, windowInfo: winInfo },
+        );
+        return undefined;
+      }
 
       if (lastRole === "user") {
         stagedMidViews.delete(sm as object);
         const target = messages[lastNonCustomIdx] as { role: "user"; content: unknown };
         let matchedHints: ArchiveHint[] | undefined;
+        let matchedCacheRecord: CachedArchiveHints | undefined;
+        let matchedTrailingAnchorParentId: string | null = null;
         const cached = archiveHintCache.get(sm as object);
-        if (cached && cached.hints.length > 0) {
+        if (!cached || cached.hints.length === 0) {
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "archive_hints_delivery",
+              status: "cache_miss",
+              ...(cached?.evalRunId ? { evalRunId: cached.evalRunId } : {}),
+              ...(cached ? { cachedLeafId: cached.leafIdBeforeUser } : {}),
+              hintCount: 0,
+              tips: [],
+            },
+            { entries: allEntries, branch, windowInfo: winInfo },
+          );
+        } else {
           const msgNorm = normalizePromptKey(extractUserMessageTextForHintMatch(target.content));
           const trailingAnchorParentId = findTrailingUserAnchorParentId(branch);
           const leafMatches =
             cached.leafIdBeforeUser === trailingAnchorParentId || cached.leafIdBeforeUser === sm.getLeafId();
-          if (msgNorm === cached.normalizedPrompt && leafMatches) {
+          const promptMatches = msgNorm === cached.normalizedPrompt;
+          const tips = cached.hints.map((h) => h.tip);
+          if (promptMatches && leafMatches) {
             matchedHints = cached.hints;
+            matchedCacheRecord = cached;
+            matchedTrailingAnchorParentId = trailingAnchorParentId;
+          } else {
+            emitMetric(
+              ctx,
+              sm,
+              {
+                event: "archive_hints_delivery",
+                status: !promptMatches ? "prompt_mismatch" : "leaf_mismatch",
+                ...(cached.evalRunId ? { evalRunId: cached.evalRunId } : {}),
+                cachedLeafId: cached.leafIdBeforeUser,
+                trailingAnchorParentId,
+                hintCount: cached.hints.length,
+                tips,
+              },
+              { entries: allEntries, branch, windowInfo: winInfo },
+            );
           }
         }
-        const viewText = buildTurnViewport(branch, allEntries, sessionId, contextWindow, telemetryCfg, matchedHints);
-        if (!viewText) return undefined;
+        const { text: viewText, diagnostics } = buildTurnViewportWithDiagnostics(
+          branch,
+          allEntries,
+          sessionId,
+          contextWindow,
+          telemetryCfg,
+          matchedHints,
+        );
+        if (
+          diagnostics.totalTokens !== undefined &&
+          diagnostics.totalSource !== undefined &&
+          diagnostics.zone !== undefined
+        ) {
+          state.lastViewport = {
+            zone: diagnostics.zone,
+            totalTokens: diagnostics.totalTokens,
+            totalSource: diagnostics.totalSource,
+            contextWindow,
+            runId: state.runId,
+            llmCallSeq: state.llmCallSeq,
+            ...(diagnostics.boundaryId ? { boundaryId: diagnostics.boundaryId } : {}),
+          };
+        }
 
         // Always append ephemerally to a cloned trailing user message: trailing role:"system"
         // messages are hoisted to the top system prompt by Gemini/MiMo gateways (busting prefix
         // cache) and ignored after user turns on Anthropic Opus.
         const updatedUser =
-          typeof target.content === "string"
-            ? { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true }
-            : Array.isArray(target.content)
-              ? {
-                  ...target,
-                  content: [...target.content, { type: "text" as const, text: `\n\n${viewText}` }],
-                  [ACM_VIEW_INJECTED]: true,
-                }
-              : target;
-        if (updatedUser === target) return undefined;
+          viewText === null
+            ? target
+            : typeof target.content === "string"
+              ? { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true }
+              : Array.isArray(target.content)
+                ? {
+                    ...target,
+                    content: [...target.content, { type: "text" as const, text: `\n\n${viewText}` }],
+                    [ACM_VIEW_INJECTED]: true,
+                  }
+                : target;
+        const actuallyInjected = viewText !== null && updatedUser !== target;
+
+        if (matchedCacheRecord) {
+          const tips = matchedCacheRecord.hints.map((h) => h.tip);
+          if (actuallyInjected) {
+            emitMetric(
+              ctx,
+              sm,
+              {
+                event: "archive_hints_delivery",
+                status: "delivered",
+                ...(matchedCacheRecord.evalRunId ? { evalRunId: matchedCacheRecord.evalRunId } : {}),
+                cachedLeafId: matchedCacheRecord.leafIdBeforeUser,
+                trailingAnchorParentId: matchedTrailingAnchorParentId,
+                hintCount: matchedCacheRecord.hints.length,
+                tips,
+              },
+              { entries: allEntries, branch, windowInfo: winInfo },
+            );
+          } else {
+            emitMetric(
+              ctx,
+              sm,
+              {
+                event: "archive_hints_delivery",
+                status: "dropped_non_user_tail",
+                ...(matchedCacheRecord.evalRunId ? { evalRunId: matchedCacheRecord.evalRunId } : {}),
+                cachedLeafId: matchedCacheRecord.leafIdBeforeUser,
+                trailingAnchorParentId: matchedTrailingAnchorParentId,
+                hintCount: matchedCacheRecord.hints.length,
+                tips,
+              },
+              { entries: allEntries, branch, windowInfo: winInfo },
+            );
+          }
+        }
+
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "viewport_eval",
+            route: "user_turn",
+            decision: actuallyInjected ? diagnostics.decision : "suppressed",
+            ...(actuallyInjected && diagnostics.triggerReason ? { triggerReason: diagnostics.triggerReason } : {}),
+            ...(!actuallyInjected ? { suppressReason: diagnostics.suppressReason ?? "no_content" } : {}),
+            lastNonCustomRole: "user",
+            ...(diagnostics.totalTokens !== undefined ? { totalTokens: diagnostics.totalTokens } : {}),
+            ...(diagnostics.totalSource !== undefined ? { totalSource: diagnostics.totalSource } : {}),
+            ...(diagnostics.estimatedTotal !== undefined ? { estimatedTotal: diagnostics.estimatedTotal } : {}),
+            ...(diagnostics.liveScale !== undefined ? { liveScale: diagnostics.liveScale } : {}),
+            ...(diagnostics.overheadTokens !== undefined ? { overheadTokens: diagnostics.overheadTokens } : {}),
+            ...(diagnostics.hasBranchUsage !== undefined ? { hasBranchUsage: diagnostics.hasBranchUsage } : {}),
+            ...(winInfo.hostUsageTokens !== undefined ? { hostContextUsageTokens: winInfo.hostUsageTokens } : {}),
+            ...(winInfo.hostUsagePercent !== undefined ? { hostContextPercent: winInfo.hostUsagePercent } : {}),
+            ...(diagnostics.utilizationRatio !== undefined ? { utilizationRatio: diagnostics.utilizationRatio } : {}),
+            ...(diagnostics.zone !== undefined ? { zone: diagnostics.zone } : {}),
+            ...(diagnostics.toolTokensScaled !== undefined ? { toolTokensScaled: diagnostics.toolTokensScaled } : {}),
+            ...(diagnostics.assistantTokensScaled !== undefined
+              ? { assistantTokensScaled: diagnostics.assistantTokensScaled }
+              : {}),
+            ...(diagnostics.userTokensScaled !== undefined ? { userTokensScaled: diagnostics.userTokensScaled } : {}),
+            ...(diagnostics.stepTokensThreshold !== undefined
+              ? { stepTokensThreshold: diagnostics.stepTokensThreshold }
+              : {}),
+            ...(diagnostics.crossedToolBucket !== undefined ? { crossedToolBucket: diagnostics.crossedToolBucket } : {}),
+            ...(diagnostics.priorSegmentCount !== undefined ? { priorSegmentCount: diagnostics.priorSegmentCount } : {}),
+            ...(diagnostics.compactedSegmentCount !== undefined
+              ? { compactedSegmentCount: diagnostics.compactedSegmentCount }
+              : {}),
+            archiveHintsAttached: actuallyInjected ? diagnostics.archiveHintsAttached : 0,
+            ...(actuallyInjected && diagnostics.viewChars !== undefined ? { viewChars: diagnostics.viewChars } : {}),
+            ...(actuallyInjected && diagnostics.viewTokens !== undefined ? { viewTokens: diagnostics.viewTokens } : {}),
+            ...(actuallyInjected && viewText ? { viewText } : {}),
+          },
+          {
+            entries: allEntries,
+            branch,
+            ...(diagnostics.boundaryId ? { boundaryId: diagnostics.boundaryId } : {}),
+            windowInfo: winInfo,
+          },
+        );
+        if (!actuallyInjected) return undefined;
         const projected = messages.slice();
         projected[lastNonCustomIdx] = updatedUser as unknown as AgentMessage;
         return { messages: projected as typeof event.messages };
@@ -795,7 +1827,78 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       // Mid-turn tool-loop route: clone the trailing toolResult and append an ephemeral
       // <acm_view> text block (cross-protocol safe on Anthropic, Bedrock, Gemini, and OpenAI).
       const sessionBaselines = midTurnBaselines.get(sm as object);
-      const midView = evaluateMidTurnViewport(branch, allEntries, sessionId, contextWindow, sessionBaselines, telemetryCfg);
+      const { result: midView, diagnostics } = evaluateMidTurnViewportWithDiagnostics(
+        branch,
+        allEntries,
+        sessionId,
+        contextWindow,
+        sessionBaselines,
+        telemetryCfg,
+      );
+      if (
+        diagnostics.totalTokens !== undefined &&
+        diagnostics.totalSource !== undefined &&
+        diagnostics.zone !== undefined
+      ) {
+        state.lastViewport = {
+          zone: diagnostics.zone,
+          totalTokens: diagnostics.totalTokens,
+          totalSource: diagnostics.totalSource,
+          contextWindow,
+          runId: state.runId,
+          llmCallSeq: state.llmCallSeq,
+          ...(diagnostics.boundaryId ? { boundaryId: diagnostics.boundaryId } : {}),
+        };
+      }
+
+      emitMetric(
+        ctx,
+        sm,
+        {
+          event: "viewport_eval",
+          route: "mid_turn",
+          decision: diagnostics.decision,
+          ...(diagnostics.triggerReason ? { triggerReason: diagnostics.triggerReason } : {}),
+          ...(diagnostics.suppressReason ? { suppressReason: diagnostics.suppressReason } : {}),
+          ...(lastRoleStr ? { lastNonCustomRole: lastRoleStr } : {}),
+          ...(diagnostics.totalTokens !== undefined ? { totalTokens: diagnostics.totalTokens } : {}),
+          ...(diagnostics.totalSource !== undefined ? { totalSource: diagnostics.totalSource } : {}),
+          ...(diagnostics.estimatedTotal !== undefined ? { estimatedTotal: diagnostics.estimatedTotal } : {}),
+          ...(diagnostics.liveScale !== undefined ? { liveScale: diagnostics.liveScale } : {}),
+          ...(diagnostics.overheadTokens !== undefined ? { overheadTokens: diagnostics.overheadTokens } : {}),
+          ...(diagnostics.hasBranchUsage !== undefined ? { hasBranchUsage: diagnostics.hasBranchUsage } : {}),
+          ...(winInfo.hostUsageTokens !== undefined ? { hostContextUsageTokens: winInfo.hostUsageTokens } : {}),
+          ...(winInfo.hostUsagePercent !== undefined ? { hostContextPercent: winInfo.hostUsagePercent } : {}),
+          ...(diagnostics.utilizationRatio !== undefined ? { utilizationRatio: diagnostics.utilizationRatio } : {}),
+          ...(diagnostics.zone !== undefined ? { zone: diagnostics.zone } : {}),
+          ...(diagnostics.toolTokensScaled !== undefined ? { toolTokensScaled: diagnostics.toolTokensScaled } : {}),
+          ...(diagnostics.assistantTokensScaled !== undefined
+            ? { assistantTokensScaled: diagnostics.assistantTokensScaled }
+            : {}),
+          ...(diagnostics.userTokensScaled !== undefined ? { userTokensScaled: diagnostics.userTokensScaled } : {}),
+          ...(diagnostics.scopeKey !== undefined ? { scopeKey: diagnostics.scopeKey } : {}),
+          ...(diagnostics.stepCount !== undefined ? { stepCount: diagnostics.stepCount } : {}),
+          ...(diagnostics.stepsSinceLastView !== undefined ? { stepsSinceLastView: diagnostics.stepsSinceLastView } : {}),
+          ...(diagnostics.deltaTokens !== undefined ? { deltaTokens: diagnostics.deltaTokens } : {}),
+          ...(diagnostics.stepTokensThreshold !== undefined
+            ? { stepTokensThreshold: diagnostics.stepTokensThreshold }
+            : {}),
+          ...(diagnostics.priorSegmentCount !== undefined ? { priorSegmentCount: diagnostics.priorSegmentCount } : {}),
+          ...(diagnostics.compactedSegmentCount !== undefined
+            ? { compactedSegmentCount: diagnostics.compactedSegmentCount }
+            : {}),
+          archiveHintsAttached: 0,
+          ...(diagnostics.viewChars !== undefined ? { viewChars: diagnostics.viewChars } : {}),
+          ...(diagnostics.viewTokens !== undefined ? { viewTokens: diagnostics.viewTokens } : {}),
+          ...(midView?.text ? { viewText: midView.text } : {}),
+        },
+        {
+          entries: allEntries,
+          ...(diagnostics.boundaryId ? { boundaryId: diagnostics.boundaryId } : {}),
+          windowInfo: winInfo,
+        },
+      );
+
       if (!midView) {
         stagedMidViews.delete(sm as object);
         return undefined;
@@ -824,9 +1927,58 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
     pi.on("turn_end", (event, ctx) => {
       const sm = ctx.sessionManager as unknown as HostSessionManager;
+      const state = getMetricState(sm as object);
       const aborted = Boolean((ctx as { signal?: AbortSignal }).signal?.aborted);
       const stagedRecord = stagedMidViews.get(sm as object);
       if (stagedRecord) stagedMidViews.delete(sm as object);
+
+      // Snapshot prior committed graft (from an earlier turn) before potentially overwriting it with a new graft this turn.
+      const prevCommittedGraft = state.lastCommittedGraft;
+      const currentViewport =
+        state.lastViewport &&
+        state.lastViewport.runId === state.runId &&
+        state.lastViewport.llmCallSeq === state.llmCallSeq
+          ? state.lastViewport
+          : null;
+      const usage = extractMessageUsage(event.message);
+      if (usage && (currentViewport || prevCommittedGraft)) {
+        const predicted = currentViewport?.totalTokens;
+        const errorTokens = predicted !== undefined ? usage.inputTokens - predicted : undefined;
+        const errorRatio =
+          predicted !== undefined && usage.inputTokens > 0
+            ? Math.round(((usage.inputTokens - predicted) / usage.inputTokens) * 10_000) / 10_000
+            : undefined;
+        const postGraftEst = prevCommittedGraft?.estimatedResultTokens;
+        const postGraftErr = postGraftEst !== undefined ? usage.inputTokens - postGraftEst : undefined;
+        const postGraftErrRatio =
+          postGraftEst !== undefined && usage.inputTokens > 0
+            ? Math.round(((usage.inputTokens - postGraftEst) / usage.inputTokens) * 10_000) / 10_000
+            : undefined;
+
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "turn_calibration_check",
+            turnOutcome: event.outcome,
+            ...(predicted !== undefined ? { predictedTotalTokens: predicted } : {}),
+            ...(currentViewport?.totalSource ? { predictedSource: currentViewport.totalSource } : {}),
+            ...(currentViewport?.zone ? { predictedZone: currentViewport.zone } : {}),
+            actualInputTokens: usage.inputTokens,
+            actualOutputTokens: usage.outputTokens,
+            actualTotalTokens: usage.totalTokens,
+            ...(errorTokens !== undefined ? { errorTokens } : {}),
+            ...(errorRatio !== undefined ? { errorRatio } : {}),
+            ...(prevCommittedGraft ? { postGraftSummaryEntryId: prevCommittedGraft.summaryEntryId } : {}),
+            ...(postGraftEst !== undefined ? { postGraftEstimatedTokens: postGraftEst } : {}),
+            ...(postGraftErr !== undefined ? { postGraftErrorTokens: postGraftErr } : {}),
+            ...(postGraftErrRatio !== undefined ? { postGraftErrorRatio: postGraftErrRatio } : {}),
+            acmToolsCalled: [...state.turnTools],
+          },
+          { batchEntryId: event.messageEntryId },
+        );
+        if (prevCommittedGraft) state.lastCommittedGraft = null;
+      }
 
       const pending = pendingGrafts.get(sm as object);
       let graftCommitted = false;
@@ -834,11 +1986,51 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       if (pending) {
         pendingGrafts.delete(sm as object);
         const anyError = event.toolResults.some((r) => r.isError);
-        if (event.outcome === "completed" && !aborted && !anyError && event.messageEntryId === pending.batchEntryId) {
+        const boundaryDrafts = Array.isArray(event.entries) ? event.entries : [];
+        const baseOutcomeFields = {
+          turnOutcome: event.outcome,
+          anyToolError: anyError,
+          aborted,
+          boundaryDraftsCount: boundaryDrafts.length,
+          rawTo: pending.rawTo,
+          resolvedTarget: pending.prepared.targetDisplay,
+          resolvedTargetId: pending.prepared.targetId,
+          preserveVm: pending.preserveVm,
+          estimatedResultTokens: pending.prepared.estimatedResultTokens,
+        };
+
+        if (event.outcome !== "completed") {
+          emitMetric(
+            ctx,
+            sm,
+            { event: "acm_graft_outcome", outcome: "dropped_outcome", ...baseOutcomeFields },
+            { toolCallId: pending.toolCallId, batchEntryId: pending.batchEntryId },
+          );
+        } else if (aborted) {
+          emitMetric(
+            ctx,
+            sm,
+            { event: "acm_graft_outcome", outcome: "dropped_aborted", ...baseOutcomeFields },
+            { toolCallId: pending.toolCallId, batchEntryId: pending.batchEntryId },
+          );
+        } else if (anyError) {
+          emitMetric(
+            ctx,
+            sm,
+            { event: "acm_graft_outcome", outcome: "dropped_error", ...baseOutcomeFields },
+            { toolCallId: pending.toolCallId, batchEntryId: pending.batchEntryId },
+          );
+        } else if (event.messageEntryId !== pending.batchEntryId) {
+          emitMetric(
+            ctx,
+            sm,
+            { event: "acm_graft_outcome", outcome: "dropped_batch_mismatch", ...baseOutcomeFields },
+            { toolCallId: pending.toolCallId, batchEntryId: pending.batchEntryId },
+          );
+        } else {
           let entries = sm.getEntries();
           let activeBranch = sm.getBranch();
           let index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
-          const boundaryDrafts = Array.isArray(event.entries) ? event.entries : [];
           let boundaryBlocksGraft = false;
           if (boundaryDrafts.length > 0) {
             const exposedIds = collectGraftExposedIds(index, pending.prepared.targetId, pending.prepared.blocks);
@@ -869,7 +2061,35 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
             }
           }
-          if (!boundaryBlocksGraft && (!pending.prepared.targetId || !index.hiddenIds.has(pending.prepared.targetId))) {
+          if (boundaryBlocksGraft) {
+            emitMetric(
+              ctx,
+              sm,
+              {
+                event: "acm_graft_outcome",
+                outcome: "dropped_boundary_drafts",
+                consumedBoundaryDrafts: false,
+                ...baseOutcomeFields,
+              },
+              { entries, index, toolCallId: pending.toolCallId, batchEntryId: pending.batchEntryId },
+            );
+          } else if (pending.prepared.targetId && index.hiddenIds.has(pending.prepared.targetId)) {
+            emitMetric(
+              ctx,
+              sm,
+              {
+                event: "acm_graft_outcome",
+                outcome: "dropped_target_hidden",
+                consumedBoundaryDrafts,
+                ...baseOutcomeFields,
+              },
+              { entries, index, toolCallId: pending.toolCallId, batchEntryId: pending.batchEntryId },
+            );
+          } else {
+            const preCommitEntries = entries;
+            const preCommitIndex = index;
+            const preCommitLeafId = sm.getLeafId();
+            const departedStats = summarizeDepartedBranch(index, activeBranch, pending.prepared.targetId);
             const safeOriginEntry = findNearestSafeEntry(index.byId, sm.getLeafId(), index.hiddenIds);
             const origin = safeOriginEntry ? makeDurableRef(index, safeOriginEntry.id) : null;
             const handedOffPageIds = collectDepartedPageIds(index, activeBranch, pending.prepared.targetId);
@@ -886,60 +2106,351 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               origin,
               blocks: pending.prepared.blocks,
             };
-            sm.branchWithSummary(
+            const committedSummaryEntryId = sm.branchWithSummary(
               pending.prepared.targetId,
               plainSummary,
               details as unknown as Record<string, unknown>,
               true,
             );
-            appendPostBarrierEntries(sm, index, activeBranch, event);
+            const postBarrierStats = appendPostBarrierEntries(sm, index, activeBranch, event);
             graftCommitted = true;
+
+            const postCommitEntries = sm.getEntries();
+            const committedSummaryLine =
+              typeof committedSummaryEntryId === "string" && committedSummaryEntryId
+                ? findLineNumber(postCommitEntries, committedSummaryEntryId)
+                : null;
+            const afterLeafId = sm.getLeafId();
+            const afterLeafLine = findLineNumber(postCommitEntries, afterLeafId);
+
+            if (typeof committedSummaryEntryId === "string" && committedSummaryEntryId) {
+              state.lastCommittedGraft = {
+                summaryEntryId: committedSummaryEntryId,
+                summaryLine: committedSummaryLine,
+                estimatedResultTokens: pending.prepared.estimatedResultTokens,
+              };
+            }
+
+            emitMetric(
+              ctx,
+              sm,
+              {
+                event: "acm_graft_outcome",
+                outcome: "committed",
+                consumedBoundaryDrafts,
+                ...baseOutcomeFields,
+                ...(typeof committedSummaryEntryId === "string" && committedSummaryEntryId
+                  ? { committedSummaryEntryId }
+                  : {}),
+                committedSummaryLine,
+                afterLeafId,
+                afterLeafLine,
+                originRef: origin ? `L${origin.line}` : null,
+                handedOffPageIdsCount: handedOffPageIds.length,
+                postBarrierCount: postBarrierStats.count,
+                postBarrierOkCount: postBarrierStats.okCount,
+                postBarrierErrorCount: postBarrierStats.errorCount,
+                ...(postBarrierStats.entryIds.length > 0 ? { postBarrierEntryIds: postBarrierStats.entryIds } : {}),
+                ...departedStats,
+              },
+              {
+                entries: preCommitEntries,
+                branch: activeBranch,
+                index: preCommitIndex,
+                leafId: preCommitLeafId,
+                toolCallId: pending.toolCallId,
+                batchEntryId: pending.batchEntryId,
+              },
+            );
           }
         }
       }
+
+      if (stagedRecord) {
+        const stagedMid = stagedRecord.staged;
+        const canCommitMid = !graftCommitted && !disableTelemetry && event.outcome === "completed" && !aborted;
+        if (canCommitMid) {
+          let map = midTurnBaselines.get(sm as object);
+          if (!map) {
+            map = new Map<string, MidTurnBaseline>();
+            midTurnBaselines.set(sm as object, map);
+          }
+          if (!map.has(stagedMid.scopeKey) && map.size >= 32) {
+            const oldest = map.keys().next().value;
+            if (oldest !== undefined) map.delete(oldest);
+          }
+          map.set(stagedMid.scopeKey, {
+            scopeKey: stagedMid.scopeKey,
+            lastViewStepCount: stagedMid.lastViewStepCount,
+            baselineTokens: stagedMid.baselineTokens,
+            baselineSource: stagedMid.baselineSource,
+            fogEmitted: stagedMid.fogEmitted,
+            ...(stagedMid.checkpointEntryId !== undefined ? { checkpointEntryId: stagedMid.checkpointEntryId } : {}),
+          });
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "mid_turn_baseline_commit",
+              committed: true,
+              scopeKey: stagedMid.scopeKey,
+              lastViewStepCount: stagedMid.lastViewStepCount,
+              baselineTokens: stagedMid.baselineTokens,
+              baselineSource: stagedMid.baselineSource,
+              fogEmitted: stagedMid.fogEmitted,
+              ...(stagedMid.checkpointEntryId !== undefined ? { checkpointEntryId: stagedMid.checkpointEntryId } : {}),
+            },
+            { batchEntryId: event.messageEntryId },
+          );
+        } else {
+          const discardReason = graftCommitted
+            ? "graft_committed"
+            : disableTelemetry
+              ? "disabled"
+              : aborted
+                ? "aborted"
+                : "outcome_not_completed";
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "mid_turn_baseline_commit",
+              committed: false,
+              discardReason,
+              scopeKey: stagedMid.scopeKey,
+              lastViewStepCount: stagedMid.lastViewStepCount,
+              baselineTokens: stagedMid.baselineTokens,
+              baselineSource: stagedMid.baselineSource,
+              fogEmitted: stagedMid.fogEmitted,
+              ...(stagedMid.checkpointEntryId !== undefined ? { checkpointEntryId: stagedMid.checkpointEntryId } : {}),
+            },
+            { batchEntryId: event.messageEntryId },
+          );
+        }
+      }
+
+      state.turnTools = [];
       if (graftCommitted) return consumedBoundaryDrafts ? { entries: [] } : undefined;
-
-      if (disableTelemetry || !stagedRecord || event.outcome !== "completed" || aborted) return undefined;
-
-      const stagedMid = stagedRecord.staged;
-      let map = midTurnBaselines.get(sm as object);
-      if (!map) {
-        map = new Map<string, MidTurnBaseline>();
-        midTurnBaselines.set(sm as object, map);
-      }
-      if (!map.has(stagedMid.scopeKey) && map.size >= 32) {
-        const oldest = map.keys().next().value;
-        if (oldest !== undefined) map.delete(oldest);
-      }
-      map.set(stagedMid.scopeKey, {
-        scopeKey: stagedMid.scopeKey,
-        lastViewStepCount: stagedMid.lastViewStepCount,
-        baselineTokens: stagedMid.baselineTokens,
-        baselineSource: stagedMid.baselineSource,
-        fogEmitted: stagedMid.fogEmitted,
-        ...(stagedMid.checkpointEntryId !== undefined ? { checkpointEntryId: stagedMid.checkpointEntryId } : {}),
-      });
       return undefined;
     });
 
-    const clearStaging = (_e: unknown, ctx: ExtensionContext) => {
-      const key = ctx.sessionManager as object;
-      pendingGrafts.delete(key);
-      stagedMidViews.delete(key);
+    const flushAbandonedStaging = (cleanupEvent: string, ctx: ExtensionContext, sm: HostSessionManager): void => {
+      const key = sm as object;
+      const pending = pendingGrafts.get(key);
+      if (pending) {
+        pendingGrafts.delete(key);
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "acm_graft_outcome",
+            outcome: "dropped_lifecycle_cleanup",
+            cleanupEvent,
+            rawTo: pending.rawTo,
+            resolvedTarget: pending.prepared.targetDisplay,
+            resolvedTargetId: pending.prepared.targetId,
+            preserveVm: pending.preserveVm,
+            estimatedResultTokens: pending.prepared.estimatedResultTokens,
+          },
+          { toolCallId: pending.toolCallId, batchEntryId: pending.batchEntryId },
+        );
+      }
+      const staged = stagedMidViews.get(key);
+      if (staged) {
+        stagedMidViews.delete(key);
+        emitMetric(ctx, sm, {
+          event: "mid_turn_baseline_commit",
+          committed: false,
+          discardReason: "lifecycle_cleanup",
+          cleanupEvent,
+          scopeKey: staged.staged.scopeKey,
+          lastViewStepCount: staged.staged.lastViewStepCount,
+          baselineTokens: staged.staged.baselineTokens,
+          baselineSource: staged.staged.baselineSource,
+          fogEmitted: staged.staged.fogEmitted,
+          ...(staged.staged.checkpointEntryId !== undefined
+            ? { checkpointEntryId: staged.staged.checkpointEntryId }
+            : {}),
+        });
+      }
     };
-    const clearPending = (_e: unknown, ctx: ExtensionContext) => {
-      const key = ctx.sessionManager as object;
-      pendingGrafts.delete(key);
-      stagedMidViews.delete(key);
+
+    const clearPendingState = (cleanupEvent: string, ctx: ExtensionContext): void => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      const key = sm as object;
+      flushAbandonedStaging(cleanupEvent, ctx, sm);
       midTurnBaselines.delete(key);
       bumpArchiveEpoch(key);
       archiveHintCache.delete(key);
+      const state = metricStates.get(key);
+      if (state) {
+        state.runId = null;
+        state.turnSeq = 0;
+        state.llmCallSeq = 0;
+        state.llmCallSeqAssignedInContext = false;
+        state.turnTools = [];
+        state.lastProjectionAnomalyKey = null;
+        if (cleanupEvent === "session_start" || cleanupEvent === "session_tree") {
+          state.lastViewport = null;
+          state.lastCommittedGraft = null;
+        }
+      }
     };
-    pi.on("agent_end", clearStaging);
-    pi.on("agent_settled", clearPending);
-    pi.on("session_start", clearPending);
-    pi.on("session_tree", clearPending);
-    pi.on("session_shutdown", clearPending);
+
+    pi.on("agent_end", (_e, ctx) => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      flushAbandonedStaging("agent_end", ctx, sm);
+    });
+    pi.on("agent_settled", (_e, ctx) => {
+      clearPendingState("agent_settled", ctx);
+    });
+    pi.on("session_start", (event, ctx) => {
+      clearPendingState("session_start", ctx);
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      const ev = event as { reason?: unknown };
+      emitMetric(ctx, sm, {
+        event: "session_lifecycle",
+        phase: "start",
+        ...(typeof ev.reason === "string" ? { reason: ev.reason } : {}),
+        configSnapshot: {
+          disableTelemetry,
+          fogRatio: telemetryCfg.fogRatio,
+          redlineRatio: telemetryCfg.redlineRatio,
+          stepRatio: telemetryCfg.stepRatio,
+          maxStepTokens: telemetryCfg.maxStepTokens,
+          minMidTurnSteps: resolveMidTurnStepBounds(telemetryCfg).minSteps,
+          maxMidTurnSteps: resolveMidTurnStepBounds(telemetryCfg).maxSteps,
+          archiveHintsEnabled: archiveHintsCfg.enabled,
+          archiveHintsProvider: archiveHintsCfg.provider,
+          archiveHintsModel: archiveHintsCfg.model,
+          archiveHintsThreshold: archiveHintsCfg.threshold,
+          archiveHintsTimeoutMs: archiveHintsCfg.timeoutMs,
+          archiveHintsMaxHints: archiveHintsCfg.maxHints,
+          archiveHintsMaxCandidates: archiveHintsCfg.maxCandidates,
+        },
+      });
+    });
+    pi.on("session_tree", (event, ctx) => {
+      clearPendingState("session_tree", ctx);
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      const ev = event as { oldLeafId?: string | null; newLeafId?: string | null; fromExtension?: boolean };
+      emitMetric(ctx, sm, {
+        event: "session_lifecycle",
+        phase: "tree",
+        ...(ev.oldLeafId !== undefined ? { oldLeafId: ev.oldLeafId } : {}),
+        ...(ev.newLeafId !== undefined ? { newLeafId: ev.newLeafId } : {}),
+        ...(ev.fromExtension !== undefined ? { fromExtension: ev.fromExtension } : {}),
+      });
+    });
+    pi.on("session_before_fork", (event, ctx) => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      const ev = event as { entryId?: string; position?: "before" | "at" };
+      emitMetric(ctx, sm, {
+        event: "session_lifecycle",
+        phase: "fork_before",
+        ...(ev.entryId ? { forkEntryId: ev.entryId } : {}),
+        ...(ev.position ? { forkPosition: ev.position } : {}),
+      });
+    });
+    pi.on("session_shutdown", async (event, ctx) => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (sm) {
+        clearPendingState("session_shutdown", ctx);
+        const ev = event as { reason?: string; targetSessionFile?: string };
+        emitMetric(ctx, sm, {
+          event: "session_lifecycle",
+          phase: "shutdown",
+          ...(ev.reason ? { reason: ev.reason } : {}),
+          ...(ev.targetSessionFile ? { targetSessionFile: ev.targetSessionFile } : {}),
+        });
+      }
+      await metricsWriter.flush();
+    });
+
+    // Read-only host compaction observers (ultimate redline failure signal; never interfere with compaction).
+    pi.on("session_before_compact", (event, ctx) => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return undefined;
+      const state = getMetricState(sm as object);
+      const ev = event as {
+        reason: "manual" | "threshold" | "overflow";
+        willRetry: boolean;
+        preparation?: { tokensBefore?: number };
+        branchEntries?: readonly unknown[];
+      };
+      emitMetric(ctx, sm, {
+        event: "host_compaction",
+        phase: "before",
+        reason: ev.reason,
+        willRetry: Boolean(ev.willRetry),
+        ...(typeof ev.preparation?.tokensBefore === "number" ? { tokensBefore: ev.preparation.tokensBefore } : {}),
+        ...(Array.isArray(ev.branchEntries) ? { branchEntriesCount: ev.branchEntries.length } : {}),
+        ...(state.lastViewport ? { lastViewportZone: state.lastViewport.zone } : {}),
+        ...(state.lastViewport ? { lastViewportTokens: state.lastViewport.totalTokens } : {}),
+      });
+      return undefined;
+    });
+    pi.on("session_compact", (event, ctx) => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      const state = getMetricState(sm as object);
+      const entries = sm.getEntries();
+      const ev = event as {
+        reason: "manual" | "threshold" | "overflow";
+        willRetry: boolean;
+        fromExtension?: boolean;
+        compactionEntry?: { id?: string; tokensBefore?: number };
+      };
+      const compactionEntryId = ev.compactionEntry?.id;
+      const compactionLine = compactionEntryId ? findLineNumber(entries, compactionEntryId) : null;
+      emitMetric(
+        ctx,
+        sm,
+        {
+          event: "host_compaction",
+          phase: "completed",
+          reason: ev.reason,
+          willRetry: Boolean(ev.willRetry),
+          ...(ev.fromExtension !== undefined ? { fromExtension: ev.fromExtension } : {}),
+          ...(typeof ev.compactionEntry?.tokensBefore === "number"
+            ? { tokensBefore: ev.compactionEntry.tokensBefore }
+            : {}),
+          ...(state.lastViewport ? { lastViewportZone: state.lastViewport.zone } : {}),
+          ...(state.lastViewport ? { lastViewportTokens: state.lastViewport.totalTokens } : {}),
+          ...(compactionEntryId ? { compactionEntryId } : {}),
+          compactionLine,
+        },
+        { entries },
+      );
+    });
+    pi.on("session_compact_failed", (event, ctx) => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return;
+      const state = getMetricState(sm as object);
+      const ev = event as {
+        reason: "manual" | "threshold" | "overflow";
+        willRetry: boolean;
+        fromExtension?: boolean;
+        aborted?: boolean;
+        errorMessage?: string;
+      };
+      emitMetric(ctx, sm, {
+        event: "host_compaction",
+        phase: "failed",
+        reason: ev.reason,
+        willRetry: Boolean(ev.willRetry),
+        ...(ev.fromExtension !== undefined ? { fromExtension: ev.fromExtension } : {}),
+        ...(ev.aborted !== undefined ? { aborted: ev.aborted } : {}),
+        ...(state.lastViewport ? { lastViewportZone: state.lastViewport.zone } : {}),
+        ...(state.lastViewport ? { lastViewportTokens: state.lastViewport.totalTokens } : {}),
+        ...(ev.errorMessage ? { errorMessage: ev.errorMessage } : {}),
+      });
+    });
   };
 }
 
