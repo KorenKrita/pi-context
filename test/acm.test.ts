@@ -6478,6 +6478,12 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(dZeroCap.truncated).toBe(true);
     expect(dZeroCap.hint).toContain("maxChars: 0");
 
+    // A4: fixed-width windows that each exceed maxChars count pages per window without merging across window boundaries
+    const fixedRows = Array.from({ length: 41 }, (_, i) => `${String(i).padStart(2, "0")}${"x".repeat(39)}`).join("\n");
+    sm.appendMessage({ role: "user", content: fixedRows, timestamp: 3 }); // L4
+    const rPerWin = await pi.tools.get("acm_read")!.execute("h-r-perwin", { ref: "L4", offset: 1, limit: 1, maxChars: 40 }, undefined, undefined, ctx);
+    expect((rPerWin.structuredContent as { hint?: string }).hint).toContain("~81 pages left");
+
     // Untruncated read omits hint
     const rFull = await pi.tools.get("acm_read")!.execute("h-r3", { ref: "L2", offset: 1, limit: 20 }, undefined, undefined, ctx);
     const dFull = rFull.structuredContent as { truncated: boolean; hint?: string };

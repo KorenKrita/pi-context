@@ -742,34 +742,35 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
   if (truncated && next) {
     const deliveredEnd = charOffset + text.length;
     let undeliveredWindowLines = 0;
-    let pos = 0;
-    for (let i = 0; i < formattedLines.length; i++) {
-      if (pos >= deliveredEnd) undeliveredWindowLines++;
-      pos += formattedLines[i]!.length + 1;
+    if (charTruncated) {
+      let pos = 0;
+      for (let i = 0; i < formattedLines.length; i++) {
+        if (pos >= deliveredEnd) undeliveredWindowLines++;
+        pos += formattedLines[i]!.length + 1;
+      }
     }
     const afterSliceStart = startIdx + sliced.length;
     const afterSliceLineCount = Math.max(0, allLines.length - afterSliceStart);
     const remainingLines = undeliveredWindowLines + afterSliceLineCount;
     const sliceRemainingChars = Math.max(0, totalChars - deliveredEnd);
     let afterSliceBodyChars = 0;
+    let linePages = 0;
     if (afterSliceLineCount > 0) {
-      for (let i = afterSliceStart; i < allLines.length; i++) {
-        afterSliceBodyChars += allLines[i]!.length + (params.lineNumbers ? String(i + 1).length + 2 : 0);
+      for (let wStart = afterSliceStart; wStart < allLines.length; wStart += limit) {
+        const wEnd = Math.min(allLines.length, wStart + limit);
+        const wLines = wEnd - wStart;
+        let wChars = wLines - 1;
+        for (let i = wStart; i < wEnd; i++) {
+          wChars += allLines[i]!.length + (params.lineNumbers ? String(i + 1).length + 2 : 0);
+        }
+        afterSliceBodyChars += wChars + (wStart > afterSliceStart ? 1 : 0);
+        linePages += maxChars > 0 ? Math.max(1, Math.ceil(wChars / maxChars)) : 1;
       }
-      afterSliceBodyChars += afterSliceLineCount - 1;
     }
     const afterSliceViewChars = afterSliceLineCount > 0 ? afterSliceBodyChars + 1 : 0;
     const totalRemainingChars = sliceRemainingChars + afterSliceViewChars;
     const slicePages = charTruncated
       ? (maxChars > 0 ? Math.ceil(sliceRemainingChars / maxChars) : 1)
-      : 0;
-    const afterWindows = afterSliceLineCount > 0 ? Math.ceil(afterSliceLineCount / limit) : 0;
-    const afterReturnedChars = Math.max(0, afterSliceBodyChars - Math.max(0, afterWindows - 1));
-    const linePages = lineTruncated
-      ? Math.max(
-          afterWindows,
-          maxChars > 0 ? Math.ceil(afterReturnedChars / maxChars) : afterWindows,
-        )
       : 0;
     const estPages = Math.max(1, slicePages + linePages);
     const remParts: string[] = [];

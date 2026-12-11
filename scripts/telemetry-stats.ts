@@ -16,24 +16,35 @@ const EVENT_FILE_RE = /^events-\d{4}-\d{2}\.jsonl$/;
 const LINE_REF_RE = /^L(\d+)$/i;
 
 const KNOWN_ERROR_CODES = new Set([
-  "PATH_ERROR",
-  "READ_ERROR",
-  "SEARCH_ERROR",
   "ARG_VALIDATION_ERROR",
+  "BUDGET_EXCEEDED",
+  "EMPTY_BLOCK",
+  "EMPTY_PAYLOAD",
+  "EMPTY_RANGE",
+  "GRAFT_ALREADY_STAGED",
+  "HEADLINE_REQUIRED",
+  "INVALID_BLOCK",
+  "INVALID_HEADLINE",
   "INVALID_INTEGER",
   "INVALID_PAYLOAD",
-  "EMPTY_PAYLOAD",
-  "EMPTY_BLOCK",
-  "BUDGET_EXCEEDED",
-  "NO_ACTIVE_BATCH",
-  "GRAFT_ALREADY_STAGED",
-  "TARGET_NOT_FOUND",
-  "UNSAFE_TARGET",
-  "INVALID_TARGET",
-  "HEADLINE_REQUIRED",
+  "INVALID_RANGE",
+  "INVALID_REF",
+  "INVALID_REFS",
   "INVALID_REGEX",
+  "INVALID_TARGET",
+  "NO_ACTIVE_BATCH",
+  "PATH_ERROR",
+  "RANGE_TOO_LARGE",
+  "READ_ERROR",
+  "REF_NOT_CONTENT",
+  "REF_NOT_FOUND",
+  "SEARCH_ERROR",
+  "TARGET_HIDDEN",
+  "TARGET_NOT_FOUND",
   "TOOL_ERROR",
+  "TOO_MANY_BLOCKS",
   "UNKNOWN",
+  "UNSAFE_TARGET",
 ]);
 
 function normalizeMetricErrorCode(code: string | undefined): string {
@@ -686,6 +697,7 @@ export function summarizeAcmTelemetry(
       }
     }
 
+    const priorDepartedIds = new Set<string>();
     for (let i = 0; i < committedSlots.length; i++) {
       const slot = committedSlots[i]!;
       const nextSlotPos = i + 1 < committedSlots.length ? committedSlots[i + 1]!.pos : list.length;
@@ -737,7 +749,11 @@ export function summarizeAcmTelemetry(
               cls = "not_archive";
             } else if (ev.targetOnActivePath === false) {
               if (slot.departedEntryIdSet && ev.targetEntryId) {
-                cls = slot.departedEntryIdSet.has(ev.targetEntryId) ? "departed_recent" : "archived_earlier";
+                cls = slot.departedEntryIdSet.has(ev.targetEntryId)
+                  ? "departed_recent"
+                  : priorDepartedIds.has(ev.targetEntryId)
+                    ? "archived_earlier"
+                    : "archived_unknown";
               } else {
                 const fallback = classifyLineForGraft(refLine, slot);
                 cls = fallback === "not_archive" ? "archived_unknown" : fallback;
@@ -852,6 +868,9 @@ export function summarizeAcmTelemetry(
         hadAnyRecall,
         hadAnyArchiveTouch,
       });
+      if (slot.departedEntryIdSet) {
+        for (const id of slot.departedEntryIdSet) priorDepartedIds.add(id);
+      }
     }
   }
 

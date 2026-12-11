@@ -508,6 +508,21 @@ describe("scripts/telemetry-stats", () => {
       expect(sum3Id).toBeTruthy();
       await tools.get("acm_read")!.execute("tc-r4", { ref: "L3" }, undefined, undefined, ctx);
 
+      // A21 (round-2): real preflight_rejected with REF_NOT_FOUND must retain REF_NOT_FOUND in attemptErrors (not collapsed to OTHER_ERROR)
+      sm.appendMessage({
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-g-badref", name: "acm_graft", arguments: { to: "root", headline: "missing ref", payload: [{ ref: "L999" }] } }],
+        timestamp: Date.now(),
+      } as any);
+      const badRefRes = await tools.get("acm_graft")!.execute("tc-g-badref", { to: "root", headline: "missing ref", payload: [{ ref: "L999" }] }, undefined, undefined, ctx);
+      expect(badRefRes.isError).toBe(true);
+
+      // A13 (round-2): navigating back to Graft #1 and reading a node created AFTER Graft #1 must be unknownAge (not earlier)
+      const lateNodeId = sm.appendMessage({ role: "user", content: "LATE_SIDE_EXPLORATION", timestamp: 999 });
+      const lateNodeLine = sm.getEntries().findIndex((e) => e.id === lateNodeId) + 2;
+      sm.branch(sum1Id);
+      await tools.get("acm_read")!.execute("tc-r-late", { ref: `L${lateNodeLine}` }, undefined, undefined, ctx);
+
       // A14: record a failed acm_search whose errorCode holds a leaked parenthesized user token ("NBRX")
       writer.record(
         {
@@ -559,10 +574,11 @@ describe("scripts/telemetry-stats", () => {
       expect(summary.grafts.recall.graftsWithArchiveSearch).toBe(0);
       expect(summary.grafts.recall.totalArchiveSearchCalls).toBe(1);
       expect(summary.grafts.recall.totalArchiveSearchHitCalls).toBe(0);
-      expect(summary.grafts.recall.totalExactRereadCalls).toBe(3);
+      expect(summary.grafts.attemptErrors).toEqual([["preflight_rejected:REF_NOT_FOUND", 1]]);
+      expect(summary.grafts.recall.totalExactRereadCalls).toBe(4);
       expect(summary.grafts.recall.totalRecentRereadCalls).toBe(2);
       expect(summary.grafts.recall.totalEarlierRereadCalls).toBe(1);
-      expect(summary.grafts.recall.totalUnknownAgeRereadCalls).toBe(0);
+      expect(summary.grafts.recall.totalUnknownAgeRereadCalls).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
