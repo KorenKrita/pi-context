@@ -607,7 +607,7 @@ export function prepareGraft(
   // Resolve & validate payload references (shape already verified by validateRawGraftPayload)
   const blocks: GraftBlock[] = [];
   if (typeof rawPayload === "string") {
-    blocks.push({ kind: "synthesis", text: cleanText(rawPayload).trim() });
+    blocks.push({ kind: "synthesis", text: cleanText(rawPayload) });
   } else {
     const rawBlocks = rawPayload as Array<Record<string, unknown>>;
     for (let i = 0; i < rawBlocks.length; i++) {
@@ -704,7 +704,7 @@ export function prepareGraft(
           refs,
         });
       } else {
-        const text = cleanText(rec.text as string).trim();
+        const text = cleanText(rec.text as string);
         const rawRefs = rec.refs as string[] | undefined;
         let resolvedRefs: DurableRef[] | undefined;
         if (rawRefs !== undefined) {
