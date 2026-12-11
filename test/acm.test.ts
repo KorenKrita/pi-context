@@ -6507,4 +6507,71 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(dFull.truncated).toBe(false);
     expect(dFull.hint).toBeUndefined();
   });
+
+  test("36. acm_path({ from }) on archived branches uses createBranchIndexView(index, rawPath) instead of active branch edits", async () => {
+    const sm = createFakeSession("sess-path-branch-view");
+    const sharedA = sm.append({ type: "message", message: { role: "user", content: "Shared ancestor A" } } as any);
+    const sharedB = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Shared ancestor B" }] },
+    } as any);
+
+    // Archived branch hides sharedA and keeps sharedB unedited
+    sm.appendContextEdit(sharedA.id, null);
+    const archivedTip = sm.append({
+      type: "message",
+      message: { role: "user", content: "Archived tip message" },
+    } as any);
+
+    // Active branch forks from sharedB, hides sharedB instead, and replaces sharedA
+    sm.leafId = sharedB.id;
+    sm.appendContextEdit(sharedB.id, null);
+    sm.appendContextEdit(sharedA.id, { content: "Active branch replacement for A" });
+    sm.append({ type: "message", message: { role: "user", content: "Active tip message" } } as any);
+
+    const h = createHarness();
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const sharedARef = `L${idx.lineById.get(sharedA.id)!}`;
+    const sharedBRef = `L${idx.lineById.get(sharedB.id)!}`;
+    const archivedTipRef = `L${idx.lineById.get(archivedTip.id)!}`;
+
+    // Querying archived branch in nodes view must apply archived branch's own edits (sharedA hidden, sharedB visible)
+    const nodesRes = await h.tools.get("acm_path")!.execute(
+      "p1",
+      { from: archivedTipRef, view: "nodes", includeText: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    const archivedRefs = (nodesRes.structuredContent.nodes as Array<{ ref: string }>).map((n) => n.ref);
+    expect(archivedRefs).not.toContain(sharedARef);
+    expect(archivedRefs).toContain(sharedBRef);
+    expect(archivedRefs).toContain(archivedTipRef);
+
+    // Same in turns view
+    const turnsRes = await h.tools.get("acm_path")!.execute(
+      "p2",
+      { from: archivedTipRef, view: "turns", includeText: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    const turnStartRefs = (turnsRes.structuredContent.turns as Array<{ startRef: string }>).map((t) => t.startRef);
+    expect(turnStartRefs).not.toContain(sharedARef);
+    expect(turnStartRefs).toContain(sharedBRef);
+    expect(turnStartRefs).toContain(archivedTipRef);
+
+    // Active branch default path still sees active edits (sharedA replaced, sharedB hidden)
+    const activeRes = await h.tools.get("acm_path")!.execute(
+      "p3",
+      { view: "nodes", includeText: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    const activeNodes = activeRes.structuredContent.nodes as Array<{ ref: string; text?: string }>;
+    expect(activeNodes.map((n) => n.ref)).toContain(sharedARef);
+    expect(activeNodes.find((n) => n.ref === sharedARef)?.text).toContain("Active branch replacement for A");
+    expect(activeNodes.map((n) => n.ref)).not.toContain(sharedBRef);
+  });
 });

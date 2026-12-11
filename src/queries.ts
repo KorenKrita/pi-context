@@ -355,6 +355,7 @@ export function buildPathPayload(
   params: Static<typeof PathParams>,
 ) {
   let rawPath: readonly SessionEntry[] = activeBranch;
+  let pathIndex: SessionIndex = index;
   if (params.from !== undefined) {
     const fromLine = parseLineRef(params.from);
     if (fromLine === null) {
@@ -368,6 +369,10 @@ export function buildPathPayload(
       return { error: `Node ${formatLine(fromLine)} not found or redacted.` };
     }
     rawPath = getPathToEntry(index.byId, fromId);
+    const onActiveBranch = activeBranch.some((e) => e.id === fromId);
+    if (!onActiveBranch) {
+      pathIndex = createBranchIndexView(index, rawPath);
+    }
   }
 
   const targetPath = sliceEffectiveBranch(rawPath);
@@ -377,14 +382,14 @@ export function buildPathPayload(
     if (params.role && params.role !== "all") {
       return { error: 'Parameter "role" is only supported with view="nodes" (omit role or use view="nodes").' };
     }
-    return buildTurnsPathPayload(index, targetPath, leafEntry, params, includeText);
+    return buildTurnsPathPayload(pathIndex, targetPath, leafEntry, params, includeText);
   }
 
   const roleFilter = params.role ?? "all";
   const allItems: Array<Record<string, unknown>> = [];
 
   for (const entry of targetPath) {
-    if (index.hiddenIds.has(entry.id)) continue;
+    if (pathIndex.hiddenIds.has(entry.id)) continue;
     if (!isContentBearingEntry(entry)) continue;
 
     const role = entryRole(entry);
@@ -396,15 +401,15 @@ export function buildPathPayload(
       }
     }
 
-    const line = index.lineById.get(entry.id)!;
-    const rawText = cleanText(extractNodeText(entry, index.replacements));
-    const images = extractNodeImages(entry, index.replacements);
+    const line = pathIndex.lineById.get(entry.id)!;
+    const rawText = cleanText(extractNodeText(entry, pathIndex.replacements));
+    const images = extractNodeImages(entry, pathIndex.replacements);
     const effects = extractNodeEffects(entry);
     const pages = extractNodePageIds(entry);
     const item: Record<string, unknown> = {
       ref: formatLine(line),
       role,
-      tokens: isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index),
+      tokens: isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, pathIndex),
       ...(includeText ? { text: rawText } : { preview: previewText(rawText, 180) }),
       ...(images.length > 0 ? { images: images.length } : {}),
       ...(effects ? { effects } : {}),
@@ -414,24 +419,24 @@ export function buildPathPayload(
     if (entry.type === "branch_summary") {
       const d = entry.details as Partial<AcmGraftDetails> | undefined;
       if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
-        const resolvedTarget = resolveGraftTargetDisplay(d, index);
+        const resolvedTarget = resolveGraftTargetDisplay(d, pathIndex);
         const graftHeadline = normalizeHeadline(d.headline);
         item.graft = {
           ...(graftHeadline ? { headline: graftHeadline } : {}),
           ...(resolvedTarget !== undefined ? { target: resolvedTarget } : {}),
-          origin: resolveDurableRefLine(d.origin, index),
+          origin: resolveDurableRefLine(d.origin, pathIndex),
           blocks: d.blocks.map((b) => {
             if (b.kind === "verbatim") {
-              const resolved = resolveDurableRefLine(b.ref, index);
+              const resolved = resolveDurableRefLine(b.ref, pathIndex);
               return {
                 ref: resolved ?? `${formatLine(b.ref.line)} (missing)`,
                 ...(resolved ? {} : { missing: true }),
               };
             }
             if (b.kind === "verbatim_range") {
-              const startLine = resolveDurableRefLine(b.start, index) ?? `${formatLine(b.start.line)} (missing)`;
-              const endLine = resolveDurableRefLine(b.end, index) ?? `${formatLine(b.end.line)} (missing)`;
-              const missingCount = b.refs.filter((r) => !resolveDurableRefLine(r, index)).length;
+              const startLine = resolveDurableRefLine(b.start, pathIndex) ?? `${formatLine(b.start.line)} (missing)`;
+              const endLine = resolveDurableRefLine(b.end, pathIndex) ?? `${formatLine(b.end.line)} (missing)`;
+              const missingCount = b.refs.filter((r) => !resolveDurableRefLine(r, pathIndex)).length;
               return {
                 range: [startLine, endLine],
                 count: b.refs.length,
@@ -443,7 +448,7 @@ export function buildPathPayload(
               ...(b.refs?.length
                 ? {
                     refs: b.refs.map(
-                      (r) => resolveDurableRefLine(r, index) ?? `${formatLine(r.line)} (missing)`,
+                      (r) => resolveDurableRefLine(r, pathIndex) ?? `${formatLine(r.line)} (missing)`,
                     ),
                   }
                 : {}),
