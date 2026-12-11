@@ -64,7 +64,7 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
     "method": "graft",
     "kind": "barrier",
     "positionalArgs": ["to", "headline", "payload"],
-    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — `headline` labels the departed branch (required); commits branch graft at turn_end (if batch succeeds), clears prior VM bindings unless { preserveVm: true }, and continues post-barrier code in clean scope; see help(\"acm.graft\")"
+    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — `headline` labels the departed branch (required); commits branch graft at turn_end (if batch succeeds), clears prior VM bindings by default (pass { preserveVm: true } to keep them), and continues post-barrier code with output/errors appended onto the new branch; see help(\"acm.graft\")"
   }
 ]
 ```
@@ -79,7 +79,7 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
 | `acm_path` | `acm.path(opts?)` | Walk causal `parentId` ancestry (1-based `offset`; default `view: "nodes"` returns `nodes`, `view: "turns"` returns `turns`, with `effects`, `@pN` pages, and `nextOffset`). |
 | `acm_read` | `acm.read(ref, opts?)` | Read verbatim text and attached images from any `L<n>` with 1-based line paging (`offset`/`limit`/`lineNumbers`) and 0-based `charOffset`/`maxChars` (`maxChars: 0` unlimited; truncated reads return `next`). |
 | `acm_search` | `acm.search(pattern, opts?)` | Search active and archived branches (default: literal, case-insensitive; supports `scope`, `regex`/`literal`, `ignoreCase`/`caseSensitive`, `role`, `limit`), returning `{ pattern, scope, count, truncated, matches }`. |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | Mid-cell barrier graft onto `"root"`, `"before_current_turn"`, or any safe `"L<n>"` with a required departed-branch `headline` and a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload (supports `"current_user"` and range `"leaf"`); clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | Mid-cell barrier graft onto `"root"`, `"before_current_turn"`, or any safe `"L<n>"` with a required departed-branch `headline` and a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload (supports `"current_user"` and range `"leaf"`, preserving meaningful leading/trailing whitespace in synthesis text after non-empty validation); clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
 
 ### Examples
 
@@ -143,6 +143,15 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 ````
 
 ---
+
+## Archive Hints & Out-of-Band Telemetry
+
+- **L1 Archive Terrain Reminders (`archiveHints`)**: When archived branches exist and a classifier model is registered in Pi's model registry, `pi-context` surfaces relevant archived branch coordinates inside `<acm_view>` (enabled by default; configure `enabled`, `provider`, `model`, `threshold`, `timeoutMs`, `maxHints`, and `maxCandidates` via `createAcmExtension({ archiveHints })`).
+- **Out-of-Band JSONL Telemetry & Offline Stats (`metrics`)**: Persisted sessions emit content-free metric events to `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl` by default (configurable via `PI_ACM_TELEMETRY=0|1`, `PI_ACM_TELEMETRY_DIR`, or `createAcmExtension({ metrics })`). Inspect graft effectiveness, archive recall rates, and token deltas offline with:
+
+```bash
+bun scripts/telemetry-stats.ts [days=7] [telemetryDir] [--json] [--all] [--top=8]
+```
 
 ## Development & Contributing
 

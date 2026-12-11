@@ -64,7 +64,7 @@ pi -e ./pi-context/src/index.ts
     "method": "graft",
     "kind": "barrier",
     "positionalArgs": ["to", "headline", "payload"],
-    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — `headline` labels the departed branch (required); commits branch graft at turn_end (if batch succeeds), clears prior VM bindings unless { preserveVm: true }, and continues post-barrier code in clean scope; see help(\"acm.graft\")"
+    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — `headline` labels the departed branch (required); commits branch graft at turn_end (if batch succeeds), clears prior VM bindings by default (pass { preserveVm: true } to keep them), and continues post-barrier code with output/errors appended onto the new branch; see help(\"acm.graft\")"
   }
 ]
 ```
@@ -79,7 +79,7 @@ pi -e ./pi-context/src/index.ts
 | `acm_path` | `acm.path(opts?)` | 沿因果 `parentId` 链查看路径（1-based `offset`；默认 `view: "nodes"` 返回 `nodes`，`view: "turns"` 返回 `turns`，附带 `effects`、`@pN` 与 `nextOffset`）。 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含附带图片），支持 1-based 行分页（`offset`/`limit`/`lineNumbers`）与 0-based `charOffset`/`maxChars`（截断返回 `next`）。 |
 | `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支检索（默认字面量、不区分大小写；支持 `scope`、`regex`/`literal`、`ignoreCase`/`caseSensitive`、`role`、`limit`），返回 `{ pattern, count, truncated, matches }`。 |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 格中屏障穿越到 `"root"`、`"before_current_turn"` 或任意安全 `"L<n>"`；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 格中屏障穿越到 `"root"`、`"before_current_turn"` 或任意安全 `"L<n>"`；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`，synthesis 正文判空后保留有意义的首尾空白与缩进）；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
 
 ### 典型用法
 
@@ -143,6 +143,15 @@ await acm.graft(
 ````
 
 ---
+
+## 归档地形提醒与带外遥测
+
+- **L1 归档分支提醒（Archive Hints）**：在会话存在归档分支且宿主注册了分类器模型时，`pi-context` 会在 `<acm_view>` 中按需提示与当前诉求相关的归档分支坐标（默认启用，可通过 `createAcmExtension({ archiveHints })` 调整 `enabled`、`provider`、`model`、`threshold`、`timeoutMs`、`maxHints`、`maxCandidates`）。
+- **带外 JSONL 遥测与离线统计**：持久化会话默认写入不含对话正文的指标事件到 `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl`（可通过 `PI_ACM_TELEMETRY=0|1`、`PI_ACM_TELEMETRY_DIR` 或 `createAcmExtension({ metrics })` 控制）。运行离线统计脚本查看切枝效果、归档回捞率与 token 变化：
+
+```bash
+bun scripts/telemetry-stats.ts [days=7] [telemetryDir] [--json] [--all] [--top=8]
+```
 
 ## 开发与贡献
 
