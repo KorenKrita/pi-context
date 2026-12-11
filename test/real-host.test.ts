@@ -159,7 +159,7 @@ async function createRealPiHost(opts: HostHarnessOptions) {
     });
   }
   const settingsManager = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: 10_000 },
+    compaction: { enabled: false, keepRecentTokens: 200 },
     retry: { enabled: false },
     cacheWarming: "off",
     enableAnalytics: false,
@@ -276,6 +276,13 @@ describe("pi-context real Pi host integration regressions", () => {
     const driverFactory: ExtensionFactory = (pi) => {
       pi.registerTool(catalogTool as never);
       pi.registerTool(hiderTool as never);
+      pi.on("session_before_compact", (event) => ({
+        compaction: {
+          summary: "Earlier inspection complete.",
+          firstKeptEntryId: event.preparation.firstKeptEntryId,
+          tokensBefore: event.preparation.tokensBefore,
+        },
+      }));
       pi.on("before_agent_start", (event) => {
         if (state.extraSection !== undefined) {
           event.systemPromptOptions.sections = {
@@ -304,12 +311,15 @@ describe("pi-context real Pi host integration regressions", () => {
       { text: "Short forced done." },
       // Turn 4: long forced prompt (must raise no-usage viewport)
       { text: "Long forced done." },
-      // Turn 5: establish real provider usage with big visible catalog + big section
+      // Turn 5: post-compaction single-count turn (session_before_compact supplies summary)
+      { tool: "read", id: "r3", args: { path: "note.txt" } },
+      { text: "Post-compaction done." },
+      // Turn 6: establish real provider usage with huge visible catalog + big section (smaller reported usage so shrink drops below floor)
       {
         text: "Usage anchored.",
-        usage: { prompt_tokens: 40_000, completion_tokens: 200, total_tokens: 40_200 },
+        usage: { prompt_tokens: 8_000, completion_tokens: 200, total_tokens: 8_200 },
       },
-      // Turn 6: drop big catalog + section (negative delta must decrease cleanly, never clamp to 0)
+      // Turn 7: drop huge catalog + section -> huge negative delta drops below visible content floor and falls back to visible estimate
       { text: "Shrunk done." },
     ];
 
@@ -327,9 +337,12 @@ describe("pi-context real Pi host integration regressions", () => {
 
       // Turn 2: activate big project_catalog while loadout_hider hides its declaration
       const beforeT2 = host.metrics.length;
+      const beforeReq2 = host.llm.requests.length;
       state.activeNames = [...baseTools, "loadout_hider", "project_catalog"];
       state.hideCatalog = true;
       await host.session.prompt("Inspect note.");
+      const t2Wire = host.llm.requests[beforeReq2] as { tools?: Array<{ function?: { name?: string } }> };
+      expect((t2Wire.tools ?? []).some((t) => t.function?.name === "project_catalog")).toBe(false);
       const t2Views = host.metrics.slice(beforeT2).filter((m) => m.event === "viewport_eval");
       const hiddenUserTotal = t2Views[0]?.totalTokens ?? 0;
       // Hidden catalog schema (~3000+ tokens) must NOT inflate totalTokens
@@ -344,27 +357,41 @@ describe("pi-context real Pi host integration regressions", () => {
 
       const beforeT4 = host.metrics.length;
       state.forced = `Long forced policy:\n${BIG}`;
-      await host.session.prompt("Policy check.");
+      await host.session.prompt("Policy check. " + "stable history context ".repeat(40));
       const longForcedTokens =
         host.metrics.slice(beforeT4).filter((m) => m.event === "viewport_eval")[0]?.totalTokens ?? 0;
       expect(longForcedTokens - shortForcedTokens).toBeGreaterThan(2_000);
 
-      // Turn 5: real usage with huge visible catalog + huge section (unhidden)
+      // Real compaction: system load from compaction.systemMessage + post-compaction must be counted once
       state.forced = undefined;
       state.hideCatalog = false;
       state.activeNames = [...baseTools, "project_catalog"];
+      state.extraSection = BIG;
+      await host.session.compact();
+      const compEntry = host.sm.getBranch().at(-1);
+      expect(compEntry?.type).toBe("compaction");
+      const beforeCompTurn = host.metrics.length;
+      await host.session.prompt("Inspect after compaction.");
+      const postCompEval = host.metrics.slice(beforeCompTurn).filter((m) => m.event === "viewport_eval")[0];
+      expect(postCompEval?.hasBranchUsage).toBe(false);
+      // Pre-compaction system load must not be double-counted (single catalog + single BIG section < 15k)
+      expect(postCompEval?.totalTokens ?? 0).toBeGreaterThan(5_000);
+      expect(postCompEval?.totalTokens ?? 0).toBeLessThan(15_000);
+
+      // Anchor real usage with huge visible catalog + 4x BIG section (~15k system load vs 8.2k reported usage)
       state.extraSection = BIG.repeat(4);
       await host.session.prompt("Anchor usage.");
 
-      // Turn 6: remove huge visible catalog & section — huge negative sysDelta must never collapse totalTokens to 0
-      const beforeT6 = host.metrics.length;
+      // Drop huge catalog + section: negative sysDelta (~-15k) pushes 8.2k - 15k below visible content floor,
+      // forcing fallback to current visible load estimation (totalSource === "estimated")
+      const beforeShrink = host.metrics.length;
       state.activeNames = baseTools;
       state.extraSection = undefined;
       await host.session.prompt("After shrink.");
-      const shrunkEval = host.metrics.slice(beforeT6).filter((m) => m.event === "viewport_eval")[0];
+      const shrunkEval = host.metrics.slice(beforeShrink).filter((m) => m.event === "viewport_eval")[0];
       expect(shrunkEval?.hasBranchUsage).toBe(true);
-      expect(shrunkEval?.totalTokens ?? 0).toBeGreaterThan(0);
-      expect(shrunkEval?.totalTokens ?? 0).toBeLessThan(40_200);
+      expect(shrunkEval?.totalSource).toBe("estimated");
+      expect(shrunkEval?.totalTokens ?? 0).toBeGreaterThan(shrunkEval?.estimatedTotal ?? 0);
     } finally {
       await host.dispose();
     }
