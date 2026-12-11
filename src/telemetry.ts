@@ -89,9 +89,14 @@ function scanBranchBoundaries(branch: readonly SessionEntry[]): {
       const key = modelIdentityKey(e);
       if (key) {
         if (physicalModelKey !== null && key !== physicalModelKey) {
-          // Physical provider/model switched under an unchanged virtual selection: start new segment at this reply.
+          // Physical provider/model switched: start new segment at this reply.
+          // Preserve an explicit virtual selection (selectedModelKey !== old physicalModelKey) so
+          // re-selecting that same virtual model stays a no-op; clear when the departed physical model
+          // was itself the selected model so switching back to it opens a new segment.
           boundaryRawIdx = i - 1;
-          selectedModelKey = null;
+          if (selectedModelKey === physicalModelKey) {
+            selectedModelKey = null;
+          }
         }
         physicalModelKey = key;
       }
@@ -692,26 +697,51 @@ function applySystemMessageState(state: EffectiveSystemState, msg: unknown): voi
   }
 }
 
-function estimateEffectiveSystemTokens(state: EffectiveSystemState): number {
-  let tokens = 0;
+export interface EffectiveSystemProjection {
+  /** Effective rendered system prompt text from the host (`ctx.getSystemPrompt()`). */
+  systemPrompt?: string;
+  /** Tool names whose declarations the host hides from provider requests. */
+  hiddenTools?: ReadonlySet<string>;
+}
+
+function renderEffectiveSystemPrompt(state: EffectiveSystemState): string {
+  const parts: string[] = [];
   for (const part of state.contentParts) {
-    tokens += estimateTextTokens(part);
+    if (part.length > 0) parts.push(part);
   }
   for (const sec of state.sections.values()) {
-    tokens += estimateTextTokens(sec);
+    if (sec.length > 0) parts.push(sec);
   }
-  if (state.tools.size > 0) {
-    try {
-      tokens += estimateTextTokens(JSON.stringify([...state.tools.values()]));
-    } catch {}
+  return parts.join("\n\n");
+}
+
+function estimateEffectiveSystemPromptTokens(state: EffectiveSystemState): number {
+  const rendered = renderEffectiveSystemPrompt(state);
+  return rendered.length > 0 ? estimateTextTokens(rendered) : 0;
+}
+
+function estimateEffectiveSystemToolTokens(
+  state: EffectiveSystemState,
+  hiddenTools?: ReadonlySet<string>,
+): number {
+  if (state.tools.size === 0) return 0;
+  const visible =
+    hiddenTools && hiddenTools.size > 0
+      ? [...state.tools.entries()].filter(([name]) => !hiddenTools.has(name)).map(([, tool]) => tool)
+      : [...state.tools.values()];
+  if (visible.length === 0) return 0;
+  try {
+    return estimateTextTokens(JSON.stringify(visible));
+  } catch {
+    return 0;
   }
-  return tokens;
 }
 
 function collectBranchMetrics(
   branch: readonly SessionEntry[],
   allEntries: readonly SessionEntry[],
   sessionId: string,
+  systemProjection?: EffectiveSystemProjection,
 ): BranchMetrics {
   const index = buildSessionIndex(allEntries, sessionId, branch);
   const active = sliceEffectiveBranch(branch);
@@ -1006,32 +1036,65 @@ function collectBranchMetrics(
   }
 
   const hasBranchUsage = lastSegUsage !== null;
+  const hiddenTools = systemProjection?.hiddenTools;
+  const livePrompt = typeof systemProjection?.systemPrompt === "string" ? systemProjection.systemPrompt : undefined;
   let sysTokensAtEnd = 0;
   let sysDeltaAfterLastUsage = 0;
-  if (effectiveSystemEvents.length > 0) {
+  if (effectiveSystemEvents.length > 0 || livePrompt !== undefined) {
     const endState = createEffectiveSystemState();
     const usageState = hasBranchUsage ? createEffectiveSystemState() : null;
+    let hasUsageSysBaseline = false;
     for (const ev of effectiveSystemEvents) {
       applySystemMessageState(endState, ev.msg);
       if (usageState && ev.pos <= lastSegUsageRawIdx) {
         applySystemMessageState(usageState, ev.msg);
+        hasUsageSysBaseline = true;
       }
     }
-    sysTokensAtEnd = estimateEffectiveSystemTokens(endState);
-    if (usageState) {
-      sysDeltaAfterLastUsage = sysTokensAtEnd - estimateEffectiveSystemTokens(usageState);
+    const endPromptTokens =
+      livePrompt !== undefined
+        ? livePrompt.length > 0
+          ? estimateTextTokens(livePrompt)
+          : 0
+        : estimateEffectiveSystemPromptTokens(endState);
+    const endToolTokens = estimateEffectiveSystemToolTokens(endState, hiddenTools);
+    sysTokensAtEnd = endPromptTokens + endToolTokens;
+    if (usageState && hasUsageSysBaseline) {
+      const usagePromptTokens = estimateEffectiveSystemPromptTokens(usageState);
+      const usageToolTokens = estimateEffectiveSystemToolTokens(usageState, hiddenTools);
+      sysDeltaAfterLastUsage = sysTokensAtEnd - (usagePromptTokens + usageToolTokens);
     }
   }
 
-  const totalTokens =
-    lastSegUsage !== null
-      ? Math.max(0, Math.round(lastSegUsage.totalTokens + (trailingAfterLastUsage + sysDeltaAfterLastUsage) * liveScale))
-      : Math.round((estimatedTotal + sysTokensAtEnd) * liveScale);
-  const totalSource: "actual" | "projected" | "estimated" = hasBranchUsage
-    ? trailingAfterLastUsage === 0 && sysDeltaAfterLastUsage === 0
-      ? "actual"
-      : "projected"
-    : "estimated";
+  const visibleEstimate = Math.round((estimatedTotal + sysTokensAtEnd) * liveScale);
+  let totalTokens: number;
+  let fellBackToVisible = false;
+  if (lastSegUsage !== null) {
+    const projectedRaw = Math.round(
+      lastSegUsage.totalTokens + (trailingAfterLastUsage + sysDeltaAfterLastUsage) * liveScale,
+    );
+    const visibleContentFloor = Math.round(estimatedTotal * liveScale);
+    if (
+      sysDeltaAfterLastUsage < 0 &&
+      ((visibleEstimate > 0 && projectedRaw <= 0) ||
+        (visibleContentFloor > 0 &&
+          lastSegUsage.totalTokens >= visibleContentFloor &&
+          projectedRaw < visibleContentFloor))
+    ) {
+      totalTokens = Math.min(lastSegUsage.totalTokens, visibleEstimate);
+      fellBackToVisible = true;
+    } else {
+      totalTokens = Math.max(0, projectedRaw);
+    }
+  } else {
+    totalTokens = visibleEstimate;
+  }
+  const totalSource: "actual" | "projected" | "estimated" =
+    hasBranchUsage && !fellBackToVisible
+      ? trailingAfterLastUsage === 0 && sysDeltaAfterLastUsage === 0
+        ? "actual"
+        : "projected"
+      : "estimated";
 
   const contentActual =
     hasBranchUsage && totalTokens > overheadTokens
@@ -1128,6 +1191,7 @@ export function buildTurnViewportWithDiagnostics(
   contextWindow: number,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
   archiveHints?: readonly ArchiveHint[],
+  systemProjection?: EffectiveSystemProjection,
 ): { text: string | null; diagnostics: TurnViewportDiagnostics } {
   const hintCount = archiveHints?.length ?? 0;
   if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
@@ -1141,7 +1205,7 @@ export function buildTurnViewportWithDiagnostics(
     };
   }
 
-  const m = collectBranchMetrics(branch, allEntries, sessionId);
+  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection);
   const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
   const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
   const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
@@ -1304,8 +1368,17 @@ export function buildTurnViewport(
   contextWindow: number,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
   archiveHints?: readonly ArchiveHint[],
+  systemProjection?: EffectiveSystemProjection,
 ): string | null {
-  return buildTurnViewportWithDiagnostics(branch, allEntries, sessionId, contextWindow, cfg, archiveHints).text;
+  return buildTurnViewportWithDiagnostics(
+    branch,
+    allEntries,
+    sessionId,
+    contextWindow,
+    cfg,
+    archiveHints,
+    systemProjection,
+  ).text;
 }
 
 /**
@@ -1353,6 +1426,7 @@ export function evaluateMidTurnViewportWithDiagnostics(
   contextWindow: number,
   baseline: MidTurnBaseline | ReadonlyMap<string, MidTurnBaseline> | undefined,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
+  systemProjection?: EffectiveSystemProjection,
 ): { result: MidTurnViewportResult | null; diagnostics: MidTurnViewportDiagnostics } {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
     return {
@@ -1361,7 +1435,7 @@ export function evaluateMidTurnViewportWithDiagnostics(
     };
   }
 
-  const m = collectBranchMetrics(branch, allEntries, sessionId);
+  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection);
   const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
   const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
   const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);

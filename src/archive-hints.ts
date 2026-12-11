@@ -526,8 +526,9 @@ function extractTouchedPathsAndErrors(
   const pushCmdError = (cmdName: string, exitCode: number, errTail?: string) => {
     if (exitCode === 0 || maxErrors <= 0) return;
     if (isBenignSearchCommand(cmdName)) return;
+    const displayCmd = cmdName.replace(/\s+/g, " ").trim();
     const tail = errTail ? errTail.trim() : "";
-    const msg = clipText(`${cmdName} (exit=${exitCode})${tail ? `: ${tail}` : ""}`, 120);
+    const msg = clipText(`${displayCmd} (exit=${exitCode})${tail ? `: ${tail}` : ""}`, 120);
     if (errors.length < maxErrors && !errors.includes(msg)) {
       errors.push(msg);
     }
@@ -580,16 +581,20 @@ function extractTouchedPathsAndErrors(
         details?: { exitCode?: unknown };
       };
       if (tr.toolName === "bash") {
+        // Respect host toolResult status: successful receipts (isError === false) are never
+        // classified as failed attempts even if their stdout contains literal "Command exited with code N".
+        if (tr.isError === false) continue;
+        const detailsExit = typeof tr.details?.exitCode === "number" ? tr.details.exitCode : null;
+        if (tr.isError !== true && (detailsExit === null || detailsExit === 0)) continue;
         const rawText = cleanText(extractNodeText(e, replacements));
-        const exitMatch = /Command exited with code (-?\d+)/i.exec(rawText);
+        const trimmedEnd = rawText.trimEnd();
+        const trailingExitMatch = /(?:^|\n)Command exited with code (-?\d+)$/i.exec(trimmedEnd);
         const exitCode =
-          typeof tr.details?.exitCode === "number"
-            ? tr.details.exitCode
-            : exitMatch
-              ? Number(exitMatch[1])
-              : tr.isError === true
-                ? 1
-                : 0;
+          detailsExit !== null && detailsExit !== 0
+            ? detailsExit
+            : trailingExitMatch
+              ? Number(trailingExitMatch[1])
+              : 1;
         if (exitCode !== 0) {
           const cmdName =
             (typeof tr.toolCallId === "string" ? bashCmdByCallId.get(tr.toolCallId) : undefined) ?? "bash";
@@ -610,7 +615,7 @@ function extractTouchedPathsAndErrors(
           ? block.arguments
           : {}) as Record<string, unknown>;
         if (block.name === "bash" && typeof block.id === "string" && typeof args.command === "string") {
-          const cmd = cleanText(args.command).replace(/\s+/g, " ").trim();
+          const cmd = cleanText(args.command).trim();
           if (cmd) bashCmdByCallId.set(block.id, cmd);
         }
         if (typeof args.path === "string") addPath(args.path);

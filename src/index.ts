@@ -66,6 +66,7 @@ import {
   resolveMidTurnStepBounds,
   type MidTurnBaseline,
   type StagedMidTurnView,
+  type EffectiveSystemProjection,
   type TelemetryConfig,
 } from "./telemetry.js";
 
@@ -211,6 +212,7 @@ interface SessionMetricState {
   lastViewport: LastViewportSnapshot | null;
   lastCommittedGraft: LastCommittedGraftSnapshot | null;
   lastProjectionAnomalyKey: string | null;
+  runSystemPromptOptions: { hiddenTools?: unknown } | null;
 }
 
 const GraftBlockSchema = Type.Union([
@@ -578,7 +580,10 @@ function extractUserMessageTextForHintMatch(content: unknown): string {
  * Pi host `role: "system"` loadout/tool-set update entries inserted between
  * `before_agent_start` and the persisted user message.
  */
-function findTrailingUserAnchorParentId(branch: readonly SessionEntry[]): string | null {
+function resolveTrailingUserAnchorMatch(
+  branch: readonly SessionEntry[],
+  sampledLeafId: string | null,
+): { matched: boolean; anchorParentId: string | null } {
   let userIdx = -1;
   for (let i = branch.length - 1; i >= 0; i--) {
     const e = branch[i]!;
@@ -587,18 +592,24 @@ function findTrailingUserAnchorParentId(branch: readonly SessionEntry[]): string
       break;
     }
   }
-  if (userIdx < 0) return null;
-  let anchorParent: string | null = branch[userIdx]!.parentId ?? null;
+  if (userIdx < 0) return { matched: false, anchorParentId: null };
+  let curParent: string | null = branch[userIdx]!.parentId ?? null;
+  if (curParent === sampledLeafId) {
+    return { matched: true, anchorParentId: curParent };
+  }
   for (let i = userIdx - 1; i >= 0; i--) {
     const e = branch[i]!;
-    if (e.id !== anchorParent) break;
+    if (e.id !== curParent) break;
     if (e.type === "message" && isHostPreUserSystemPatchMessage(e.message)) {
-      anchorParent = e.parentId ?? null;
+      curParent = e.parentId ?? null;
+      if (curParent === sampledLeafId) {
+        return { matched: true, anchorParentId: curParent };
+      }
       continue;
     }
     break;
   }
-  return anchorParent;
+  return { matched: false, anchorParentId: curParent };
 }
 
 function summarizeDepartedBranch(
@@ -645,6 +656,28 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     const archiveHintEpoch = new WeakMap<object, number>();
     const metricStates = new WeakMap<object, SessionMetricState>();
 
+    const buildLiveSystemProjection = (
+      ctx: ExtensionContext,
+      state: SessionMetricState,
+    ): EffectiveSystemProjection | undefined => {
+      let systemPrompt: string | undefined;
+      if (typeof ctx.getSystemPrompt === "function") {
+        try {
+          const sp = ctx.getSystemPrompt();
+          if (typeof sp === "string") systemPrompt = sp;
+        } catch {}
+      }
+      const rawHidden = state.runSystemPromptOptions?.hiddenTools;
+      const hiddenTools = Array.isArray(rawHidden)
+        ? new Set(rawHidden.filter((n): n is string => typeof n === "string" && n.length > 0))
+        : undefined;
+      if (systemPrompt === undefined && (!hiddenTools || hiddenTools.size === 0)) return undefined;
+      return {
+        ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        ...(hiddenTools && hiddenTools.size > 0 ? { hiddenTools } : {}),
+      };
+    };
+
     const getMetricState = (smKey: object): SessionMetricState => {
       let state = metricStates.get(smKey);
       if (!state) {
@@ -658,6 +691,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           lastViewport: null,
           lastCommittedGraft: null,
           lastProjectionAnomalyKey: null,
+          runSystemPromptOptions: null,
         };
         metricStates.set(smKey, state);
       }
@@ -1385,6 +1419,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       state.llmCallSeqAssignedInContext = false;
       state.turnTools = [];
       state.lastProjectionAnomalyKey = null;
+      state.runSystemPromptOptions = event.systemPromptOptions ?? null;
 
       const ev = event as { messageType?: unknown; prompt?: unknown };
       const messageType = typeof ev.messageType === "string" ? ev.messageType : undefined;
@@ -1691,9 +1726,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           );
         } else {
           const msgNorm = normalizePromptKey(extractUserMessageTextForHintMatch(target.content));
-          const trailingAnchorParentId = findTrailingUserAnchorParentId(branch);
-          const leafMatches =
-            cached.leafIdBeforeUser === trailingAnchorParentId || cached.leafIdBeforeUser === sm.getLeafId();
+          const anchorMatch = resolveTrailingUserAnchorMatch(branch, cached.leafIdBeforeUser);
+          const trailingAnchorParentId = anchorMatch.anchorParentId;
+          const leafMatches = anchorMatch.matched || cached.leafIdBeforeUser === sm.getLeafId();
           const promptMatches = msgNorm === cached.normalizedPrompt;
           const tips = cached.hints.map((h) => h.tip);
           if (promptMatches && leafMatches) {
@@ -1717,6 +1752,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             );
           }
         }
+        const liveSystemProjection = buildLiveSystemProjection(ctx, state);
         const { text: viewText, diagnostics } = buildTurnViewportWithDiagnostics(
           branch,
           allEntries,
@@ -1724,6 +1760,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           contextWindow,
           telemetryCfg,
           matchedHints,
+          liveSystemProjection,
         );
         if (
           diagnostics.totalTokens !== undefined &&
@@ -1847,6 +1884,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       // Mid-turn tool-loop route: clone the trailing toolResult and append an ephemeral
       // <acm_view> text block (cross-protocol safe on Anthropic, Bedrock, Gemini, and OpenAI).
       const sessionBaselines = midTurnBaselines.get(sm as object);
+      const liveSystemProjection = buildLiveSystemProjection(ctx, state);
       const { result: midView, diagnostics } = evaluateMidTurnViewportWithDiagnostics(
         branch,
         allEntries,
@@ -1854,6 +1892,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         contextWindow,
         sessionBaselines,
         telemetryCfg,
+        liveSystemProjection,
       );
       if (
         diagnostics.totalTokens !== undefined &&
@@ -2313,6 +2352,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         state.llmCallSeqAssignedInContext = false;
         state.turnTools = [];
         state.lastProjectionAnomalyKey = null;
+        state.runSystemPromptOptions = null;
         if (cleanupEvent === "session_start" || cleanupEvent === "session_tree") {
           state.lastViewport = null;
           state.lastCommittedGraft = null;
