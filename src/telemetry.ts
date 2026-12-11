@@ -1038,12 +1038,13 @@ function collectBranchMetrics(
   const hasBranchUsage = lastSegUsage !== null;
   const hiddenTools = systemProjection?.hiddenTools;
   const livePrompt = typeof systemProjection?.systemPrompt === "string" ? systemProjection.systemPrompt : undefined;
+  const hasSystemInput = effectiveSystemEvents.length > 0 || livePrompt !== undefined;
   let sysTokensAtEnd = 0;
   let sysDeltaAfterLastUsage = 0;
-  if (effectiveSystemEvents.length > 0 || livePrompt !== undefined) {
+  let hasUsageSysBaseline = false;
+  if (hasSystemInput) {
     const endState = createEffectiveSystemState();
     const usageState = hasBranchUsage ? createEffectiveSystemState() : null;
-    let hasUsageSysBaseline = false;
     for (const ev of effectiveSystemEvents) {
       applySystemMessageState(endState, ev.msg);
       if (usageState && ev.pos <= lastSegUsageRawIdx) {
@@ -1066,22 +1067,20 @@ function collectBranchMetrics(
     }
   }
 
+  const sysBaselineComparable = !hasSystemInput || hasUsageSysBaseline;
   const visibleEstimate = Math.round((estimatedTotal + sysTokensAtEnd) * liveScale);
+  const visibleContentFloor = Math.round(estimatedTotal * liveScale);
   let totalTokens: number;
   let fellBackToVisible = false;
   if (lastSegUsage !== null) {
     const projectedRaw = Math.round(
       lastSegUsage.totalTokens + (trailingAfterLastUsage + sysDeltaAfterLastUsage) * liveScale,
     );
-    const visibleContentFloor = Math.round(estimatedTotal * liveScale);
-    if (
+    const belowVisibleFloor =
       sysDeltaAfterLastUsage < 0 &&
-      ((visibleEstimate > 0 && projectedRaw <= 0) ||
-        (visibleContentFloor > 0 &&
-          lastSegUsage.totalTokens >= visibleContentFloor &&
-          projectedRaw < visibleContentFloor))
-    ) {
-      totalTokens = Math.min(lastSegUsage.totalTokens, visibleEstimate);
+      (projectedRaw < visibleContentFloor || (visibleEstimate > 0 && projectedRaw <= 0));
+    if (!sysBaselineComparable || belowVisibleFloor) {
+      totalTokens = visibleEstimate;
       fellBackToVisible = true;
     } else {
       totalTokens = Math.max(0, projectedRaw);
