@@ -738,7 +738,7 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
   const charTruncated = charOffset + text.length < totalChars;
   const truncated = lineTruncated || charTruncated;
   const lnOpt = params.lineNumbers ? { lineNumbers: true } : {};
-  const limitOpt = limit !== undefined ? { limit } : params.limit === 0 ? { limit: 0 } : {};
+  const limitOpt = limit !== undefined ? { limit } : {};
   const next = charTruncated
     ? { offset, ...limitOpt, charOffset: charOffset + text.length, ...lnOpt }
     : lineTruncated
