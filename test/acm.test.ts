@@ -1208,24 +1208,42 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const pi = createHarness();
     const ctx = { sessionManager: sm };
 
-    const hugeLine = "X".repeat(25_000);
+    const multiLine = Array.from({ length: 2_500 }, (_, i) => `line-${i + 1}`).join("\n");
+    sm.appendMessage({ role: "user", content: multiLine, timestamp: 0 });
+    // Default returns all lines (>2000) without line-limit truncation
+    const rAllLines = await pi.tools.get("acm_read")!.execute("tc-r0", { ref: "L2" }, undefined, undefined, ctx);
+    const dAllLines = rAllLines.structuredContent as { totalLines: number; returnedLines: number; truncated: boolean };
+    expect(dAllLines.totalLines).toBe(2_500);
+    expect(dAllLines.returnedLines).toBe(2_500);
+    expect(dAllLines.truncated).toBe(false);
+
+    // Explicit limit > 2000 and limit: 0 both work
+    const rBigLimit = await pi.tools.get("acm_read")!.execute("tc-r0b", { ref: "L2", limit: 2_100 }, undefined, undefined, ctx);
+    expect((rBigLimit.structuredContent as { returnedLines: number; truncated: boolean }).returnedLines).toBe(2_100);
+    expect((rBigLimit.structuredContent as { truncated: boolean }).truncated).toBe(true);
+    const rZeroLimit = await pi.tools.get("acm_read")!.execute("tc-r0c", { ref: "L2", offset: 2_401, limit: 0 }, undefined, undefined, ctx);
+    expect((rZeroLimit.structuredContent as { returnedLines: number; truncated: boolean }).returnedLines).toBe(100);
+    expect((rZeroLimit.structuredContent as { truncated: boolean }).truncated).toBe(false);
+
+    const hugeLine = "X".repeat(530_000);
     sm.appendMessage({ role: "user", content: hugeLine, timestamp: 1 });
-    // Default maxChars (16000) caps a single huge line and flags truncated: true
-    const r1 = await pi.tools.get("acm_read")!.execute("tc-r1", { ref: "L2" }, undefined, undefined, ctx);
-    const d1 = r1.structuredContent as { totalChars: number; returnedChars: number; charOffset: number; truncated: boolean; text: string };
-    expect(d1.totalChars).toBe(25_000);
-    expect(d1.returnedChars).toBe(16_000);
+    // Default maxChars (512000) caps an oversized line and flags truncated: true
+    const r1 = await pi.tools.get("acm_read")!.execute("tc-r1", { ref: "L3" }, undefined, undefined, ctx);
+    const d1 = r1.structuredContent as { totalChars: number; returnedChars: number; charOffset: number; truncated: boolean; text: string; next?: { offset: number; charOffset?: number } };
+    expect(d1.totalChars).toBe(530_000);
+    expect(d1.returnedChars).toBe(512_000);
     expect(d1.charOffset).toBe(0);
     expect(d1.truncated).toBe(true);
+    expect(d1.next).toEqual({ offset: 1, charOffset: 512_000 });
     // charOffset reads remainder
-    const r2 = await pi.tools.get("acm_read")!.execute("tc-r2", { ref: "L2", charOffset: 16_000 }, undefined, undefined, ctx);
+    const r2 = await pi.tools.get("acm_read")!.execute("tc-r2", { ref: "L3", charOffset: 512_000 }, undefined, undefined, ctx);
     const d2 = r2.structuredContent as { returnedChars: number; truncated: boolean };
-    expect(d2.returnedChars).toBe(9_000);
+    expect(d2.returnedChars).toBe(18_000);
     expect(d2.truncated).toBe(false);
-    // maxChars: 0 reads full text
-    const rFull = await pi.tools.get("acm_read")!.execute("tc-r3", { ref: "L2", maxChars: 0 }, undefined, undefined, ctx);
+    // maxChars: 0 reads full text past the 512k default guardrail
+    const rFull = await pi.tools.get("acm_read")!.execute("tc-r3", { ref: "L3", maxChars: 0 }, undefined, undefined, ctx);
     const dFull = rFull.structuredContent as { returnedChars: number; truncated: boolean };
-    expect(dFull.returnedChars).toBe(25_000);
+    expect(dFull.returnedChars).toBe(530_000);
     expect(dFull.truncated).toBe(false);
 
     // Non-content tips (custom token-stats & label) get meaningful preview fallback
@@ -6431,36 +6449,35 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(res17).toBeDefined();
     expect(JSON.stringify(res17.messages[0])).toContain("archived branches:");
   });
-  test("51. acm_read truncated hint puts acm.search first with remaining lines/chars/pages and omits hint when untruncated", async () => {
+  test("51. acm_read truncated hint reports remaining lines/chars/pages and copyable next call, omitting hint when untruncated", async () => {
     const sm = SessionManager.inMemory("/tmp");
     const pi = createHarness();
     const ctx = { sessionManager: sm };
 
     const multiLines = Array.from({ length: 12 }, (_, i) => `row-${i + 1}-${"a".repeat(20)}`).join("\n");
     sm.appendMessage({ role: "user", content: multiLines, timestamp: 1 }); // L2
-    const hugeLine = "Z".repeat(25_000);
+    const hugeLine = "Z".repeat(521_000);
     sm.appendMessage({ role: "user", content: hugeLine, timestamp: 2 }); // L3
 
-    // Line-truncated read: hint puts acm.search before acm.read and reports remaining lines, chars, and pages
+    // Line-truncated read: hint reports remaining lines, chars, pages, and copyable Next call without nagging acm.search
     const rLine = await pi.tools.get("acm_read")!.execute("h-r1", { ref: "L2", offset: 1, limit: 4 }, undefined, undefined, ctx);
     const dLine = rLine.structuredContent as { truncated: boolean; hint?: string; next?: Record<string, unknown> };
     expect(dLine.truncated).toBe(true);
     expect(dLine.next).toEqual({ offset: 5, limit: 4 });
     expect(typeof dLine.hint).toBe("string");
-    expect(dLine.hint!.indexOf("acm.search")).toBeGreaterThanOrEqual(0);
-    expect(dLine.hint!.indexOf("acm.search")).toBeLessThan(dLine.hint!.indexOf("acm.read"));
+    expect(dLine.hint).not.toContain("acm.search");
     expect(dLine.hint).toContain("8 lines");
     expect(dLine.hint).toContain("~2 pages left");
 
-    // Char-truncated single-line read: reports remaining chars, ~1 page left, and charOffset continuation
+    // Char-truncated single-line read (above 512k default guardrail): reports remaining chars, ~1 page left, and charOffset continuation
     const rChar = await pi.tools.get("acm_read")!.execute("h-r2", { ref: "L3" }, undefined, undefined, ctx);
     const dChar = rChar.structuredContent as { truncated: boolean; hint?: string; returnedChars: number };
     expect(dChar.truncated).toBe(true);
-    expect(dChar.returnedChars).toBe(16_000);
-    expect(dChar.hint).toContain("acm.search");
+    expect(dChar.returnedChars).toBe(512_000);
+    expect(dChar.hint).not.toContain("acm.search");
     expect(dChar.hint).toContain("9000 chars");
     expect(dChar.hint).toContain("~1 page left");
-    expect(dChar.hint).toContain("charOffset: 16000");
+    expect(dChar.hint).toContain("charOffset: 512000");
 
     // A9: explicit maxChars (small non-default and 0) is preserved in the copyable Next: hint
     const rSmallCap = await pi.tools.get("acm_read")!.execute("h-r-small", { ref: "L2", offset: 1, limit: 2, maxChars: 8, lineNumbers: true }, undefined, undefined, ctx);

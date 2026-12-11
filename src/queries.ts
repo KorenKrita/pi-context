@@ -60,16 +60,16 @@ export const PathParams = Type.Object({
   includeText: Type.Optional(Type.Boolean({ description: "Include full text instead of compact previews (default false)." })),
 });
 
-export const DEFAULT_READ_MAX_CHARS = 16_000;
+export const DEFAULT_READ_MAX_CHARS = 512_000;
 
 export const ReadParams = Type.Object({
   ref: Type.String({ minLength: 2, description: 'Node coordinate "L<n>" in this session.' }),
   offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line offset (default 1)." })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Max lines to return (default 200)." })),
+  limit: Type.Optional(Type.Integer({ minimum: 0, description: "Max lines to return (omit or 0 for all lines from offset)." })),
   lineNumbers: Type.Optional(Type.Boolean({ description: 'Prefix each returned line with "N: " (default false).' })),
   charOffset: Type.Optional(Type.Integer({ minimum: 0, description: "0-based char offset within the line-sliced text (default 0)." })),
   maxChars: Type.Optional(
-    Type.Integer({ minimum: 0, description: "Max chars to return (default 16000; pass 0 for unlimited)." }),
+    Type.Integer({ minimum: 0, description: "Max chars to return (default 512000; pass 0 for unlimited)." }),
   ),
 });
 
@@ -183,7 +183,7 @@ export const ReadOutputSchema = Type.Object({
   next: Type.Optional(
     Type.Object({
       offset: Type.Integer(),
-      limit: Type.Integer(),
+      limit: Type.Optional(Type.Integer()),
       charOffset: Type.Optional(Type.Integer()),
       lineNumbers: Type.Optional(Type.Boolean()),
     }),
@@ -707,20 +707,26 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
   if (params.offset !== undefined && (!Number.isInteger(params.offset) || params.offset < 1)) {
     return { error: `Invalid offset ${JSON.stringify(params.offset)}; offset is 1-based line number (must be integer >= 1).` };
   }
+  if (params.limit !== undefined && (!Number.isInteger(params.limit) || params.limit < 0)) {
+    return { error: `Invalid limit ${JSON.stringify(params.limit)}; must be integer >= 0 (0 or omitted for all lines).` };
+  }
   if (params.charOffset !== undefined && (!Number.isInteger(params.charOffset) || params.charOffset < 0)) {
     return { error: `Invalid charOffset ${JSON.stringify(params.charOffset)}; must be integer >= 0.` };
+  }
+  if (params.maxChars !== undefined && (!Number.isInteger(params.maxChars) || params.maxChars < 0)) {
+    return { error: `Invalid maxChars ${JSON.stringify(params.maxChars)}; must be integer >= 0 (0 for unlimited).` };
   }
   const fullText = cleanText(extractNodeText(entry, index.replacements));
   const allLines = fullText.split("\n");
   const offset = params.offset ?? 1;
-  const limit = params.limit ?? 200;
+  const limit = params.limit !== undefined && params.limit > 0 ? params.limit : undefined;
   const startIdx = offset - 1;
-  const sliced = allLines.slice(startIdx, startIdx + limit);
+  const sliced = limit !== undefined ? allLines.slice(startIdx, startIdx + limit) : allLines.slice(startIdx);
   const formattedLines = params.lineNumbers
     ? sliced.map((l, i) => `${offset + i}: ${l}`)
     : sliced;
   const lineSlicedText = formattedLines.join("\n");
-  const lineTruncated = startIdx + sliced.length < allLines.length;
+  const lineTruncated = limit !== undefined && startIdx + sliced.length < allLines.length;
 
   const charOffset = params.charOffset ?? 0;
   const maxChars = params.maxChars ?? DEFAULT_READ_MAX_CHARS;
@@ -732,10 +738,11 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
   const charTruncated = charOffset + text.length < totalChars;
   const truncated = lineTruncated || charTruncated;
   const lnOpt = params.lineNumbers ? { lineNumbers: true } : {};
+  const limitOpt = limit !== undefined ? { limit } : params.limit === 0 ? { limit: 0 } : {};
   const next = charTruncated
-    ? { offset, limit, charOffset: charOffset + text.length, ...lnOpt }
+    ? { offset, ...limitOpt, charOffset: charOffset + text.length, ...lnOpt }
     : lineTruncated
-      ? { offset: offset + sliced.length, limit, ...lnOpt }
+      ? { offset: offset + sliced.length, limit: limit!, ...lnOpt }
       : undefined;
 
   let hint: string | undefined;
@@ -755,7 +762,7 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
     const sliceRemainingChars = Math.max(0, totalChars - deliveredEnd);
     let afterSliceBodyChars = 0;
     let linePages = 0;
-    if (afterSliceLineCount > 0) {
+    if (afterSliceLineCount > 0 && limit !== undefined) {
       for (let wStart = afterSliceStart; wStart < allLines.length; wStart += limit) {
         const wEnd = Math.min(allLines.length, wStart + limit);
         const wLines = wEnd - wStart;
@@ -777,11 +784,12 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
     if (remainingLines > 0) remParts.push(`${remainingLines} ${remainingLines === 1 ? "line" : "lines"}`);
     remParts.push(`${totalRemainingChars} chars`);
     const pageWord = estPages === 1 ? "page" : "pages";
-    const nextArgs: string[] = [`offset: ${next.offset}`, `limit: ${next.limit}`];
+    const nextArgs: string[] = [`offset: ${next.offset}`];
+    if (next.limit !== undefined) nextArgs.push(`limit: ${next.limit}`);
     if ("charOffset" in next && next.charOffset !== undefined) nextArgs.push(`charOffset: ${next.charOffset}`);
     if (params.maxChars !== undefined) nextArgs.push(`maxChars: ${params.maxChars}`);
     if (next.lineNumbers) nextArgs.push("lineNumbers: true");
-    hint = `Search first with acm.search(pattern) instead of sequential paging. Remaining: ${remParts.join(", ")} (~${estPages} ${pageWord} left). Next: acm.read("${formatLine(line)}", { ${nextArgs.join(", ")} }).`;
+    hint = `Truncated; remaining: ${remParts.join(", ")} (~${estPages} ${pageWord} left). Next: acm.read("${formatLine(line)}", { ${nextArgs.join(", ")} }).`;
   }
 
   const images = offset === 1 && charOffset === 0 ? extractNodeImages(entry, index.replacements) : [];

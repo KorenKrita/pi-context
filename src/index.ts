@@ -984,7 +984,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_read",
       label: "ACM Read",
       description:
-        'Read verbatim text & images from node "L<n>" with 1-based line paging (offset/limit/lineNumbers) and 0-based char cap (charOffset/maxChars, default 16000) -> { ref, role, totalLines, truncated, next?, text }.',
+        'Read verbatim text & images from node "L<n>" (full text by default up to 512k chars; optional 1-based offset/limit/lineNumbers and 0-based charOffset/maxChars) -> { ref, role, totalLines, truncated, next?, text }.',
       promptSnippet: 'Read node "L<n>" (1-based line offset, 0-based charOffset) -> { text, truncated, next? }',
       parameters: ReadParams,
       outputSchema: ReadOutputSchema,

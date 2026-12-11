@@ -77,7 +77,7 @@ pi -e ./pi-context/src/index.ts
 | :--- | :--- | :--- |
 | `acm_tree` | `acm.tree()` | 列出全树所有分支、叶节点 `L<n>`、分叉点 `forkFrom`、离去分支 `headline`、有效条目/轮数/`tokens`（估算）及最近穿越来源 `lastGraftOrigin`。 |
 | `acm_path` | `acm.path(opts?)` | 沿因果 `parentId` 链查看路径（1-based `offset`；默认 `view: "nodes"` 返回 `nodes`，`view: "turns"` 返回 `turns`，附带 `effects`、`@pN` 与 `nextOffset`）。 |
-| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含附带图片），支持 1-based 行分页（`offset`/`limit`/`lineNumbers`）与 0-based `charOffset`/`maxChars`（截断返回 `next`）。 |
+| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含附带图片），默认返回全文（上限 512k 字符，`maxChars: 0` 不限），按需支持 1-based 行分页（`offset`/`limit`/`lineNumbers`）与 0-based `charOffset`/`maxChars`（截断返回 `next`）。 |
 | `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支检索（默认字面量、不区分大小写；支持 `scope`、`regex`/`literal`、`ignoreCase`/`caseSensitive`、`role`、`limit`），返回 `{ pattern, count, truncated, matches }`。 |
 | `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 格中屏障穿越到 `"root"`、`"before_current_turn"` 或任意安全 `"L<n>"`；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`，synthesis 正文判空后保留有意义的首尾空白与缩进）；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
 
