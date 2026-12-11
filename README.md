@@ -147,7 +147,7 @@ await acm.graft(
 ## 归档地形提醒与带外遥测
 
 - **L1 归档分支提醒（Archive Hints）**：在会话存在归档分支且宿主注册了分类器模型时，`pi-context` 会在 `<acm_view>` 中按需提示与当前诉求相关的归档分支坐标（默认启用，可通过 `createAcmExtension({ archiveHints })` 调整 `enabled`、`provider`、`model`、`threshold`、`timeoutMs`、`maxHints`、`maxCandidates`）。
-- **带外 JSONL 遥测与离线统计**：持久化会话默认写入不含对话正文的指标事件到 `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl`（可通过 `PI_ACM_TELEMETRY=0|1`、`PI_ACM_TELEMETRY_DIR` 或 `createAcmExtension({ metrics })` 控制）。运行离线统计脚本查看切枝效果、归档回捞率与 token 变化：
+- **带外 JSONL 遥测与离线统计**：持久化会话默认将遥测事件写入 `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl`（可通过 `PI_ACM_TELEMETRY=0|1`、`PI_ACM_TELEMETRY_DIR` 或 `createAcmExtension({ metrics })` 控制）。注意原始月文件可能包含脱敏限长后的 `<acm_view>` 视口预览（`viewText`）及错误片段，请勿直接对外分享；离线统计脚本输出的文本与 `--json` 报告严格不含对话正文，用于查看切枝效果、归档回捞率与 token 变化：
 
 ```bash
 bun scripts/telemetry-stats.ts [days=7] [telemetryDir] [--json] [--all] [--top=8]

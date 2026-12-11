@@ -740,20 +740,35 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
 
   let hint: string | undefined;
   if (truncated && next) {
-    const remainingLines = Math.max(0, allLines.length - (startIdx + sliced.length));
-    const sliceRemainingChars = Math.max(0, totalChars - (charOffset + text.length));
-    const afterSliceChars =
-      remainingLines > 0
-        ? allLines.slice(startIdx + sliced.length).join("\n").length + 1
-        : 0;
-    const totalRemainingChars = sliceRemainingChars + afterSliceChars;
+    const deliveredEnd = charOffset + text.length;
+    let undeliveredWindowLines = 0;
+    let pos = 0;
+    for (let i = 0; i < formattedLines.length; i++) {
+      if (pos >= deliveredEnd) undeliveredWindowLines++;
+      pos += formattedLines[i]!.length + 1;
+    }
+    const afterSliceStart = startIdx + sliced.length;
+    const afterSliceLineCount = Math.max(0, allLines.length - afterSliceStart);
+    const remainingLines = undeliveredWindowLines + afterSliceLineCount;
+    const sliceRemainingChars = Math.max(0, totalChars - deliveredEnd);
+    let afterSliceBodyChars = 0;
+    if (afterSliceLineCount > 0) {
+      for (let i = afterSliceStart; i < allLines.length; i++) {
+        afterSliceBodyChars += allLines[i]!.length + (params.lineNumbers ? String(i + 1).length + 2 : 0);
+      }
+      afterSliceBodyChars += afterSliceLineCount - 1;
+    }
+    const afterSliceViewChars = afterSliceLineCount > 0 ? afterSliceBodyChars + 1 : 0;
+    const totalRemainingChars = sliceRemainingChars + afterSliceViewChars;
     const slicePages = charTruncated
       ? (maxChars > 0 ? Math.ceil(sliceRemainingChars / maxChars) : 1)
       : 0;
+    const afterWindows = afterSliceLineCount > 0 ? Math.ceil(afterSliceLineCount / limit) : 0;
+    const afterReturnedChars = Math.max(0, afterSliceBodyChars - Math.max(0, afterWindows - 1));
     const linePages = lineTruncated
       ? Math.max(
-          Math.ceil(remainingLines / limit),
-          maxChars > 0 ? Math.ceil(afterSliceChars / maxChars) : 1,
+          afterWindows,
+          maxChars > 0 ? Math.ceil(afterReturnedChars / maxChars) : afterWindows,
         )
       : 0;
     const estPages = Math.max(1, slicePages + linePages);
@@ -763,6 +778,7 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
     const pageWord = estPages === 1 ? "page" : "pages";
     const nextArgs: string[] = [`offset: ${next.offset}`, `limit: ${next.limit}`];
     if ("charOffset" in next && next.charOffset !== undefined) nextArgs.push(`charOffset: ${next.charOffset}`);
+    if (params.maxChars !== undefined) nextArgs.push(`maxChars: ${params.maxChars}`);
     if (next.lineNumbers) nextArgs.push("lineNumbers: true");
     hint = `Search first with acm.search(pattern) instead of sequential paging. Remaining: ${remParts.join(", ")} (~${estPages} ${pageWord} left). Next: acm.read("${formatLine(line)}", { ${nextArgs.join(", ")} }).`;
   }

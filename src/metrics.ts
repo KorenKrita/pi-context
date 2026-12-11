@@ -216,6 +216,8 @@ export type AcmMetricEvent =
       event: "acm_query";
       tool: "acm_tree" | "acm_path" | "acm_read" | "acm_search";
       ok: boolean;
+      graftBoundaryId?: string | null;
+      targetOnActivePath?: boolean;
       errorCode?: string;
       errorMessage?: string;
       elapsedMs: number;
@@ -302,6 +304,7 @@ export type AcmMetricEvent =
       departedEntryCount?: number;
       departedUserTurns?: number;
       departedTokens?: number;
+      departedEntryIds?: string[];
     }
   | {
       event: "context_projection_anomaly";

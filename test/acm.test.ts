@@ -6462,6 +6462,22 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(dChar.hint).toContain("~1 page left");
     expect(dChar.hint).toContain("charOffset: 16000");
 
+    // A9: explicit maxChars (small non-default and 0) is preserved in the copyable Next: hint
+    const rSmallCap = await pi.tools.get("acm_read")!.execute("h-r-small", { ref: "L2", offset: 1, limit: 2, maxChars: 8, lineNumbers: true }, undefined, undefined, ctx);
+    const dSmallCap = rSmallCap.structuredContent as { truncated: boolean; hint?: string; next?: Record<string, unknown> };
+    expect(dSmallCap.truncated).toBe(true);
+    expect(dSmallCap.hint).toContain("maxChars: 8");
+    const nextMatch = /Next: acm\.read\("([^"]+)",\s*(\{[^}]+\})\)/.exec(dSmallCap.hint ?? "");
+    expect(nextMatch).not.toBeNull();
+    const parsedNextOpts = new Function(`return (${nextMatch![2]});`)() as Record<string, unknown>;
+    const rSmallNext = await pi.tools.get("acm_read")!.execute("h-r-small-2", { ref: nextMatch![1], ...parsedNextOpts }, undefined, undefined, ctx);
+    expect((rSmallNext.structuredContent as { returnedChars: number }).returnedChars).toBe(8);
+
+    const rZeroCap = await pi.tools.get("acm_read")!.execute("h-r-zero", { ref: "L2", offset: 1, limit: 1, maxChars: 0 }, undefined, undefined, ctx);
+    const dZeroCap = rZeroCap.structuredContent as { truncated: boolean; hint?: string };
+    expect(dZeroCap.truncated).toBe(true);
+    expect(dZeroCap.hint).toContain("maxChars: 0");
+
     // Untruncated read omits hint
     const rFull = await pi.tools.get("acm_read")!.execute("h-r3", { ref: "L2", offset: 1, limit: 20 }, undefined, undefined, ctx);
     const dFull = rFull.structuredContent as { truncated: boolean; hint?: string };

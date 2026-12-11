@@ -1,4 +1,11 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAcmExtension } from "../src/index.js";
+import { spawnSync } from "node:child_process";
+import { AcmMetricsWriter } from "../src/metrics.js";
 import type { AcmMetricEnvelope, AcmMetricEvent, AcmMetricRecord } from "../src/metrics.js";
 import {
   formatAcmTelemetryReport,
@@ -384,5 +391,180 @@ describe("scripts/telemetry-stats", () => {
 
     const cli2 = parseCliArgs(["all", "--dir=/other/dir"]);
     expect(cli2).toMatchObject({ all: true, dir: "/other/dir" });
+  });
+  it("end-to-end regressions (A11/A14/A19/A20/A21/A22): default dir alignment, error-code sanitization, model-switch graft attribution, hit-only archive recall, active-ancestor exclusion, and departed-ID age", async () => {
+    const { loadTelemetryEvents } = await import("../scripts/telemetry-stats.js");
+    // A11: default writer and no-dir CLI resolve the same default directory even when PI_CODING_AGENT_DIR is set
+    const isoHome = mkdtempSync(join(tmpdir(), "acm-stats-a11-"));
+    try {
+      const isoEnv: Record<string, string> = {
+        ...process.env as Record<string, string>,
+        HOME: isoHome,
+        PI_CODING_AGENT_DIR: join(isoHome, "custom-pi-profile"),
+      };
+      delete isoEnv.PI_ACM_TELEMETRY_DIR;
+      delete isoEnv.BUN_ENV;
+      delete isoEnv.NODE_ENV;
+      const writeRun = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `import { AcmMetricsWriter } from "./src/metrics.ts"; const w = new AcmMetricsWriter({ enabled: true }); w.record({ v: 1, ts: new Date().toISOString(), monoMs: 1, procId: "p-a11", acmVersion: "4.0.0", sessionId: "s-a11", sessionFile: "/tmp/s.jsonl", isPersisted: true, inT3: false, disableTelemetry: false, entriesCount: 1, leafId: "e1", leafLine: 2 }, { event: "prompt_guidance", action: "injected_section" }); await w.flush();`,
+        ],
+        { cwd: process.cwd(), env: isoEnv, encoding: "utf8" },
+      );
+      expect(writeRun.status).toBe(0);
+      const cliRun = spawnSync(process.execPath, ["scripts/telemetry-stats.ts", "7", "--json"], {
+        cwd: process.cwd(),
+        env: isoEnv,
+        encoding: "utf8",
+      });
+      expect(cliRun.status).toBe(0);
+      const parsedCli = JSON.parse(cliRun.stdout) as { window?: { totalEvents?: number; dir?: string }; error?: string };
+      expect(parsedCli.error).toBeUndefined();
+      expect(parsedCli.window?.totalEvents).toBe(1);
+    } finally {
+      rmSync(isoHome, { recursive: true, force: true });
+    }
+
+    // Drive real createAcmExtension + AcmMetricsWriter into a temp monthly JSONL directory
+    const dir = mkdtempSync(join(tmpdir(), "acm-stats-e2e-"));
+    try {
+      const recorded: AcmMetricRecord[] = [];
+      const writer = new AcmMetricsWriter({ enabled: true, dir, sink: (rec) => recorded.push(rec) });
+      const tools = new Map<string, { execute: Function }>();
+      const handlers = new Map<string, Function[]>();
+      const fakePi = {
+        registerTool: (def: { name: string; execute: Function }) => { tools.set(def.name, def); },
+        on: (ev: string, fn: Function) => {
+          const list = handlers.get(ev) ?? [];
+          list.push(fn);
+          handlers.set(ev, list);
+        },
+        events: { emit: () => {} },
+      };
+      createAcmExtension({
+        archiveHints: { enabled: false },
+        metrics: { enabled: true, dir, sink: (rec) => recorded.push(rec) },
+      })(fakePi as any);
+
+      const emit = async (ev: string, payload: unknown, ctx: unknown) => {
+        for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+      };
+
+      const sm = SessionManager.create(dir, dir);
+      const ctx = {
+        sessionManager: sm,
+        model: { provider: "p", id: "model-a", contextWindow: 128_000 },
+        getContextUsage: () => ({ contextWindow: 128_000 }),
+      };
+
+      // Build initial branch: model_change + user L3 + user L4
+      sm.appendModelChange("p", "model-a");
+      sm.appendMessage({ role: "user", content: "ALPHA_ORIGINAL_FACT", timestamp: 1 });
+      sm.appendMessage({ role: "user", content: "BETA_SECOND_TURN", timestamp: 2 });
+
+      const commitGraft = async (to: string, headline: string, payload: string, tcId: string) => {
+        const aId = sm.appendMessage({
+          role: "assistant",
+          content: [{ type: "toolCall", id: tcId, name: "acm_graft", arguments: { to, headline, payload } }],
+          timestamp: Date.now(),
+        } as any);
+        const res = await tools.get("acm_graft")!.execute(tcId, { to, headline, payload }, undefined, undefined, ctx);
+        expect(res.isError).not.toBe(true);
+        sm.appendMessage({
+          role: "toolResult",
+          toolCallId: tcId,
+          toolName: "acm_graft",
+          content: res.content,
+          isError: false,
+          timestamp: Date.now(),
+        } as any);
+        await emit("turn_end", { outcome: "completed", messageEntryId: aId, toolResults: [{ toolCallId: tcId, isError: false }] }, ctx);
+        return sm.getLeafId()!;
+      };
+
+      // Graft #1 (root): departs ALPHA_ORIGINAL_FACT (L3) & BETA_SECOND_TURN (L4)
+      const sum1Id = await commitGraft("root", "first branch", "Summary 1", "tc-g1");
+      const sum1Line = sm.getEntries().findIndex((e) => e.id === sum1Id) + 2;
+
+      // A19: switch model on the SAME branch after Graft #1, then read departed L3 -> must attribute to Graft #1 as recent (A22)
+      sm.appendModelChange("p", "model-b");
+      ctx.model = { provider: "p", id: "model-b", contextWindow: 128_000 };
+      const readAfterSwitch = await tools.get("acm_read")!.execute("tc-r1", { ref: "L3" }, undefined, undefined, ctx);
+      expect(readAfterSwitch.isError).not.toBe(true);
+
+      // A20: zero-hit archive search after Graft #2 must NOT count as recall
+      await commitGraft("root", "second branch", "Summary 2", "tc-g2");
+      const zeroSearch = await tools.get("acm_search")!.execute("tc-s0", { pattern: "NO_SUCH_TOKEN_999", scope: "archive" }, undefined, undefined, ctx);
+      expect(zeroSearch.isError).not.toBe(true);
+
+      // A22: after Graft #2, reading sum1Line (departed in Graft #2) -> recent; reading L3 (departed in Graft #1) -> earlier
+      await tools.get("acm_read")!.execute("tc-r2", { ref: `L${sum1Line}` }, undefined, undefined, ctx);
+      await tools.get("acm_read")!.execute("tc-r3", { ref: "L3" }, undefined, undefined, ctx);
+
+      // A21: graft back to L4 (other_branch_tip, whose parent is L3); reading L3 (active ancestor) must NOT count as archive re-read
+      const sum3Id = await commitGraft("L4", "return to main", "Back to L4", "tc-g3");
+      expect(sum3Id).toBeTruthy();
+      await tools.get("acm_read")!.execute("tc-r4", { ref: "L3" }, undefined, undefined, ctx);
+
+      // A14: record a failed acm_search whose errorCode holds a leaked parenthesized user token ("NBRX")
+      writer.record(
+        {
+          v: 1,
+          ts: new Date().toISOString(),
+          monoMs: 9999,
+          procId: "p-e2e",
+          acmVersion: "4.0.0",
+          sessionId: sm.getSessionId(),
+          sessionFile: sm.getSessionFile() ?? null,
+          isPersisted: true,
+          inT3: false,
+          disableTelemetry: false,
+          entriesCount: sm.getEntries().length,
+          leafId: sm.getLeafId(),
+          leafLine: sm.getEntries().length + 1,
+        },
+        {
+          event: "acm_query",
+          tool: "acm_search",
+          ok: false,
+          errorCode: "NBRX",
+          errorMessage: "Validation failed: Settlement Reconciliation (NBRX)",
+          elapsedMs: 1,
+        },
+      );
+      await writer.flush();
+      // Give the extension's internal writer a tick to flush
+      await new Promise((r) => setTimeout(r, 80));
+
+      const loaded = loadTelemetryEvents(dir, 7);
+      const summary = summarizeAcmTelemetry(loaded.events, { days: 7, dir, parseErrors: loaded.parseErrors });
+      const report = formatAcmTelemetryReport(summary);
+      const jsonOut = JSON.stringify(summary);
+
+      // A14: leaked token never appears in text or JSON; counted under OTHER_ERROR
+      expect(report).not.toContain("NBRX");
+      expect(jsonOut).not.toContain("NBRX");
+      const searchStats = summary.queries.byTool.find((t) => t.tool === "acm_search");
+      expect(searchStats?.topErrors).toEqual([["OTHER_ERROR", 1]]);
+
+      // A19 + A20 + A21 + A22:
+      // 3 committed grafts:
+      //   G1: recalled (1 exact recent read of L3 after model_change)
+      //   G2: recalled by reads (1 recent read of sum1, 1 earlier read of L3), archiveSearchHitCalls=0 (zero-hit search NOT counted as recall)
+      //   G3: NOT recalled (reading active ancestor L3 excluded)
+      expect(summary.grafts.committedCount).toBe(3);
+      expect(summary.grafts.recall.graftsWithAnyRecall).toBe(2);
+      expect(summary.grafts.recall.graftsWithArchiveSearch).toBe(0);
+      expect(summary.grafts.recall.totalArchiveSearchCalls).toBe(1);
+      expect(summary.grafts.recall.totalArchiveSearchHitCalls).toBe(0);
+      expect(summary.grafts.recall.totalExactRereadCalls).toBe(3);
+      expect(summary.grafts.recall.totalRecentRereadCalls).toBe(2);
+      expect(summary.grafts.recall.totalEarlierRereadCalls).toBe(1);
+      expect(summary.grafts.recall.totalUnknownAgeRereadCalls).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

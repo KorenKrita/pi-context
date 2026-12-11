@@ -612,11 +612,24 @@ function resolveTrailingUserAnchorMatch(
   return { matched: false, anchorParentId: curParent };
 }
 
+function resolveLatestAcmGraftId(branch: readonly SessionEntry[]): string | null {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const e = branch[i]!;
+    if (
+      e.type === "branch_summary" &&
+      (e.details as { kind?: unknown } | undefined)?.kind === "acm_graft"
+    ) {
+      return e.id;
+    }
+  }
+  return null;
+}
+
 function summarizeDepartedBranch(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
   targetId: string | null,
-): { departedEntryCount: number; departedUserTurns: number; departedTokens: number } {
+): { departedEntryCount: number; departedUserTurns: number; departedTokens: number; departedEntryIds: string[] } {
   const targetPathIds = new Set<string>();
   if (targetId) {
     for (const e of getPathToEntry(index.byId, targetId)) targetPathIds.add(e.id);
@@ -624,15 +637,17 @@ function summarizeDepartedBranch(
   let departedEntryCount = 0;
   let departedUserTurns = 0;
   let departedTokens = 0;
+  const departedEntryIds: string[] = [];
   for (const entry of activeBranch) {
     if (targetPathIds.has(entry.id)) continue;
     departedEntryCount++;
+    departedEntryIds.push(entry.id);
     if (entry.type === "message" && entry.message.role === "user") departedUserTurns++;
     if (!index.hiddenIds.has(entry.id) && isContentBearingEntry(entry)) {
       departedTokens += estimateEntryTokens(entry, index);
     }
   }
-  return { departedEntryCount, departedUserTurns, departedTokens };
+  return { departedEntryCount, departedUserTurns, departedTokens, departedEntryIds };
 }
 
 export function createAcmExtension(opts: AcmExtensionOptions = {}) {
@@ -849,6 +864,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             event: "acm_query",
             tool: "acm_tree",
             ok: true,
+            graftBoundaryId: resolveLatestAcmGraftId(activeBranch),
             elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
             branchCount: data.branchCount,
             ...(activeEntry ? { activeBranchTokens: activeEntry.tokens } : {}),
@@ -916,6 +932,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               event: "acm_query",
               tool: "acm_path",
               ok: false,
+              graftBoundaryId: resolveLatestAcmGraftId(activeBranch),
               errorCode: "PATH_ERROR",
               errorMessage: res.error ?? "Invalid acm_path request",
               elapsedMs,
@@ -941,6 +958,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             event: "acm_query",
             tool: "acm_path",
             ok: true,
+            graftBoundaryId: resolveLatestAcmGraftId(activeBranch),
             elapsedMs,
             view: res.view,
             ...(params.from !== undefined ? { from: params.from } : {}),
@@ -1002,6 +1020,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               event: "acm_query",
               tool: "acm_read",
               ok: false,
+              graftBoundaryId: resolveLatestAcmGraftId(activeBranch),
               errorCode: "READ_ERROR",
               errorMessage: res.error ?? "Invalid acm_read request",
               elapsedMs,
@@ -1028,9 +1047,15 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             event: "acm_query",
             tool: "acm_read",
             ok: true,
+            graftBoundaryId: resolveLatestAcmGraftId(activeBranch),
             elapsedMs,
             ref: res.data.ref,
-            ...(targetEntryId ? { targetEntryId } : {}),
+            ...(targetEntryId
+              ? {
+                  targetEntryId,
+                  targetOnActivePath: activeBranch.some((e) => e.id === targetEntryId),
+                }
+              : {}),
             targetRole: res.data.role,
             ...(params.offset !== undefined ? { offset: params.offset } : {}),
             ...(params.limit !== undefined ? { limit: params.limit } : {}),
@@ -1100,6 +1125,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               event: "acm_query",
               tool: "acm_search",
               ok: false,
+              graftBoundaryId: resolveLatestAcmGraftId(activeBranch),
               errorCode: "SEARCH_ERROR",
               errorMessage: res.error ?? "Invalid acm_search request",
               elapsedMs,
@@ -1131,6 +1157,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             event: "acm_query",
             tool: "acm_search",
             ok: true,
+            graftBoundaryId: resolveLatestAcmGraftId(activeBranch),
             elapsedMs,
             scope: res.scope,
             ...(params.role !== undefined ? { role: params.role } : {}),
@@ -1376,6 +1403,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             event: "acm_query",
             tool: event.toolName,
             ok: false,
+            graftBoundaryId: resolveLatestAcmGraftId(sm.getBranch()),
             errorCode: parsedCode,
             ...(errText ? { errorMessage: errText } : {}),
             elapsedMs: event.durationMs ?? 0,

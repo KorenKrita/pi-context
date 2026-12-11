@@ -8,13 +8,38 @@
  *   bun scripts/telemetry-stats.ts [days=7] [telemetryDir] [--json] [--all] [--top=8]
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AcmMetricRecord, GraftBlockStats } from "../src/metrics.js";
+import { DEFAULT_ACM_METRICS_DIR, type AcmMetricRecord, type GraftBlockStats } from "../src/metrics.js";
 
 const EVENT_FILE_RE = /^events-\d{4}-\d{2}\.jsonl$/;
 const LINE_REF_RE = /^L(\d+)$/i;
+
+const KNOWN_ERROR_CODES = new Set([
+  "PATH_ERROR",
+  "READ_ERROR",
+  "SEARCH_ERROR",
+  "ARG_VALIDATION_ERROR",
+  "INVALID_INTEGER",
+  "INVALID_PAYLOAD",
+  "EMPTY_PAYLOAD",
+  "EMPTY_BLOCK",
+  "BUDGET_EXCEEDED",
+  "NO_ACTIVE_BATCH",
+  "GRAFT_ALREADY_STAGED",
+  "TARGET_NOT_FOUND",
+  "UNSAFE_TARGET",
+  "INVALID_TARGET",
+  "HEADLINE_REQUIRED",
+  "INVALID_REGEX",
+  "TOOL_ERROR",
+  "UNKNOWN",
+]);
+
+function normalizeMetricErrorCode(code: string | undefined): string {
+  if (!code) return "UNKNOWN";
+  return KNOWN_ERROR_CODES.has(code) ? code : "OTHER_ERROR";
+}
 
 export interface CliOptions {
   days: number;
@@ -234,8 +259,7 @@ export interface AcmTelemetrySummary {
 export function defaultTelemetryDir(): string {
   const envDir = process.env.PI_ACM_TELEMETRY_DIR?.trim();
   if (envDir) return envDir;
-  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
-  return join(agentDir, "acm", "telemetry");
+  return DEFAULT_ACM_METRICS_DIR;
 }
 
 export function parseCliArgs(argv: readonly string[]): CliOptions {
@@ -594,6 +618,7 @@ export function summarizeAcmTelemetry(
       resolvedTargetLine: number | null;
       prevSummaryLine: number | null;
       hadPrevBoundary: boolean;
+      departedEntryIdSet: ReadonlySet<string> | null;
     }
 
     const committedSlots: CommittedGraftSlot[] = [];
@@ -639,6 +664,8 @@ export function summarizeAcmTelemetry(
           ? summaryLineById.get(prevBoundaryId)!
           : null;
 
+      const departedEntryIdSet = Array.isArray(ev.departedEntryIds) ? new Set(ev.departedEntryIds) : null;
+
       committedSlots.push({
         pos,
         outcome: ev,
@@ -651,6 +678,7 @@ export function summarizeAcmTelemetry(
         resolvedTargetLine,
         prevSummaryLine,
         hadPrevBoundary: Boolean(prevBoundaryId),
+        departedEntryIdSet,
       });
 
       if (summaryEntryId && summaryLine !== null) {
@@ -680,30 +708,47 @@ export function summarizeAcmTelemetry(
         const ev = list[pos]!.ev;
         if (ev.event !== "acm_query" || !ev.ok) continue;
 
-        // Primary attribution: exact boundaryId match against this graft's committedSummaryEntryId.
-        // Fallback when summaryEntryId is missing: queries before the next committed graft.
+        // Primary attribution: exact graftBoundaryId (survives model switches/edits on same branch),
+        // falling back to boundaryId for legacy records without graftBoundaryId.
         if (slot.summaryEntryId !== null) {
-          if (ev.boundaryId !== slot.summaryEntryId) continue;
+          const queryGraftBoundary = ev.graftBoundaryId !== undefined ? ev.graftBoundaryId : ev.boundaryId;
+          if (queryGraftBoundary !== slot.summaryEntryId) continue;
         } else if (pos >= nextSlotPos) {
           break;
         }
 
         if (ev.tool === "acm_search") {
           const archiveMatches = ev.archiveMatchCount ?? 0;
-          const isArchiveSearch = ev.scope === "archive" || (ev.scope === "all" && archiveMatches > 0);
-          if (isArchiveSearch) {
+          const isArchiveSearchAttempt = ev.scope === "archive" || (ev.scope === "all" && archiveMatches > 0);
+          if (isArchiveSearchAttempt) {
             archiveSearchCalls++;
             if (archiveMatches > 0) {
               archiveSearchHitCalls++;
               archiveSearchHits += archiveMatches;
+              recallQueryMs += ev.elapsedMs;
+              if (firstRecallEvent === null) firstRecallEvent = ev;
             }
-            recallQueryMs += ev.elapsedMs;
-            if (firstRecallEvent === null) firstRecallEvent = ev;
           }
         } else if (ev.tool === "acm_read") {
           const refLine = parseLineRef(ev.ref);
           if (refLine !== null) {
-            const cls = classifyLineForGraft(refLine, slot);
+            let cls: RereadClassification;
+            if (ev.targetOnActivePath === true) {
+              cls = "not_archive";
+            } else if (ev.targetOnActivePath === false) {
+              if (slot.departedEntryIdSet && ev.targetEntryId) {
+                cls = slot.departedEntryIdSet.has(ev.targetEntryId) ? "departed_recent" : "archived_earlier";
+              } else {
+                const fallback = classifyLineForGraft(refLine, slot);
+                cls = fallback === "not_archive" ? "archived_unknown" : fallback;
+              }
+            } else {
+              if (slot.departedEntryIdSet && ev.targetEntryId && slot.departedEntryIdSet.has(ev.targetEntryId)) {
+                cls = "departed_recent";
+              } else {
+                cls = classifyLineForGraft(refLine, slot);
+              }
+            }
             if (cls !== "not_archive") {
               exactRereadCalls++;
               if (cls === "departed_recent") recentRereadCalls++;
@@ -755,11 +800,11 @@ export function summarizeAcmTelemetry(
       const commitMs = slot.attempt ? elapsedBetween(slot.attempt, slot.outcome) : null;
       const firstRecallAfterMs = firstRecallEvent ? elapsedBetween(slot.outcome, firstRecallEvent) : null;
 
-      const hadArchiveSearch = archiveSearchCalls > 0;
+      const hadArchiveSearch = archiveSearchHitCalls > 0;
       const hadExactReread = exactRereadCalls > 0;
       const hadRecentReread = recentRereadCalls > 0;
       const hadAnyRecall = hadArchiveSearch || hadExactReread;
-      const hadAnyArchiveTouch = hadAnyRecall || archivePathCalls > 0;
+      const hadAnyArchiveTouch = hadAnyRecall || archiveSearchCalls > 0 || archivePathCalls > 0;
 
       graftRecords.push({
         sessionId: sid,
@@ -840,7 +885,7 @@ export function summarizeAcmTelemetry(
       const okCount = subset.filter((q) => q.ok).length;
       const errCodes = subset
         .filter((q) => !q.ok)
-        .map((q) => q.errorCode || "UNKNOWN");
+        .map((q) => normalizeMetricErrorCode(q.errorCode));
       return {
         tool,
         total: subset.length,
@@ -918,7 +963,9 @@ export function summarizeAcmTelemetry(
       attemptsTotal: graftAttempts.length,
       attemptsByStage: topCounts(graftAttempts.map((a) => a.stage)),
       attemptErrors: topCounts(
-        graftAttempts.filter((a) => !a.ok).map((a) => `${a.stage}:${a.errorCode ?? "UNKNOWN"}`),
+        graftAttempts
+          .filter((a) => !a.ok)
+          .map((a) => `${a.stage}:${normalizeMetricErrorCode(a.errorCode)}`),
       ),
       outcomesTotal: graftOutcomes.length,
       outcomesByOutcome: topCounts(graftOutcomes.map((o) => o.outcome)),
@@ -1096,6 +1143,12 @@ function fmtMs(ms: number | null): string {
   return `${ms.toFixed(ms < 10 ? 2 : 1)}ms`;
 }
 
+function fmtSignedChangePct(reductionRatio: number): string {
+  return reductionRatio >= 0
+    ? `-${fmtPct(reductionRatio)}`
+    : `+${fmtPct(Math.abs(reductionRatio))}`;
+}
+
 function fmtPairs(pairs: readonly [string, number][]): string {
   if (pairs.length === 0) return "(none)";
   return pairs.map(([k, v]) => `${k}=${v}`).join(", ");
@@ -1107,7 +1160,7 @@ function formatBucketSection(title: string, buckets: readonly GraftBucketStats[]
   for (const b of buckets) {
     const vol =
       b.avgPreTokens !== null && b.avgPostTokens !== null
-        ? `${fmtTok(b.avgPreTokens)}->${fmtTok(b.avgPostTokens)}${b.avgReductionRatio !== null ? ` (-${fmtPct(b.avgReductionRatio)})` : ""}`
+        ? `${fmtTok(b.avgPreTokens)}->${fmtTok(b.avgPostTokens)}${b.avgReductionRatio !== null ? ` (${fmtSignedChangePct(b.avgReductionRatio)})` : ""}`
         : "-";
     lines.push(
       `      - ${b.key}: n=${b.grafts} | recall=${b.recallGrafts}/${b.grafts} (${fmtPct(b.recallRate)}) | exactRead=${b.exactRereadGrafts}/${b.grafts} (${fmtPct(b.exactRereadRate)}, recent=${b.recentRereadGrafts}, avgCalls=${b.avgExactRereads.toFixed(1)}) | vol=${vol} | payload=${fmtTok(b.avgPayloadTokens)}`,
@@ -1158,26 +1211,32 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
       `    Recall volume: exactReads=${r.totalExactRereadCalls} (recent=${r.totalRecentRereadCalls}, earlier=${r.totalEarlierRereadCalls}${r.totalUnknownAgeRereadCalls ? `, unknownAge=${r.totalUnknownAgeRereadCalls}` : ""}, uniqueRefs=${r.totalUniqueRereadRefs}, chars=${r.totalRereadChars})` +
         ` | archiveSearches=${r.totalArchiveSearchCalls} (hits=${r.totalArchiveSearchHitCalls}/${r.totalArchiveSearchCalls}, matches=${r.totalArchiveSearchHits}) | archivePaths=${r.totalArchivePathCalls}`,
     );
+    const recallTimingParts: string[] = [];
     if (r.exactRereadsPerRecalledGraft) {
       const er = r.exactRereadsPerRecalledGraft;
-      out.push(
-        `    Exact re-reads per recalled graft: avg=${er.avg.toFixed(1)}, p50=${er.p50}, max=${er.max}` +
-          (r.firstRecallAfterMs
-            ? ` | time-to-first-recall: min=${fmtMs(r.firstRecallAfterMs.min)}, p50=${fmtMs(r.firstRecallAfterMs.p50)}, max=${fmtMs(r.firstRecallAfterMs.max)}`
-            : "") +
-          (r.recallQueryMsPerRecalledGraft
-            ? ` | recall query ms: p50=${fmtMs(r.recallQueryMsPerRecalledGraft.p50)}, sum=${fmtMs(r.recallQueryMsPerRecalledGraft.sum)}`
-            : ""),
+      recallTimingParts.push(`Exact re-reads per recalled graft: avg=${er.avg.toFixed(1)}, p50=${er.p50}, max=${er.max}`);
+    }
+    if (r.firstRecallAfterMs) {
+      recallTimingParts.push(
+        `time-to-first-recall: min=${fmtMs(r.firstRecallAfterMs.min)}, p50=${fmtMs(r.firstRecallAfterMs.p50)}, max=${fmtMs(r.firstRecallAfterMs.max)}`,
       );
+    }
+    if (r.recallQueryMsPerRecalledGraft) {
+      recallTimingParts.push(
+        `recall query ms: p50=${fmtMs(r.recallQueryMsPerRecalledGraft.p50)}, sum=${fmtMs(r.recallQueryMsPerRecalledGraft.sum)}`,
+      );
+    }
+    if (recallTimingParts.length > 0) {
+      out.push(`    ${recallTimingParts.join(" | ")}`);
     }
     if (v.preTokens && v.estimatedResultTokens && v.estimatedSavings && v.estimatedReductionRatio) {
       out.push(
-        `    Volume delta (estimated): pre avg=${fmtTok(v.preTokens.avg)} (p50=${fmtTok(v.preTokens.p50)}) -> post avg=${fmtTok(v.estimatedResultTokens.avg)} | saved avg=${fmtTok(v.estimatedSavings.avg)} (-${fmtPct(v.estimatedReductionRatio.avg)}, p50=-${fmtPct(v.estimatedReductionRatio.p50)})`,
+        `    Volume delta (estimated): pre avg=${fmtTok(v.preTokens.avg)} (p50=${fmtTok(v.preTokens.p50)}) -> post avg=${fmtTok(v.estimatedResultTokens.avg)} | saved avg=${fmtTok(v.estimatedSavings.avg)} (${fmtSignedChangePct(v.estimatedReductionRatio.avg)}, p50=${fmtSignedChangePct(v.estimatedReductionRatio.p50)})`,
       );
     }
     if (v.actualPostTokens && v.actualSavings && v.actualReductionRatio) {
       out.push(
-        `    Volume delta (actual n=${v.actualPostTokens.count}): post avg=${fmtTok(v.actualPostTokens.avg)} (p50=${fmtTok(v.actualPostTokens.p50)}) | saved avg=${fmtTok(v.actualSavings.avg)} (-${fmtPct(v.actualReductionRatio.avg)}, p50=-${fmtPct(v.actualReductionRatio.p50)})`,
+        `    Volume delta (actual n=${v.actualPostTokens.count}): post avg=${fmtTok(v.actualPostTokens.avg)} (p50=${fmtTok(v.actualPostTokens.p50)}) | saved avg=${fmtTok(v.actualSavings.avg)} (${fmtSignedChangePct(v.actualReductionRatio.avg)}, p50=${fmtSignedChangePct(v.actualReductionRatio.p50)})`,
       );
     }
     if (v.departedTokens || v.payloadTokens || v.commitMs) {
@@ -1207,7 +1266,7 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
         const postTag = item.actualPostTokens !== null ? "act" : "est";
         const red = item.actualReductionRatio ?? item.estimatedReductionRatio;
         out.push(
-          `      - [${item.ts}] sess=${sid} ${item.targetKind}(${item.resolvedTarget ?? "-"}) ${fmtTok(item.preTokens)}->${fmtTok(postTok)}(${postTag}${red !== null ? `,-${fmtPct(red)}` : ""}) payload=${fmtTok(item.payloadTokens)}[${item.payloadPattern}] commit=${fmtMs(item.commitMs)}` +
+          `      - [${item.ts}] sess=${sid} ${item.targetKind}(${item.resolvedTarget ?? "-"}) ${fmtTok(item.preTokens)}->${fmtTok(postTok)}(${postTag}${red !== null ? `,${fmtSignedChangePct(red)}` : ""}) payload=${fmtTok(item.payloadTokens)}[${item.payloadPattern}] commit=${fmtMs(item.commitMs)}` +
             ` | read=${item.exactRereadCalls}(recent=${item.recentRereadCalls},earlier=${item.earlierRereadCalls},uniq=${item.uniqueRereadRefs},chars=${item.rereadChars}) search=${item.archiveSearchCalls}(hits=${item.archiveSearchHitCalls}) path=${item.archivePathCalls} firstAfter=${fmtMs(item.firstRecallAfterMs)}`,
         );
       }

@@ -147,7 +147,7 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 ## Archive Hints & Out-of-Band Telemetry
 
 - **L1 Archive Terrain Reminders (`archiveHints`)**: When archived branches exist and a classifier model is registered in Pi's model registry, `pi-context` surfaces relevant archived branch coordinates inside `<acm_view>` (enabled by default; configure `enabled`, `provider`, `model`, `threshold`, `timeoutMs`, `maxHints`, and `maxCandidates` via `createAcmExtension({ archiveHints })`).
-- **Out-of-Band JSONL Telemetry & Offline Stats (`metrics`)**: Persisted sessions emit content-free metric events to `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl` by default (configurable via `PI_ACM_TELEMETRY=0|1`, `PI_ACM_TELEMETRY_DIR`, or `createAcmExtension({ metrics })`). Inspect graft effectiveness, archive recall rates, and token deltas offline with:
+- **Out-of-Band JSONL Telemetry & Offline Stats (`metrics`)**: Persisted sessions write metric events to `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl` by default (configurable via `PI_ACM_TELEMETRY=0|1`, `PI_ACM_TELEMETRY_DIR`, or `createAcmExtension({ metrics })`). Raw monthly JSONL files may retain redacted, length-capped `<acm_view>` previews (`viewText`) and error snippets, so do not share raw files directly; the offline stats CLI produces strictly content-free text and `--json` reports to inspect graft effectiveness, archive recall rates, and token deltas:
 
 ```bash
 bun scripts/telemetry-stats.ts [days=7] [telemetryDir] [--json] [--all] [--top=8]
