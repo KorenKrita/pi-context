@@ -11,7 +11,8 @@
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "verify": "bun test && bun run typecheck"
+    "verify": "bun test && bun run typecheck",
+    "telemetry:stats": "bun scripts/telemetry-stats.ts"
   },
   "keywords": [
     "pi-agent",
