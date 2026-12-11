@@ -188,6 +188,7 @@ export const ReadOutputSchema = Type.Object({
       lineNumbers: Type.Optional(Type.Boolean()),
     }),
   ),
+  hint: Type.Optional(Type.String()),
   imageCount: Type.Integer(),
   effects: Type.Optional(Type.Any()),
   pages: Type.Optional(Type.Array(Type.String())),
@@ -737,6 +738,35 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
       ? { offset: offset + sliced.length, limit, ...lnOpt }
       : undefined;
 
+  let hint: string | undefined;
+  if (truncated && next) {
+    const remainingLines = Math.max(0, allLines.length - (startIdx + sliced.length));
+    const sliceRemainingChars = Math.max(0, totalChars - (charOffset + text.length));
+    const afterSliceChars =
+      remainingLines > 0
+        ? allLines.slice(startIdx + sliced.length).join("\n").length + 1
+        : 0;
+    const totalRemainingChars = sliceRemainingChars + afterSliceChars;
+    const slicePages = charTruncated
+      ? (maxChars > 0 ? Math.ceil(sliceRemainingChars / maxChars) : 1)
+      : 0;
+    const linePages = lineTruncated
+      ? Math.max(
+          Math.ceil(remainingLines / limit),
+          maxChars > 0 ? Math.ceil(afterSliceChars / maxChars) : 1,
+        )
+      : 0;
+    const estPages = Math.max(1, slicePages + linePages);
+    const remParts: string[] = [];
+    if (remainingLines > 0) remParts.push(`${remainingLines} ${remainingLines === 1 ? "line" : "lines"}`);
+    remParts.push(`${totalRemainingChars} chars`);
+    const pageWord = estPages === 1 ? "page" : "pages";
+    const nextArgs: string[] = [`offset: ${next.offset}`, `limit: ${next.limit}`];
+    if ("charOffset" in next && next.charOffset !== undefined) nextArgs.push(`charOffset: ${next.charOffset}`);
+    if (next.lineNumbers) nextArgs.push("lineNumbers: true");
+    hint = `Search first with acm.search(pattern) instead of sequential paging. Remaining: ${remParts.join(", ")} (~${estPages} ${pageWord} left). Next: acm.read("${formatLine(line)}", { ${nextArgs.join(", ")} }).`;
+  }
+
   const images = offset === 1 && charOffset === 0 ? extractNodeImages(entry, index.replacements) : [];
   const effects = extractNodeEffects(entry);
   const pages = extractNodePageIds(entry);
@@ -753,6 +783,7 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
       returnedChars: text.length,
       truncated,
       ...(next ? { next } : {}),
+      ...(hint ? { hint } : {}),
       imageCount: images.length,
       ...(effects ? { effects } : {}),
       ...(pages.length > 0 ? { pages: pages.map((p) => `@${p}`) } : {}),

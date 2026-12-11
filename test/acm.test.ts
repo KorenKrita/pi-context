@@ -6431,4 +6431,41 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(res17).toBeDefined();
     expect(JSON.stringify(res17.messages[0])).toContain("archived branches:");
   });
+  test("51. acm_read truncated hint puts acm.search first with remaining lines/chars/pages and omits hint when untruncated", async () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const pi = createHarness();
+    const ctx = { sessionManager: sm };
+
+    const multiLines = Array.from({ length: 12 }, (_, i) => `row-${i + 1}-${"a".repeat(20)}`).join("\n");
+    sm.appendMessage({ role: "user", content: multiLines, timestamp: 1 }); // L2
+    const hugeLine = "Z".repeat(25_000);
+    sm.appendMessage({ role: "user", content: hugeLine, timestamp: 2 }); // L3
+
+    // Line-truncated read: hint puts acm.search before acm.read and reports remaining lines, chars, and pages
+    const rLine = await pi.tools.get("acm_read")!.execute("h-r1", { ref: "L2", offset: 1, limit: 4 }, undefined, undefined, ctx);
+    const dLine = rLine.structuredContent as { truncated: boolean; hint?: string; next?: Record<string, unknown> };
+    expect(dLine.truncated).toBe(true);
+    expect(dLine.next).toEqual({ offset: 5, limit: 4 });
+    expect(typeof dLine.hint).toBe("string");
+    expect(dLine.hint!.indexOf("acm.search")).toBeGreaterThanOrEqual(0);
+    expect(dLine.hint!.indexOf("acm.search")).toBeLessThan(dLine.hint!.indexOf("acm.read"));
+    expect(dLine.hint).toContain("8 lines");
+    expect(dLine.hint).toContain("~2 pages left");
+
+    // Char-truncated single-line read: reports remaining chars, ~1 page left, and charOffset continuation
+    const rChar = await pi.tools.get("acm_read")!.execute("h-r2", { ref: "L3" }, undefined, undefined, ctx);
+    const dChar = rChar.structuredContent as { truncated: boolean; hint?: string; returnedChars: number };
+    expect(dChar.truncated).toBe(true);
+    expect(dChar.returnedChars).toBe(16_000);
+    expect(dChar.hint).toContain("acm.search");
+    expect(dChar.hint).toContain("9000 chars");
+    expect(dChar.hint).toContain("~1 page left");
+    expect(dChar.hint).toContain("charOffset: 16000");
+
+    // Untruncated read omits hint
+    const rFull = await pi.tools.get("acm_read")!.execute("h-r3", { ref: "L2", offset: 1, limit: 20 }, undefined, undefined, ctx);
+    const dFull = rFull.structuredContent as { truncated: boolean; hint?: string };
+    expect(dFull.truncated).toBe(false);
+    expect(dFull.hint).toBeUndefined();
+  });
 });
