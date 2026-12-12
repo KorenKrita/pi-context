@@ -27,9 +27,12 @@ import {
   type PreparedGraft,
 } from "./graft.js";
 import {
+  clipFlex,
   DEFAULT_ARCHIVE_HINTS_CONFIG,
   estimateJevRequestTokens,
   isSyntheticUserPrompt,
+  MAX_ESTIMATED_JEV_TOKENS,
+  MAX_STATE_CHARS,
 } from "./archive-hints.js";
 import {
   isExcludedBashExecution,
@@ -160,8 +163,34 @@ interface PersistedAmbientPayload {
   departedBranches: DepartedBranchIndexEntry[];
 }
 
-const MAX_JEV_TOKENS = 27_000;
 const MAX_PERSISTED_TURN_TAGS = 256;
+
+// Adaptive descending budget ladders (near-full -> generous -> compact -> minimal).
+// Each call site selects the first tier whose outbound payload fits within
+// MAX_ESTIMATED_JEV_TOKENS (27,000) and MAX_STATE_CHARS (72,000).
+const TURN_TAG_TIERS = [
+  { prevUser: 2_000, user: 10_000, reply: 16_000, openItem: 800 },
+  { prevUser: 1_200, user: 6_000, reply: 12_000, openItem: 500 },
+  { prevUser: 400, user: 1_200, reply: 3_000, openItem: 240 },
+  { prevUser: 200, user: 600, reply: 1_200, openItem: 120 },
+] as const;
+
+const PREFLIGHT_TIERS = [
+  { synth: 12_000, carriedMax: 12, carriedChars: 2_000, dropMax: 10, dropUser: 2_000, dropReply: 6_000, dropNext: 600, anchorPreview: 400 },
+  { synth: 8_000, carriedMax: 8, carriedChars: 1_200, dropMax: 8, dropUser: 1_200, dropReply: 3_000, dropNext: 400, anchorPreview: 300 },
+  { synth: 4_000, carriedMax: 6, carriedChars: 400, dropMax: 6, dropUser: 500, dropReply: 1_200, dropNext: 200, anchorPreview: 160 },
+  { synth: 2_000, carriedMax: 4, carriedChars: 200, dropMax: 6, dropUser: 240, dropReply: 500, dropNext: 120, anchorPreview: 100 },
+] as const;
+
+const DEPARTED_BRANCH_TIERS = [
+  { headline: 400, userAsksMax: 8, userAskChars: 1_500, conclusion: 14_000, errorsMax: 5, errorChars: 500, carriedSummary: 8_000, carriedRefsMax: 10, carriedRefChars: 1_000 },
+  { headline: 300, userAsksMax: 5, userAskChars: 1_000, conclusion: 8_000, errorsMax: 5, errorChars: 400, carriedSummary: 4_000, carriedRefsMax: 8, carriedRefChars: 600 },
+  { headline: 160, userAsksMax: 3, userAskChars: 240, conclusion: 1_800, errorsMax: 3, errorChars: 160, carriedSummary: 400, carriedRefsMax: 6, carriedRefChars: 240 },
+  { headline: 120, userAsksMax: 2, userAskChars: 160, conclusion: 800, errorsMax: 2, errorChars: 120, carriedSummary: 240, carriedRefsMax: 4, carriedRefChars: 160 },
+] as const;
+
+const MAX_PREFLIGHT_CARRIED = PREFLIGHT_TIERS[0].carriedMax;
+const MAX_DEPARTED_CARRIED = DEPARTED_BRANCH_TIERS[0].carriedRefsMax;
 const MAX_PERSISTED_DEPARTED = 128;
 const SIDECAR_DEBOUNCE_MS = 250;
 
@@ -188,10 +217,13 @@ function clipText(raw: string, maxChars: number): string {
 
 
 
-function clipHeadTail(raw: string, headChars: number, tailChars: number): string {
-  const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
-  if (cleaned.length <= headChars + tailChars + 5) return cleaned;
-  return `${cleaned.slice(0, headChars)} … ${cleaned.slice(-tailChars)}`;
+function fitsJevBudget(
+  state: JsonObject,
+  questions: Record<string, ClassifierQuestion>,
+): { estTokens: number; fits: boolean } {
+  const estTokens = estimateJevRequestTokens(state, questions);
+  const fits = estTokens <= MAX_ESTIMATED_JEV_TOKENS && JSON.stringify(state).length <= MAX_STATE_CHARS;
+  return { estTokens, fits };
 }
 
 function isInTurnAcmCustomMessage(e: SessionEntry): boolean {
@@ -1357,21 +1389,10 @@ export class AmbientJevCoordinator {
         return;
       }
 
-      const openItemsMap: JsonObject = {};
       const openItemByKey = new Map<string, OpenLedgerItem>();
       for (const item of priorOpenItems) {
-        const key = `${item.ref}_${item.kind}`;
-        openItemsMap[key] = clipText(item.preview, 240);
-        openItemByKey.set(key, item);
+        openItemByKey.set(`${item.ref}_${item.kind}`, item);
       }
-
-      const state: JsonObject = {
-        ...(turn.prevUserAsk ? { prev_user_ask: clipText(turn.prevUserAsk, 400) } : {}),
-        turn_user_ask: clipText(turn.userAsk, 1200),
-        turn_assistant_reply: clipHeadTail(turn.assistantReply, 1500, 1500),
-        turn_effects: turn.effectsSummary,
-        ...(priorOpenItems.length > 0 ? { open_items: openItemsMap } : {}),
-      };
 
       const questions: Record<string, ClassifierQuestion> = {
         ...(turn.prevUserAsk
@@ -1436,8 +1457,28 @@ export class AmbientJevCoordinator {
         };
       }
 
-      const estTokens = estimateJevRequestTokens(state, questions);
-      if (estTokens > MAX_JEV_TOKENS) {
+      let state: JsonObject = {};
+      let estTokens = Number.POSITIVE_INFINITY;
+      let fits = false;
+      for (const tier of TURN_TAG_TIERS) {
+        const openItemsMap: JsonObject = {};
+        for (const [key, item] of openItemByKey.entries()) {
+          openItemsMap[key] = clipText(item.preview, tier.openItem);
+        }
+        const candidateState: JsonObject = {
+          ...(turn.prevUserAsk ? { prev_user_ask: clipFlex(turn.prevUserAsk, tier.prevUser) } : {}),
+          turn_user_ask: clipFlex(turn.userAsk, tier.user),
+          turn_assistant_reply: clipFlex(turn.assistantReply, tier.reply),
+          turn_effects: turn.effectsSummary,
+          ...(priorOpenItems.length > 0 ? { open_items: openItemsMap } : {}),
+        };
+        const m = fitsJevBudget(candidateState, questions);
+        state = candidateState;
+        estTokens = m.estTokens;
+        fits = m.fits;
+        if (fits) break;
+      }
+      if (!fits) {
         emit({ outcome: "error", estJevTokens: estTokens, errorMessage: "turn_tag_exceeded_token_budget" });
         return;
       }
@@ -1657,38 +1698,32 @@ export class AmbientJevCoordinator {
     const targetRawPath = params.prepared.targetId ? getPathToEntry(params.index.byId, params.prepared.targetId) : [];
     const targetIndex = createBranchIndexView(params.index, targetRawPath);
     const synthParts: string[] = [];
-    const carriedVerbatim: JsonObject = {};
-    let carriedCount = 0;
+    const carriedRaw: Array<{ ref: string; text: string }> = [];
     for (const blk of params.prepared.blocks) {
       if (blk.kind === "synthesis") {
         synthParts.push(blk.text);
-      } else if (blk.kind === "verbatim" && carriedCount < 6) {
+      } else if (blk.kind === "verbatim" && carriedRaw.length < MAX_PREFLIGHT_CARRIED) {
         const lineStr = resolveDurableRefLine(blk.ref, targetIndex);
         const entry = lineStr ? targetIndex.byId.get(blk.ref.entryId) : undefined;
         if (lineStr && entry && !targetIndex.hiddenIds.has(entry.id)) {
-          carriedVerbatim[lineStr] = clipText(extractNodeText(entry, targetIndex.replacements), 300);
-          carriedCount++;
+          carriedRaw.push({ ref: lineStr, text: extractNodeText(entry, targetIndex.replacements) });
         }
-      } else if (blk.kind === "verbatim_range" && carriedCount < 6) {
+      } else if (blk.kind === "verbatim_range" && carriedRaw.length < MAX_PREFLIGHT_CARRIED) {
         for (const r of blk.refs) {
-          if (carriedCount >= 6) break;
+          if (carriedRaw.length >= MAX_PREFLIGHT_CARRIED) break;
           const lineStr = resolveDurableRefLine(r, targetIndex);
           const entry = lineStr ? targetIndex.byId.get(r.entryId) : undefined;
           if (lineStr && entry && !targetIndex.hiddenIds.has(entry.id) && entryRole(entry) === "user") {
-            carriedVerbatim[lineStr] = clipText(extractNodeText(entry, targetIndex.replacements), 300);
-            carriedCount++;
+            carriedRaw.push({ ref: lineStr, text: extractNodeText(entry, targetIndex.replacements) });
           }
         }
       }
     }
+    const rawSynthesis = synthParts.join("\n\n") || "(no synthesis text)";
 
-    // Prioritize known-open obligations first within the 6-item preflight sample so recent untagged turns never evict them.
+    // Prioritize known-open obligations first within each tier's sample cap so recent untagged turns never evict them.
     const knownOpenDropped = candidateDropped.filter((d) => activeOpenIds.has(d.entryId));
     const untaggedDropped = candidateDropped.filter((d) => !activeOpenIds.has(d.entryId));
-    const pickedKnown = knownOpenDropped.slice(-6);
-    const remainingSlots = Math.max(0, 6 - pickedKnown.length);
-    const pickedUntagged = remainingSlots > 0 ? untaggedDropped.slice(-remainingSlots) : [];
-    const droppedSample = [...pickedKnown, ...pickedUntagged].sort((a, b) => a.line - b.line);
     const effectiveBranch = sliceEffectiveBranch(params.activeBranch);
     const timelineUsersByLine = new Map<number, { ref: string; line: number; text: string }>();
     const addTimelineUser = (entry: SessionEntry) => {
@@ -1713,87 +1748,126 @@ export class AmbientJevCoordinator {
         }
       }
     }
-    for (const d of droppedSample) {
+    for (const d of candidateDropped) {
       addTimelineUser(d.entry);
     }
     const timelineUsers = [...timelineUsersByLine.values()].sort((a, b) => a.line - b.line);
-
-    const droppedMap: JsonObject = {};
-    for (const d of droppedSample) {
-      const userText = extractNodeText(d.entry, params.index.replacements);
-      const replyText = extractDroppedTurnReply(d.entryId, effectiveBranch, params.index);
-      const nextUser = timelineUsers.find((u) => u.line > d.line);
-      droppedMap[d.ref] = {
-        user: clipText(userText, 360),
-        assistant_reply_end: replyText ? clipHeadTail(replyText, 400, 600) : "(no assistant reply yet)",
-        ...(nextUser ? { next_user_turn: `${nextUser.ref}: ${clipText(nextUser.text, 180)}` } : {}),
+    type DroppedTurnData = {
+      userText: string;
+      replyText: string;
+      nextUser: { ref: string; line: number; text: string } | undefined;
+    };
+    const droppedTextCache = new Map<string, DroppedTurnData>();
+    const getDroppedData = (d: (typeof candidateDropped)[number]): DroppedTurnData => {
+      const existing = droppedTextCache.get(d.entryId);
+      if (existing) return existing;
+      const computed: DroppedTurnData = {
+        userText: extractNodeText(d.entry, params.index.replacements),
+        replyText: extractDroppedTurnReply(d.entryId, effectiveBranch, params.index),
+        nextUser: timelineUsers.find((u) => u.line > d.line),
       };
-    }
-
-    const anchorsMap: JsonObject = {};
-    if (checkSameThread) {
-      for (const a of params.eligibleAnchors.slice(0, 3)) {
-        const prevPart = a.preview ? `; topic: ${clipText(a.preview, 120)}` : "";
-        const cachePart = a.prefixCached ? "prefix cached" : "prefix changed";
-        anchorsMap[a.ref] = `keeps through ${a.ref} (~${Math.round(a.targetTokens / 1000)}k tok, ${cachePart}; ${a.reason}${prevPart})`;
-      }
-    }
-
-    const state: JsonObject = {
-      graft_target: params.prepared.targetDisplay,
-      graft_synthesis: clipText(synthParts.join("\n\n") || "(no synthesis text)", 2500),
-      ...(Object.keys(carriedVerbatim).length > 0 ? { carried_verbatim_refs: carriedVerbatim } : {}),
-      ...(droppedSample.length > 0 ? { dropped_user_turns: droppedMap } : {}),
-      ...(checkSameThread ? { safe_anchors: anchorsMap } : {}),
+      droppedTextCache.set(d.entryId, computed);
+      return computed;
     };
 
-    const questions: Record<string, ClassifierQuestion> = {};
-    if (droppedSample.length > 0) {
-      questions.dropped_has_open_obligation = {
-        type: "bool",
-        instructions:
-          "Does `dropped_user_turns` contain an unfinished request, deferred topic, or active standing rule that still applies?",
-        criteria: {
-          true: "At least one entry in `dropped_user_turns` asks for unfinished work, explicitly defers a topic for later, or states an active rule",
-          false: "Every entry in `dropped_user_turns` is already completed, superseded, or purely conversational acknowledgement",
-        },
-      };
-      questions.payload_covers_dropped = {
-        type: "bool",
-        instructions:
-          "Do `graft_synthesis` and `carried_verbatim_refs` preserve (or explicitly mark resolved/closed) every open obligation from `dropped_user_turns`?",
-        criteria: {
-          true: "Every open ask, deferred topic, and active rule in `dropped_user_turns` is explicitly stated in `graft_synthesis`, quoted in `carried_verbatim_refs`, or explicitly noted as completed/closed",
-          false: "At least one open ask, deferred topic, or active rule in `dropped_user_turns` is omitted from `graft_synthesis` and `carried_verbatim_refs`",
-        },
-      };
-      if (droppedSample.length > 1) {
-        for (const d of droppedSample) {
-          questions[`missed_${d.ref}`] = {
-            type: "bool",
-            instructions: `Does \`dropped_user_turns.${d.ref}\` contain an active open request, deferred topic, or standing rule that is omitted from \`graft_synthesis\` and \`carried_verbatim_refs\`?`,
-            criteria: {
-              true: `\`dropped_user_turns.${d.ref}\` has an open request, deferred topic, or active rule that is NOT preserved or closed in \`graft_synthesis\` or \`carried_verbatim_refs\``,
-              false: `\`dropped_user_turns.${d.ref}\` has no active open obligation, OR its obligation is explicitly preserved or marked closed in \`graft_synthesis\` or \`carried_verbatim_refs\``,
-            },
-          };
+    let droppedSample: typeof candidateDropped = [];
+    let state: JsonObject = {};
+    let questions: Record<string, ClassifierQuestion> = {};
+    let estTokens = Number.POSITIVE_INFINITY;
+    let fits = false;
+
+    for (const tier of PREFLIGHT_TIERS) {
+      const carriedVerbatim: JsonObject = {};
+      for (const item of carriedRaw.slice(0, tier.carriedMax)) {
+        carriedVerbatim[item.ref] = clipFlex(item.text, tier.carriedChars);
+      }
+      const pickedKnown = knownOpenDropped.slice(-tier.dropMax);
+      const remainingSlots = Math.max(0, tier.dropMax - pickedKnown.length);
+      const pickedUntagged = remainingSlots > 0 ? untaggedDropped.slice(-remainingSlots) : [];
+      const tierDroppedSample = [...pickedKnown, ...pickedUntagged].sort((a, b) => a.line - b.line);
+
+      const droppedMap: JsonObject = {};
+      for (const d of tierDroppedSample) {
+        const data = getDroppedData(d);
+        droppedMap[d.ref] = {
+          user: clipFlex(data.userText, tier.dropUser),
+          assistant_reply_end: data.replyText ? clipFlex(data.replyText, tier.dropReply) : "(no assistant reply yet)",
+          ...(data.nextUser ? { next_user_turn: `${data.nextUser.ref}: ${clipText(data.nextUser.text, tier.dropNext)}` } : {}),
+        };
+      }
+
+      const anchorsMap: JsonObject = {};
+      if (checkSameThread) {
+        for (const a of params.eligibleAnchors.slice(0, 3)) {
+          const prevPart = a.preview ? `; topic: ${clipText(a.preview, tier.anchorPreview)}` : "";
+          const cachePart = a.prefixCached ? "prefix cached" : "prefix changed";
+          anchorsMap[a.ref] = `keeps through ${a.ref} (~${Math.round(a.targetTokens / 1000)}k tok, ${cachePart}; ${a.reason}${prevPart})`;
         }
       }
-    }
-    if (checkSameThread) {
-      questions.continues_anchor_thread = {
-        type: "bool",
-        instructions:
-          "Does the upcoming work carried in `graft_synthesis` and `carried_verbatim_refs` continue the same project, task, or discussion thread as `safe_anchors`?",
-        criteria: {
-          true: "The carried work continues, follows up on, reviews, or builds directly on the ongoing task or discussion in `safe_anchors`",
-          false: "The carried work switches to an unrelated new topic or task where the ancestry in `safe_anchors` is no longer relevant",
-        },
+
+      const tierState: JsonObject = {
+        graft_target: params.prepared.targetDisplay,
+        graft_synthesis: clipFlex(rawSynthesis, tier.synth),
+        ...(Object.keys(carriedVerbatim).length > 0 ? { carried_verbatim_refs: carriedVerbatim } : {}),
+        ...(tierDroppedSample.length > 0 ? { dropped_user_turns: droppedMap } : {}),
+        ...(checkSameThread ? { safe_anchors: anchorsMap } : {}),
       };
+
+      const tierQuestions: Record<string, ClassifierQuestion> = {};
+      if (tierDroppedSample.length > 0) {
+        tierQuestions.dropped_has_open_obligation = {
+          type: "bool",
+          instructions:
+            "Does `dropped_user_turns` contain an unfinished request, deferred topic, or active standing rule that still applies?",
+          criteria: {
+            true: "At least one entry in `dropped_user_turns` asks for unfinished work, explicitly defers a topic for later, or states an active rule",
+            false: "Every entry in `dropped_user_turns` is already completed, superseded, or purely conversational acknowledgement",
+          },
+        };
+        tierQuestions.payload_covers_dropped = {
+          type: "bool",
+          instructions:
+            "Do `graft_synthesis` and `carried_verbatim_refs` preserve (or explicitly mark resolved/closed) every open obligation from `dropped_user_turns`?",
+          criteria: {
+            true: "Every open ask, deferred topic, and active rule in `dropped_user_turns` is explicitly stated in `graft_synthesis`, quoted in `carried_verbatim_refs`, or explicitly noted as completed/closed",
+            false: "At least one open ask, deferred topic, or active rule in `dropped_user_turns` is omitted from `graft_synthesis` and `carried_verbatim_refs`",
+          },
+        };
+        if (tierDroppedSample.length > 1) {
+          for (const d of tierDroppedSample) {
+            tierQuestions[`missed_${d.ref}`] = {
+              type: "bool",
+              instructions: `Does \`dropped_user_turns.${d.ref}\` contain an active open request, deferred topic, or standing rule that is omitted from \`graft_synthesis\` and \`carried_verbatim_refs\`?`,
+              criteria: {
+                true: `\`dropped_user_turns.${d.ref}\` has an open request, deferred topic, or active rule that is NOT preserved or closed in \`graft_synthesis\` or \`carried_verbatim_refs\``,
+                false: `\`dropped_user_turns.${d.ref}\` has no active open obligation, OR its obligation is explicitly preserved or marked closed in \`graft_synthesis\` or \`carried_verbatim_refs\``,
+              },
+            };
+          }
+        }
+      }
+      if (checkSameThread) {
+        tierQuestions.continues_anchor_thread = {
+          type: "bool",
+          instructions:
+            "Does the upcoming work carried in `graft_synthesis` and `carried_verbatim_refs` continue the same project, task, or discussion thread as `safe_anchors`?",
+          criteria: {
+            true: "The carried work continues, follows up on, reviews, or builds directly on the ongoing task or discussion in `safe_anchors`",
+            false: "The carried work switches to an unrelated new topic or task where the ancestry in `safe_anchors` is no longer relevant",
+          },
+        };
+      }
+
+      const m = fitsJevBudget(tierState, tierQuestions);
+      droppedSample = tierDroppedSample;
+      state = tierState;
+      questions = tierQuestions;
+      estTokens = m.estTokens;
+      fits = m.fits;
+      if (fits) break;
     }
 
-    const estTokens = estimateJevRequestTokens(state, questions);
-    if (estTokens > MAX_JEV_TOKENS) {
+    if (!fits) {
       return {
         allowed: true,
         diagnostics: {
@@ -1984,7 +2058,7 @@ export class AmbientJevCoordinator {
       const txt = extractNodeText(entry, branchView.replacements);
       if (!txt.trim() || isSyntheticUserPrompt(txt)) return;
       seenAskRefs.add(ref);
-      userAskEntries.push({ ref, text: clipText(txt, 240) });
+      userAskEntries.push({ ref, text: txt });
     };
 
     const getVisibleAssistantText = (e: SessionEntry): string => {
@@ -2157,7 +2231,7 @@ export class AmbientJevCoordinator {
         } else if (role === "toolResult") {
           const msg = (e as { message?: { toolName?: unknown; isError?: unknown; details?: { postBarrier?: { tool?: unknown; hasContent?: unknown } } } }).message;
           if (msg?.isError === true) {
-            const txt = clipText(extractNodeText(e, branchView.replacements), 160);
+            const txt = cleanText(extractNodeText(e, branchView.replacements)).trim();
             if (txt) segErrors.push(txt);
           } else {
             const isPureGraftBarrier =
@@ -2188,17 +2262,13 @@ export class AmbientJevCoordinator {
       }
     }
     const lastConclusion = lastSettledConclusion || fallbackConclusion;
-    const errors = rawErrors.slice(-3);
+    if (userAskEntries.length === 0 && !lastConclusion && rawErrors.length === 0) return;
 
-    if (userAskEntries.length === 0 && !lastConclusion && errors.length === 0) return;
-    const sampledUserAsks = userAskEntries.slice(-3);
-    const sampledAskRefSet = new Set(sampledUserAsks.map((a) => a.ref));
-    const userAsks = sampledUserAsks.map((a) => a.text);
-
+    const maxAskRefSet = new Set(userAskEntries.slice(-DEPARTED_BRANCH_TIERS[0].userAsksMax).map((a) => a.ref));
     const allCarried = (params.graftCarriedUserRefs ?? []).filter((item) => item.ref && item.preview);
-    const matchingCarried = allCarried.filter((item) => sampledAskRefSet.has(item.ref));
-    const otherCarried = allCarried.filter((item) => !sampledAskRefSet.has(item.ref));
-    const pickedCarried = [...matchingCarried, ...otherCarried].slice(0, 6);
+    const matchingCarried = allCarried.filter((item) => maxAskRefSet.has(item.ref));
+    const otherCarried = allCarried.filter((item) => !maxAskRefSet.has(item.ref));
+    const pickedCarried = [...matchingCarried, ...otherCarried].slice(0, MAX_DEPARTED_CARRIED);
     const extraDepIds: string[] = [];
     for (const item of pickedCarried) {
       const ln = parseLineRef(item.ref);
@@ -2232,24 +2302,9 @@ export class AmbientJevCoordinator {
         emit({ outcome: "no_classifier", ...(resolved.error ? { errorMessage: resolved.error } : {}) });
         return;
       }
-      const carriedUserMap: JsonObject = {};
-      for (const item of pickedCarried) {
-        carriedUserMap[item.ref] = clipText(item.preview, 240);
-      }
-      const hasCarriedUserRefs = Object.keys(carriedUserMap).length > 0;
       const viaGraft = Boolean(
-        (params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0) || hasCarriedUserRefs,
+        (params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0) || pickedCarried.length > 0,
       );
-      const state: JsonObject = {
-        ...(params.headline ? { headline: clipText(params.headline, 160) } : {}),
-        ...(userAsks.length > 0 ? { user_asks: userAsks } : {}),
-        ...(lastConclusion ? { last_conclusion: clipHeadTail(lastConclusion, 800, 1000) } : {}),
-        ...(errors.length > 0 ? { errors } : {}),
-        ...(params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0
-          ? { graft_carried_summary: clipText(params.graftCarriedSummary, 400) }
-          : {}),
-        ...(hasCarriedUserRefs ? { graft_carried_user_refs: carriedUserMap } : {}),
-      };
 
       const questions: Record<string, ClassifierQuestion> = {
         branch_status: {
@@ -2290,8 +2345,34 @@ export class AmbientJevCoordinator {
             }),
       };
 
-      const estTokens = estimateJevRequestTokens(state, questions);
-      if (estTokens > MAX_JEV_TOKENS) {
+      let state: JsonObject = {};
+      let estTokens = Number.POSITIVE_INFINITY;
+      let fits = false;
+      for (const tier of DEPARTED_BRANCH_TIERS) {
+        const tierAsks = userAskEntries.slice(-tier.userAsksMax).map((a) => clipFlex(a.text, tier.userAskChars));
+        const tierErrors = rawErrors.slice(-tier.errorsMax).map((err) => clipText(err, tier.errorChars));
+        const carriedUserMap: JsonObject = {};
+        for (const item of pickedCarried.slice(0, tier.carriedRefsMax)) {
+          carriedUserMap[item.ref] = clipFlex(item.preview, tier.carriedRefChars);
+        }
+        const hasCarriedUserRefs = Object.keys(carriedUserMap).length > 0;
+        const tierState: JsonObject = {
+          ...(params.headline ? { headline: clipText(params.headline, tier.headline) } : {}),
+          ...(tierAsks.length > 0 ? { user_asks: tierAsks } : {}),
+          ...(lastConclusion ? { last_conclusion: clipFlex(lastConclusion, tier.conclusion) } : {}),
+          ...(tierErrors.length > 0 ? { errors: tierErrors } : {}),
+          ...(params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0
+            ? { graft_carried_summary: clipFlex(params.graftCarriedSummary, tier.carriedSummary) }
+            : {}),
+          ...(hasCarriedUserRefs ? { graft_carried_user_refs: carriedUserMap } : {}),
+        };
+        const m = fitsJevBudget(tierState, questions);
+        state = tierState;
+        estTokens = m.estTokens;
+        fits = m.fits;
+        if (fits) break;
+      }
+      if (!fits) {
         emit({ outcome: "error", estJevTokens: estTokens, errorMessage: "departed_branch_exceeded_token_budget" });
         return;
       }

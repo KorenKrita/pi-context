@@ -7404,4 +7404,63 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(data.adjacent?.next?.ref).toBe(refChild);
     expect(JSON.stringify(data)).not.toContain("ARCHIVED_REDACTED_MARKER");
   });
+
+  test("63. L1 elastic detail ladder preserves rich branch/active/prompt context when few archived branches exist", async () => {
+    const h = createHarness({
+      archiveHints: { enabled: true, provider: "typesafe", model: "jev-latest", threshold: 0.65 },
+    });
+    const sm = createFakeSession("sess-l1-elastic-rich");
+    sm.append({ type: "message", message: { role: "user", content: "Root setup" } } as any);
+    const rootA = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Root ready" }] } } as any);
+
+    // Archived branch with a long user ask (>600c) and multi-paragraph conclusion (>1,000c)
+    const longBranchAsk = `Branch ask start ${"CONTEXT_DETAIL_".repeat(50)} BRANCH_ASK_TAIL_MARKER`;
+    const longBranchConclusion = `Preamble line.\n\nSubstantive section one: ${"ANALYSIS_".repeat(80)}\n\nFinal verdict: BRANCH_CONCLUSION_TAIL_MARKER`;
+    sm.append({ type: "message", message: { role: "user", content: longBranchAsk } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: longBranchConclusion }] } } as any);
+
+    // Active branch with a 2,400-char graft synthesis
+    sm.leafId = rootA.id;
+    const richSynth = `ACTIVE_SYNTH_HEAD ${"HANDOFF_STATE_".repeat(160)} ACTIVE_SYNTH_TAIL`;
+    sm.append({
+      type: "branch_summary",
+      fromId: rootA.id,
+      summary: richSynth,
+      details: { kind: "acm_graft", headline: "Active work", blocks: [{ kind: "synthesis", text: richSynth }] },
+    } as any);
+
+    let capturedState: any = null;
+    let capturedQuestions: any = null;
+    const longPrompt = `<skill name="big">${"SKILL_DOC_".repeat(350)}</skill>\nREAL_USER_PROMPT_AT_TAIL`;
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: longPrompt, systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: sm,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            capturedState = ctx.state;
+            capturedQuestions = ctx.questions;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+
+    expect(capturedState).not.toBeNull();
+    expect(capturedState.current_user_ask).toContain("REAL_USER_PROMPT_AT_TAIL");
+    expect(capturedState.active_branch.carried_from_last_graft.length).toBeGreaterThan(1_500);
+    expect(capturedState.active_branch.carried_from_last_graft).toContain("ACTIVE_SYNTH_TAIL");
+    const cards = Object.values<any>(capturedState.archived_branches);
+    expect(cards.length).toBe(1);
+    expect(cards[0].user_ask.length).toBeGreaterThan(500);
+    expect(cards[0].user_ask).toContain("BRANCH_ASK_TAIL_MARKER");
+    expect(cards[0].conclusion.length).toBeGreaterThan(500);
+    expect(cards[0].conclusion).toContain("BRANCH_CONCLUSION_TAIL_MARKER");
+    expect(cards[0].conclusion).not.toContain("Preamble line.");
+    expect(estimateJevRequestTokens(capturedState, capturedQuestions)).toBeLessThanOrEqual(27_000);
+    expect(JSON.stringify(capturedState).length).toBeLessThanOrEqual(72_000);
+  });
 });

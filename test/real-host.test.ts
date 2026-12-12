@@ -1098,10 +1098,10 @@ describe("pi-context real Pi host integration regressions", () => {
       // Turn 4 (A7 check after /tree rewind to toolResult): graft omitting deferred item -> must NOT fast_pass
       { tool: "acm_graft", id: "g-a7", args: { to: "root", headline: "After rewind", payload: "Short notes.", forceRoot: true }, usage: { prompt_tokens: 55_000, completion_tokens: 30, total_tokens: 55_030 } },
       { text: "Blocked after rewind." },
-      // Turns 5..11 (A9): 7 user turns, then range graft covering all 7 -> Call Site C must include the 7th ask in graft_carried_user_refs
-      ...Array.from({ length: 7 }, (_, i) => ({ text: `Range turn ${i} done.` }) as ScriptedReply),
-      { tool: "acm_graft", id: "g-a9", args: { to: "root", headline: "Seven range", payload: [{ range: ["PLACEHOLDER", "PLACEHOLDER"] }], forceRoot: true } },
-      { text: "Seven range committed." },
+      // Turns 5..15 (A9): 11 user turns (> T2 cap 10), then range graft covering all 11 -> Call Site C must prioritize the 11th sampled ask within the 10-item cap
+      ...Array.from({ length: 11 }, (_, i) => ({ text: `Range turn ${i} done.` }) as ScriptedReply),
+      { tool: "acm_graft", id: "g-a9", args: { to: "root", headline: "Eleven range", payload: [{ range: ["PLACEHOLDER", "PLACEHOLDER"] }], forceRoot: true } },
+      { text: "Eleven range committed." },
     ];
 
     const host = await createRealPiHost({
@@ -1171,26 +1171,26 @@ describe("pi-context real Pi host integration regressions", () => {
       expect(preA7?.outcome).toBe("blocked_dropped_open");
       expect(preA7?.candidateDroppedRefs).toContain(deferRef);
 
-      // A9: 7-turn range carry must include the 7th user ask in Call Site C's 6-item graft_carried_user_refs
+      // A9: 11-turn range carry must prioritize the 11th sampled user ask within Call Site C's 10-item graft_carried_user_refs cap
       const rangeUserIds: string[] = [];
-      for (let i = 0; i < 7; i++) {
-        await host.session.prompt(i === 6 ? "Seventh turn deferred item for range." : `Range setup turn #${i}.`);
+      for (let i = 0; i < 11; i++) {
+        await host.session.prompt(i === 10 ? "Eleventh turn deferred item for range." : `Range setup turn #${i}.`);
         const lastU = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
         rangeUserIds.push(lastU.id);
       }
       const idxA9 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
       const firstRangeRef = `L${idxA9.lineById.get(rangeUserIds[0]!)!}`;
-      const seventhRangeRef = `L${idxA9.lineById.get(rangeUserIds[6]!)!}`;
-      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ range: [firstRangeRef, seventhRangeRef] }];
+      const eleventhRangeRef = `L${idxA9.lineById.get(rangeUserIds[10]!)!}`;
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ range: [firstRangeRef, eleventhRangeRef] }];
       const beforeA9Sys = host.llm.systemOneRequests.length;
-      await host.session.prompt("Commit seven-turn range graft.");
+      await host.session.prompt("Commit eleven-turn range graft.");
       await waitFor(() =>
         host.llm.systemOneRequests.slice(beforeA9Sys).some((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status)),
       );
       const a9Dep = host.llm.systemOneRequests.slice(beforeA9Sys).find((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status));
       const carriedA9 = (a9Dep?.state as Record<string, unknown>)?.graft_carried_user_refs as Record<string, string> | undefined;
-      expect(Object.keys(carriedA9 ?? {}).length).toBeLessThanOrEqual(6);
-      expect(carriedA9?.[seventhRangeRef]).toContain("Seventh turn deferred item for range.");
+      expect(Object.keys(carriedA9 ?? {}).length).toBeLessThanOrEqual(10);
+      expect(carriedA9?.[eleventhRangeRef]).toContain("Eleventh turn deferred item for range.");
     } finally {
       await host.dispose();
     }

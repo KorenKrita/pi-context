@@ -98,27 +98,75 @@ interface ClassifierRegistryLike {
   }>;
 }
 
-const MAX_STATE_CHARS = 72_000;
+export const MAX_STATE_CHARS = 72_000;
 /**
  * Conservative upper bound on Jev's billed input tokens (base + state + all questions).
  * TypeSafe Jev enforces a 32,736-token per-question limit by default (HTTP 400 without
  * Danger-Zone long-context opt-in), and its billing tokenizer inflates CJK (~1.02 tok/char)
- * and CamelCase code (~0.35-0.42 tok/char). Capping estimated total tokens at 28,000 leaves
- * ~6k-9k real-token headroom under 32,736 across CJK and code-heavy sessions.
+ * and CamelCase code (~0.35-0.42 tok/char). Capping estimated total tokens at 27,000 leaves
+ * ~4.5k-6k real-token headroom under 32,736 across CJK and code-heavy sessions.
  */
-const MAX_ESTIMATED_JEV_TOKENS = 27_000;
+export const MAX_ESTIMATED_JEV_TOKENS = 27_000;
 const JEV_REQUEST_BASE_TOKENS = 259;
 const CHOICE_CRITERION_PART_MAX_CHARS = 80;
 const CHOICE_INSTRUCTIONS = "Which branch in `archived_branches` is most relevant to `current_user_ask`?";
-const USER_ASK_MAX_CHARS = 2_000;
-const ACTIVE_CARRIED_MAX_CHARS = 1_200;
-const ACTIVE_CARRIED_REFS_MAX = 6;
-const ACTIVE_RECENT_TURNS_MAX = 3;
-const BRANCH_USER_ASK_MAX_CHARS = 240;
-const BRANCH_CONCLUSION_MAX_CHARS = 240;
-const BRANCH_EXCERPT_MAX_CHARS = 240;
 const BRANCH_PATHS_MAX = 12;
-const BRANCH_ERRORS_MAX = 3;
+
+interface L1DetailTier {
+  userPromptMax: number;
+  activeCarriedMax: number;
+  activeCarriedRefsMax: number;
+  activeCarriedRefChars: number;
+  activeRecentTurnsMax: number;
+  activeTurnUserMax: number;
+  activeTurnAsstMax: number;
+  branchUserAskMax: number;
+  branchConclusionMax: number;
+  branchExcerptMax: number;
+  branchErrorsMax: number;
+}
+
+const L1_TIER_RICH: L1DetailTier = {
+  userPromptMax: 6_000,
+  activeCarriedMax: 4_000,
+  activeCarriedRefsMax: 8,
+  activeCarriedRefChars: 800,
+  activeRecentTurnsMax: 5,
+  activeTurnUserMax: 1_000,
+  activeTurnAsstMax: 1_500,
+  branchUserAskMax: 1_500,
+  branchConclusionMax: 2_500,
+  branchExcerptMax: 800,
+  branchErrorsMax: 5,
+};
+
+const L1_TIER_MEDIUM: L1DetailTier = {
+  userPromptMax: 4_000,
+  activeCarriedMax: 2_400,
+  activeCarriedRefsMax: 6,
+  activeCarriedRefChars: 500,
+  activeRecentTurnsMax: 4,
+  activeTurnUserMax: 600,
+  activeTurnAsstMax: 800,
+  branchUserAskMax: 600,
+  branchConclusionMax: 1_000,
+  branchExcerptMax: 400,
+  branchErrorsMax: 3,
+};
+
+const L1_TIER_STANDARD: L1DetailTier = {
+  userPromptMax: 2_000,
+  activeCarriedMax: 1_200,
+  activeCarriedRefsMax: 6,
+  activeCarriedRefChars: 320,
+  activeRecentTurnsMax: 3,
+  activeTurnUserMax: 320,
+  activeTurnAsstMax: 240,
+  branchUserAskMax: 240,
+  branchConclusionMax: 240,
+  branchExcerptMax: 240,
+  branchErrorsMax: 3,
+};
 const DUAL_PEAK_SUM_MIN = 0.85;
 const DUAL_PEAK_SECOND_MIN = 0.30;
 
@@ -314,6 +362,28 @@ function clipText(raw: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
+export function clipHeadTail(raw: string, headChars: number, tailChars: number): string {
+  const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
+  if (cleaned.length <= headChars + tailChars + 5) return cleaned;
+  return `${cleaned.slice(0, headChars)} … ${cleaned.slice(-tailChars)}`;
+}
+
+export function clipFlex(raw: string, maxChars: number): string {
+  const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  if (maxChars <= 10) return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+  const inner = maxChars - 3;
+  const head = Math.floor(inner / 2);
+  const tail = inner - head;
+  return `${cleaned.slice(0, head)} … ${cleaned.slice(-tail)}`;
+}
+
+function clipTail(raw: string, maxChars: number): string {
+  const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `…${cleaned.slice(cleaned.length - Math.max(1, maxChars - 1))}`;
+}
+
 function extractTextOnlyContent(content: unknown): string {
   if (typeof content === "string") return cleanText(content).trim();
   if (!Array.isArray(content)) return "";
@@ -364,9 +434,18 @@ function extractTailConclusion(raw: string, maxChars: number): string {
     .map((p) => p.replace(/\s+/g, " ").trim())
     .filter((p) => p.length > 0 && !/^```/.test(p));
   if (paras.length === 0) return clipText(cleaned, maxChars);
+  // Skip opening preamble paragraph when there are >= 2 paragraphs so "Let me inspect..." does not crowd out findings.
+  const minIdx = paras.length >= 2 ? 1 : 0;
   let acc = paras[paras.length - 1]!;
-  if (acc.length < maxChars * 0.5 && paras.length >= 3) {
-    acc = `${paras[paras.length - 2]} | ${acc}`;
+  for (let i = paras.length - 2; i >= minIdx; i--) {
+    const cand = `${paras[i]} | ${acc}`;
+    if (cand.length > maxChars) {
+      if (i === paras.length - 2 && acc.length < maxChars * 0.5) {
+        acc = cand;
+      }
+      break;
+    }
+    acc = cand;
   }
   if (acc.length <= maxChars) return acc;
   return `…${acc.slice(acc.length - Math.max(1, maxChars - 1))}`;
@@ -723,21 +802,25 @@ function toolResultCommittedGraft(entry: SessionEntry, replacements: ReadonlyMap
   return details?.postBarrier?.tool === "acm_graft";
 }
 
-function extractSynthesisBlocks(entry: SessionEntry, replacements: ReadonlyMap<string, unknown>): string[] {
+function extractSynthesisBlocks(
+  entry: SessionEntry,
+  replacements: ReadonlyMap<string, unknown>,
+  maxBlockChars = L1_TIER_RICH.activeCarriedMax,
+): string[] {
   if (entry.type !== "branch_summary") return [];
   if (replacements.has(entry.id)) {
-    const replaced = clipText(extractNodeText(entry, replacements), 600);
+    const replaced = clipFlex(extractNodeText(entry, replacements), maxBlockChars);
     return replaced ? [replaced] : [];
   }
   const d = entry.details as Partial<AcmGraftDetails> | undefined;
   if (d?.kind !== "acm_graft" || !Array.isArray(d.blocks)) {
-    const plain = clipText(extractNodeText(entry, replacements), 600);
+    const plain = clipFlex(extractNodeText(entry, replacements), maxBlockChars);
     return plain ? [plain] : [];
   }
   const out: string[] = [];
   for (const block of d.blocks) {
     if (block && block.kind === "synthesis" && typeof block.text === "string") {
-      const t = clipText(block.text, 600);
+      const t = clipFlex(block.text, maxBlockChars);
       if (t) out.push(t);
     }
   }
@@ -765,13 +848,13 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
   const carriedRefs: Record<string, string> = {};
   const seenCarried = new Set<string>();
   const appendCarriedRef = (ref: DurableRef) => {
-    if (Object.keys(carriedRefs).length >= ACTIVE_CARRIED_REFS_MAX) return;
+    if (Object.keys(carriedRefs).length >= L1_TIER_RICH.activeCarriedRefsMax) return;
     const resolvedLine = resolveDurableRefLine(ref, index);
     if (!resolvedLine || seenCarried.has(ref.entryId) || index.hiddenIds.has(ref.entryId)) return;
     seenCarried.add(ref.entryId);
     const src = index.byId.get(ref.entryId);
     if (!src) return;
-    const text = clipText(extractNodeText(src, index.replacements), 320);
+    const text = clipFlex(extractNodeText(src, index.replacements), L1_TIER_RICH.activeCarriedRefChars);
     if (text) carriedRefs[resolvedLine] = text;
   };
 
@@ -781,9 +864,9 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
     if (index.hiddenIds.has(e.id) || e.type !== "branch_summary") continue;
     if (!seenNewestSummary) {
       seenNewestSummary = true;
-      const synBlocks = extractSynthesisBlocks(e, index.replacements);
+      const synBlocks = extractSynthesisBlocks(e, index.replacements, L1_TIER_RICH.activeCarriedMax);
       if (synBlocks.length > 0) {
-        carriedFromLastGraft = clipText(synBlocks.join(" | "), ACTIVE_CARRIED_MAX_CHARS);
+        carriedFromLastGraft = clipFlex(synBlocks.join(" | "), L1_TIER_RICH.activeCarriedMax);
       }
     }
     if (!index.replacements.has(e.id)) {
@@ -822,7 +905,7 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
       if (cur) turns.push(cur);
       cur = {
         line: index.lineById.get(e.id) ?? 0,
-        user: clipText(extractNodeText(e, index.replacements), 320),
+        user: clipFlex(extractNodeText(e, index.replacements), L1_TIER_RICH.activeTurnUserMax),
         asst: "",
         entries: [e],
       };
@@ -838,14 +921,14 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
       cur.entries.push(e);
       if (role === "assistant") {
         const prose = extractAssistantVisibleProse(e, index.replacements);
-        if (prose) cur.asst = extractTailConclusion(prose, BRANCH_CONCLUSION_MAX_CHARS);
+        if (prose) cur.asst = extractTailConclusion(prose, L1_TIER_RICH.activeTurnAsstMax);
       }
     }
   }
   if (cur) turns.push(cur);
 
   const recentTurns: ActiveBranchData["recentTurns"] = [];
-  for (const t of turns.slice(-ACTIVE_RECENT_TURNS_MAX)) {
+  for (const t of turns.slice(-L1_TIER_RICH.activeRecentTurnsMax)) {
     const { touchedPaths } = extractTouchedPathsAndErrors(t.entries, index.hiddenIds, index.replacements, 8, 0);
     if (!t.user && !t.asst && touchedPaths.length === 0) continue;
     recentTurns.push({
@@ -866,19 +949,25 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
 function renderActiveBranchWireSummary(
   data: ActiveBranchData,
   formatPath: (p: string) => string = shortenHomePath,
+  tier: L1DetailTier = L1_TIER_STANDARD,
 ): JsonObject {
   const out: JsonObject = {};
   if (data.carriedFromLastGraft) {
-    out.carried_from_last_graft = data.carriedFromLastGraft;
+    out.carried_from_last_graft = clipFlex(data.carriedFromLastGraft, tier.activeCarriedMax);
   }
-  if (Object.keys(data.carriedRefs).length > 0) {
-    out.carried_refs = data.carriedRefs;
+  const carriedEntries = Object.entries(data.carriedRefs).slice(0, tier.activeCarriedRefsMax);
+  if (carriedEntries.length > 0) {
+    const refsObj: JsonObject = {};
+    for (const [k, v] of carriedEntries) {
+      refsObj[k] = clipFlex(v, tier.activeCarriedRefChars);
+    }
+    out.carried_refs = refsObj;
   }
   const recentTurns: JsonObject = {};
-  for (const t of data.recentTurns) {
+  for (const t of data.recentTurns.slice(-tier.activeRecentTurnsMax)) {
     const turnObj: JsonObject = {
-      ...(t.user ? { user_ask: t.user } : {}),
-      ...(t.asst ? { conclusion: t.asst } : {}),
+      ...(t.user ? { user_ask: clipFlex(t.user, tier.activeTurnUserMax) } : {}),
+      ...(t.asst ? { conclusion: clipTail(t.asst, tier.activeTurnAsstMax) } : {}),
       ...(t.touchedPaths.length > 0 ? { touched_paths: t.touchedPaths.map(formatPath).join(", ") } : {}),
     };
     recentTurns[t.key] = turnObj;
@@ -1062,7 +1151,7 @@ export function buildArchiveCandidates(
       branchIndex.hiddenIds,
       branchIndex.replacements,
       BRANCH_PATHS_MAX,
-      BRANCH_ERRORS_MAX,
+      L1_TIER_RICH.branchErrorsMax,
       committedGraftAsstIds,
     );
 
@@ -1075,7 +1164,7 @@ export function buildArchiveCandidates(
 
     const exclUsers = contentExcl
       .filter((e) => entryRole(e) === "user")
-      .map((e) => clipText(extractNodeText(e, branchIndex.replacements), BRANCH_USER_ASK_MAX_CHARS))
+      .map((e) => clipFlex(extractNodeText(e, branchIndex.replacements), L1_TIER_RICH.branchUserAskMax))
       .filter(Boolean);
     const exclAsstProses = contentExcl
       .filter((e) => entryRole(e) === "assistant")
@@ -1085,7 +1174,7 @@ export function buildArchiveCandidates(
     const userAsk = exclUsers.length > 0 ? exclUsers[exclUsers.length - 1] : undefined;
     const conclusion =
       exclAsstProses.length > 0
-        ? extractTailConclusion(exclAsstProses[exclAsstProses.length - 1]!, BRANCH_CONCLUSION_MAX_CHARS)
+        ? extractTailConclusion(exclAsstProses[exclAsstProses.length - 1]!, L1_TIER_RICH.branchConclusionMax)
         : undefined;
 
     // Fallback visible toolResult excerpt (stripping mixed-barrier staging receipt) only when
@@ -1096,7 +1185,7 @@ export function buildArchiveCandidates(
         const cand = contentExcl[i]!;
         if (cand.type !== "message" || cand.message.role !== "toolResult") continue;
         const rawText = extractVisibleToolResultText(cand, branchIndex.replacements);
-        const clipped = clipText(rawText, BRANCH_EXCERPT_MAX_CHARS);
+        const clipped = clipFlex(rawText, L1_TIER_RICH.branchExcerptMax);
         if (clipped) {
           excerpt = clipped;
           break;
@@ -1395,6 +1484,7 @@ function buildWireCard(
   cand: ArchiveCandidate,
   compact: boolean,
   formatPath: (p: string) => string = shortenHomePath,
+  tier: L1DetailTier = L1_TIER_STANDARD,
 ): JsonObject {
   if (compact) {
     const prefix = formatCompactStatusPrefix(cand);
@@ -1407,26 +1497,28 @@ function buildWireCard(
         : {}),
     };
   }
+  const clippedErrors = cand.errors.slice(0, tier.branchErrorsMax);
   return {
     ...(cand.headline ? { headline: cand.headline } : {}),
     ...(cand.status ? { status: cand.status } : {}),
     ...(cand.hasOpenAsk ? { has_open_ask: true } : {}),
-    ...(cand.userAsk ? { user_ask: cand.userAsk } : {}),
-    ...(cand.conclusion ? { conclusion: cand.conclusion } : {}),
+    ...(cand.userAsk ? { user_ask: clipFlex(cand.userAsk, tier.branchUserAskMax) } : {}),
+    ...(cand.conclusion ? { conclusion: clipTail(cand.conclusion, tier.branchConclusionMax) } : {}),
     ...(cand.touchedPaths.length > 0 ? { touched_paths: cand.touchedPaths.map(formatPath).join(", ") } : {}),
-    ...(cand.errors.length > 0 ? { errors: cand.errors.join("; ") } : {}),
-    ...(cand.excerpt ? { excerpt: cand.excerpt } : {}),
+    ...(clippedErrors.length > 0 ? { errors: clippedErrors.join("; ") } : {}),
+    ...(cand.excerpt ? { excerpt: clipFlex(cand.excerpt, tier.branchExcerptMax) } : {}),
   };
 }
 
 function renderWirePayload(
-  userAsk: string,
+  rawUserAsk: string,
   activeData: ActiveBranchData,
   selected: ReadonlyArray<{ cand: ArchiveCandidate; compact: boolean }>,
+  tier: L1DetailTier = L1_TIER_STANDARD,
 ): { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } {
   const ordered = selected.slice().sort((a, b) => a.cand.tipLine - b.cand.tipLine);
   const outboundPaths: string[] = [];
-  for (const t of activeData.recentTurns) {
+  for (const t of activeData.recentTurns.slice(-tier.activeRecentTurnsMax)) {
     for (const p of t.touchedPaths) outboundPaths.push(p);
   }
   for (const { cand, compact } of ordered) {
@@ -1439,16 +1531,16 @@ function renderWirePayload(
     return pathBase && shortened.startsWith(pathBase) ? shortened.slice(pathBase.length) : shortened;
   };
 
-  const activeSummary = renderActiveBranchWireSummary(activeData, formatPath);
+  const activeSummary = renderActiveBranchWireSummary(activeData, formatPath, tier);
   const archivedMap: JsonObject = {};
   const kept: ArchiveCandidate[] = [];
   for (const { cand, compact } of ordered) {
-    archivedMap[cand.semanticKey] = buildWireCard(cand, compact, formatPath);
+    archivedMap[cand.semanticKey] = buildWireCard(cand, compact, formatPath, tier);
     kept.push(cand);
   }
 
   const state: JsonObject = {
-    current_user_ask: userAsk,
+    current_user_ask: clipFlex(rawUserAsk, tier.userPromptMax),
     ...(pathBase ? { path_base: pathBase } : {}),
     active_branch: activeSummary,
     archived_branches: archivedMap,
@@ -1458,7 +1550,7 @@ function renderWirePayload(
 }
 
 function fitCandidatesToBudget(
-  userAsk: string,
+  rawUserAsk: string,
   activeData: ActiveBranchData,
   candidates: readonly ArchiveCandidate[],
 ): {
@@ -1472,23 +1564,51 @@ function fitCandidatesToBudget(
   estJevTokens: number;
   keptTips: Array<{ tip: string; forkTip?: string; mode: "full" | "compact" }>;
 } {
-  // Allocate budget newest-first by evaluating the exact outbound wire state (with path_base
-  // derived from actually retained paths) and exact choice questions under both limits.
-  const newestFirst = candidates.slice().sort((a, b) => b.tipLine - a.tipLine);
-  const selected: Array<{ cand: ArchiveCandidate; compact: boolean }> = [];
-  let best: { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } | null = null;
-  let bestChars = 0;
-  let bestTokens = 0;
-
   const measure = (trial: { state: JsonObject; questions: Record<string, ClassifierQuestion> }) => {
     const chars = JSON.stringify(trial.state).length;
     const tokens = estimateJevRequestTokens(trial.state, trial.questions);
     return { chars, tokens, fits: chars <= MAX_STATE_CHARS && tokens <= MAX_ESTIMATED_JEV_TOKENS };
   };
 
+  // Elastic detail ladder: when all candidates fit under the 27k-token / 72k-char budget at rich or
+  // medium detail, send richer branch/active context instead of aggressively clipping to 240 chars.
+  // When a session has many branches, fall back to standard newest-first full->compact packing so
+  // broad branch coverage is preserved without starving older branches.
+  if (candidates.length > 0) {
+    const allFull = candidates.map((cand) => ({ cand, compact: false }));
+    for (const tier of [L1_TIER_RICH, L1_TIER_MEDIUM]) {
+      const trial = renderWirePayload(rawUserAsk, activeData, allFull, tier);
+      const m = measure(trial);
+      if (m.fits) {
+        const keptTips = trial.kept.map((cand) => ({
+          tip: cand.tip,
+          ...(cand.forkTip ? { forkTip: cand.forkTip } : {}),
+          mode: "full" as const,
+        }));
+        return {
+          ...trial,
+          keptFull: trial.kept.length,
+          keptCompact: 0,
+          droppedByBudget: 0,
+          wireStateChars: m.chars,
+          estJevTokens: m.tokens,
+          keptTips,
+        };
+      }
+    }
+  }
+
+  // Fallback: allocate budget newest-first at standard detail by evaluating the exact outbound wire
+  // state (with path_base derived from actually retained paths) and exact choice questions.
+  const newestFirst = candidates.slice().sort((a, b) => b.tipLine - a.tipLine);
+  const selected: Array<{ cand: ArchiveCandidate; compact: boolean }> = [];
+  let best: { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } | null = null;
+  let bestChars = 0;
+  let bestTokens = 0;
+
   for (const cand of newestFirst) {
     const fullSelected = [...selected, { cand, compact: false }];
-    const fullTrial = renderWirePayload(userAsk, activeData, fullSelected);
+    const fullTrial = renderWirePayload(rawUserAsk, activeData, fullSelected, L1_TIER_STANDARD);
     const fullM = measure(fullTrial);
     if (fullM.fits) {
       selected.push({ cand, compact: false });
@@ -1499,7 +1619,7 @@ function fitCandidatesToBudget(
     }
 
     const compactSelected = [...selected, { cand, compact: true }];
-    const compactTrial = renderWirePayload(userAsk, activeData, compactSelected);
+    const compactTrial = renderWirePayload(rawUserAsk, activeData, compactSelected, L1_TIER_STANDARD);
     const compactM = measure(compactTrial);
     if (compactM.fits) {
       selected.push({ cand, compact: true });
@@ -1511,7 +1631,7 @@ function fitCandidatesToBudget(
     break;
   }
 
-  const finalPayload = best ?? renderWirePayload(userAsk, activeData, []);
+  const finalPayload = best ?? renderWirePayload(rawUserAsk, activeData, [], L1_TIER_STANDARD);
   if (!best) {
     const m = measure(finalPayload);
     bestChars = m.chars;
@@ -1647,8 +1767,8 @@ export async function evaluateArchiveHintsWithDiagnostics(
     });
   }
 
-  const userAsk = clipText(input.userPrompt, USER_ASK_MAX_CHARS);
-  if (!userAsk) {
+  const rawUserAsk = cleanText(input.userPrompt).replace(/\s+/g, " ").trim();
+  if (!rawUserAsk) {
     return finish([], {
       outcome: "skipped_empty_prompt",
       totalArchivedTips,
@@ -1659,7 +1779,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
 
   const activeData = extractActiveBranchData(index, input.activeBranch);
   const { state, questions, kept, keptFull, keptCompact, droppedByBudget, wireStateChars, estJevTokens, keptTips } =
-    fitCandidatesToBudget(userAsk, activeData, candidates);
+    fitCandidatesToBudget(rawUserAsk, activeData, candidates);
   const packDiag = {
     totalArchivedTips,
     validCandidates: candidates.length,

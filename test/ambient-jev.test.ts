@@ -1312,4 +1312,101 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     expect(u0.id).toBeTruthy();
   });
 
+  test("13. Adaptive budget ladder preserves <skill> tail constraints and steps down oversized Call Site C payloads under 27k tokens", async () => {
+    const sm = createFakeSession("sess-adaptive-ladder");
+    const coord = new AmbientJevCoordinator({ enabled: true, timeoutMs: 3000 });
+    const makeCtx = (fn: (req: { state: any; questions: any }) => Record<string, any>): any => ({
+      model: { contextWindow: 400_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, req: { state: any; questions: any }) => ({
+          stopReason: "stop",
+          model: "jev-latest",
+          answers: fn(req),
+        }),
+      },
+    });
+
+    // 1. Long <skill> user prompt (14k chars) with standing rule at tail + 9k assistant reply
+    const skillPrompt = `<skill name="demo">${"SKILL_BODY_".repeat(1200)}</skill>\nTAIL_STANDING_RULE_NEVER_PUSH`;
+    const longReply = `OPENING_REPORT ${"MIDDLE_DETAIL_".repeat(600)} CLOSING_VERDICT`;
+    sm.append({ type: "message", message: { role: "user", content: skillPrompt } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: longReply }] } } as any);
+
+    let capturedTagState: any = null;
+    coord.scheduleTurnTagging({
+      smKey: sm as object,
+      sm,
+      ctx: makeCtx((req) => {
+        capturedTagState = req.state;
+        return {
+          turn_outcome: { type: "choice", choice: "completed", probabilities: { completed: 0.95 }, confidence: 0.95 },
+          defers_future_topic: { type: "bool", probability: 0.05 },
+          leaves_unaddressed_ask: { type: "bool", probability: 0.05 },
+          sets_standing_constraint: { type: "bool", probability: 0.96 },
+        };
+      }),
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+    });
+    await coord.waitForIdle(sm as object);
+    expect(capturedTagState).not.toBeNull();
+    expect(capturedTagState.turn_user_ask).toContain("TAIL_STANDING_RULE_NEVER_PUSH");
+    expect(capturedTagState.turn_assistant_reply).toContain("OPENING_REPORT");
+    expect(capturedTagState.turn_assistant_reply).toContain("MIDDLE_DETAIL_");
+    expect(capturedTagState.turn_assistant_reply).toContain("CLOSING_VERDICT");
+
+    // 2. Oversized Call Site C: 10 heavy CJK dropped turns + 10k synthesis would overflow 27k at T2/T1
+    //    and MUST step down cleanly rather than bailing out with preflight_exceeded_token_budget.
+    const smBig = createFakeSession("sess-preflight-stepdown");
+    const rootU = smBig.append({ type: "message", message: { role: "user", content: "Root topic" } } as any);
+    const rootA = smBig.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Root done" }] } } as any);
+    for (let i = 0; i < 10; i++) {
+      smBig.append({
+        type: "message",
+        message: { role: "user", content: `第${i + 1}轮请求：${"检查长配置和边界细节。".repeat(160)}` },
+      } as any);
+      smBig.append({
+        type: "message",
+        message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `第${i + 1}轮结论：${"逐项核对源码与单测全部通过。".repeat(380)}` }] },
+      } as any);
+    }
+    const idxBig = buildSessionIndex(smBig.getEntries(), smBig.getSessionId(), smBig.getBranch());
+    const rootARef = `L${idxBig.lineById.get(rootA.id)!}`;
+    const bigSynth = `长交接摘要：${"已完成全部前序子任务并核对无遗漏。".repeat(450)}`;
+    const prepBig = prepareGraft(idxBig, smBig.getBranch(), rootARef, "Step-down test", [{ text: bigSynth }]);
+    expect(prepBig.ok).toBe(true);
+    if (!prepBig.ok) throw new Error(prepBig.message);
+
+    let preflightCalled = false;
+    const preBig = await coord.evaluateGraftPreflight({
+      smKey: smBig as object,
+      ctx: makeCtx((req) => {
+        preflightCalled = true;
+        expect(JSON.stringify(req.state).length).toBeLessThanOrEqual(72_000);
+        return {
+          dropped_has_open_obligation: { type: "bool", probability: 0.1 },
+          payload_covers_dropped: { type: "bool", probability: 0.9 },
+        };
+      }),
+      sessionId: smBig.getSessionId(),
+      persisted: false,
+      index: idxBig,
+      activeBranch: smBig.getBranch(),
+      prepared: prepBig.prepared,
+      targetKind: "ancestor",
+      forceRoot: false,
+      pastRedline: false,
+      eligibleAnchors: [],
+      disableTelemetry: false,
+    });
+    expect(preflightCalled).toBe(true);
+    expect(preBig.allowed).toBe(true);
+    expect(preBig.diagnostics.outcome).toBe("allowed");
+    expect(preBig.diagnostics.estJevTokens!).toBeLessThanOrEqual(27_000);
+    expect(rootU.id).toBeTruthy();
+  });
+
 });
