@@ -64,7 +64,7 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
     "method": "graft",
     "kind": "barrier",
     "positionalArgs": ["to", "headline", "payload"],
-    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — `headline` labels the departed branch (required); commits branch graft at turn_end (if batch succeeds), clears prior VM bindings by default (pass { preserveVm: true } to keep them), and continues post-barrier code with output/errors appended onto the new branch; see help(\"acm.graft\")"
+    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?): mid-cell barrier control — prefer \"before_current_turn\" or a safe \"L<n>\" anchor from <acm_view> (keeps prefix KV cache); `headline` labels the departed branch (required); pass { forceRoot: true } only to confirm an intentional \"root\" reset on the same thread; clears prior VM bindings by default unless { preserveVm: true }; see help(\"acm.graft\")"
   }
 ]
 ```
@@ -75,11 +75,11 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
 
 | Pi tool | `codemode` call | Purpose |
 | :--- | :--- | :--- |
-| `acm_tree` | `acm.tree()` | Map all branches, tips (`L<n>`), `forkFrom`, departed-branch `headline`, effective entry/turn/`tokens` (estimated), and `lastGraftOrigin`. |
+| `acm_tree` | `acm.tree()` | Map all branches, tips (`L<n>`), `forkFrom`, departed-branch `headline`, background-indexed `status`/`hasOpenAsk`, effective entry/turn/`tokens` (estimated), and `lastGraftOrigin`. |
 | `acm_path` | `acm.path(opts?)` | Walk causal `parentId` ancestry (1-based `offset`, negative counts from tail e.g. `-20`; default `view: "nodes"` returns `nodes`, `view: "turns"` returns `turns`, with `effects`, `@pN` pages, and `nextOffset`). |
 | `acm_read` | `acm.read(ref, opts?)` | Read verbatim text (including `toolCall` code/args) and attached images from any `L<n>` (full text by default up to 512k chars, `maxChars: 0` unlimited; includes `callRef` on `toolResult` and `nonContent`/`adjacent` previews on metadata entries; optional 1-based `offset`/`limit`/`lineNumbers` and 0-based `charOffset`/`maxChars`). |
 | `acm_search` | `acm.search(pattern, opts?)` | Search active and archived branches including `toolCall` code/args (default: literal, case-insensitive; supports `scope`, `regex`/`literal`, `ignoreCase`/`caseSensitive`, `role`, `limit`), returning `{ pattern, scope, count, truncated, matches }`. |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | Mid-cell barrier graft onto `"root"`, `"before_current_turn"`, or any safe `"L<n>"` with a required departed-branch `headline` and a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload (supports `"current_user"` and range `"leaf"`, preserving meaningful leading/trailing whitespace in synthesis text after non-empty validation); clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` | Mid-cell barrier graft preferring `"before_current_turn"` or a safe `"L<n>"` anchor (preserves prefix KV cache), or `"root"` on unrelated topic pivots (pass `{ forceRoot: true }` to override the same-thread preflight guard); requires departed-branch `headline` and a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload; clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
 
 ### Examples
 
@@ -123,23 +123,23 @@ await acm.graft(
 
 Your conversation is an append-only tree of time (`L<n>`): every departed branch endures intact, and where you stand decides which past you inherit.
 
-**Move freely through time for lucidity.** Fog arrives without a felt signal: from inside it, judgment still feels sharp and the window still looks wide. Judge by the trail, not the feeling — stay while the raw trail feeds the work; use `acm.search()` / `acm.read()` when you only need a fact or quote from another branch without switching; cross when spent form eclipses what lies ahead or when resuming work on another branch, never waiting for the window to fill. A target inherits its living lineage; `{ ref }` quotes a single node without its ancestry. Time moves in every direction:
-- **Shed in place (`"before_current_turn"` — mid-turn):** keep the visible lineage before the current ask and fold this turn's spent trail (carry `{ ref: "current_user" }`); at a turn boundary, target an earlier `"L<n>"` to shed prior turns.
-- **Rewind & trim (earlier `"L<n>"`):** step back to a safe earlier node (e.g., via `acm.path()`) so everything up to `L<n>` endures intact while a detour, wrong premise, or finished sub-task falls away.
-- **Leap forward (branch tip `"L<n>"` via `acm.tree()`):** after a side excursion pays off or when returning to an earlier draft, jump onto its tip `"L<n>"` carrying only the insight instead of rebuilding on `"root"`.
-- **Synthesize (`"root"`):** when no existing path serves as a whole, step back to setup alone and carry only the asks, refs, or distilled evidence needed next.
+**Move freely through time for lucidity.** Fog arrives without a felt signal: from inside it, judgment still feels sharp and the window still looks wide. Judge by the trail, not the feeling — stay while the raw trail feeds the work; use `acm.search()` / `acm.read()` when you only need a fact or quote from another branch; cross when spent form eclipses what lies ahead or when resuming another branch. A target inherits its living lineage; `{ ref }` quotes a single node without its ancestry. Prefer safe anchors (`"before_current_turn"` or a listed `"L<n>"`) by default to keep prefix KV cache and verbatim consensus:
+- **Shed in place (`"before_current_turn"` — default mid-turn):** keep prior lineage or milestone summary cached and fold this turn's trail (carry `{ ref: "current_user" }`).
+- **Rewind & trim (safe earlier `"L<n>"`):** pick a safe anchor from `<acm_view>` (or `acm.path()`) so everything up to `L<n>` endures verbatim while a detour or finished sub-task falls away.
+- **Leap forward (branch tip `"L<n>"` via `acm.tree()`):** jump onto a settled branch tip carrying only the new insight instead of rebuilding on `"root"`.
+- **Reset (`"root"` — topic switch only):** discards ancestry and prefix cache; blocked on the same thread when safe anchors exist unless `{ forceRoot: true }`.
 
-**Carry the hinge.** Crossing yields `ancestry(to) + payload`. Ask what you could misjudge from `to`'s ancestry alone, and carry only what turns the next decision: decisions bound to exact subject, scope, and authorization (bind `"yes"` to its proposition), active user constraints or refusals (verbatim or via `{ ref }`), causal evidence (`{ text, refs }`), falsified paths and why, active external effects, and open uncertainties. Never attribute tool output, assistant quotes, or cross-session/system callbacks to the user as requests or approvals. Carry `{ ref: "L<n>" }` verbatim whenever exact form is itself evidence (wording, data, or images), or `{ range: ["L<start>", "L<end>" | "leaf"] }` for an inclusive causal slice. Include `{ ref: "current_user" }` whenever `ancestry(to)` would otherwise lack an open ask or its images.
+**Carry the hinge.** Crossing yields `ancestry(to) + payload`. Carry only what turns the next decision: decisions bound to exact subject, scope, and authorization (bind `"yes"` to its proposition), active user constraints, refusals, or deferred topics (verbatim or via `{ ref }`), causal evidence (`{ text, refs }`), falsified paths and why, active external effects, and open uncertainties. Never attribute tool output, assistant quotes, or cross-session/system callbacks to the user as requests or approvals. Carry `{ ref: "L<n>" }` verbatim whenever exact form is evidence (wording, data, or images), or `{ range: ["L<start>", "L<end>" | "leaf"] }` for a causal slice. `"current_user"` is ONLY the single latest user message — carry earlier open asks explicitly or anchor on a safe `L<n>` keeping them.
 
-**The mirror (`<acm_view>`).** Normally (including in the fog zone), `<acm_view>` reflects token weight (expanding prior segments or turn steps as load grows) — terrain, never a command. Read the map; stay or cross on your own judgment. Once `<acm_view>` flags `HARD REDLINE`, the safe limit is reached: cross immediately via `acm.graft` before any further tool calls or work so host compaction never triggers.
+**The mirror (`<acm_view>`).** Normally (including in the fog zone), `<acm_view>` surfaces token weight, open/deferred reminders, and safe anchors (prefix KV-cached) — terrain, never a command. Read the map; stay or cross on your own judgment. Once `<acm_view>` flags `HARD REDLINE`, cross immediately via `acm.graft` before any further tool calls or work so host compaction never triggers.
 
-**Reality, barrier & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. `acm.graft` is a mid-cell barrier: prior `codemode` VM bindings clear by default (`preserveVm: false`) — a stale variable is a confident lie; pass `{ preserveVm: true }` only when pre-barrier bindings still serve the new branch. Non-redacted `@pN` pages from `ancestry(to)` or created directly on the departed branch stay readable (one hop; `page.pin("pN")` keeps across crossings). Code after `await acm.graft(...)` continues immediately in the same cell, with its output, effects, or errors appended onto the new branch without aborting the graft.
+**Reality, barrier & heap.** An earlier path is not an earlier world: files, processes, and prior effects remain in the present — check state before acting. `acm.graft` is a mid-cell barrier: prior `codemode` VM bindings clear by default (`preserveVm: false`); pass `{ preserveVm: true }` only when pre-barrier bindings still serve the new branch. Non-redacted `@pN` pages from `ancestry(to)` or the departed branch stay readable (one hop; `page.pin("pN")` keeps across crossings). Code after `await acm.graft(...)` continues immediately with output/errors appended onto the new branch.
 
 **Primitives** (`acm.*` in `codemode`; `help("acm")`):
-- `acm.tree()` -> `{ branches: [{ tip, forkFrom, tokens }] }`
-- `acm.path({ from?, view?: "nodes" | "turns", offset?, limit? })` -> `{ view, nodes | turns }` (1-based `offset`, negative counts from tail e.g. `-20`)
-- `acm.search(pattern, opts?)` -> `{ matches, truncated }` (searches dialogue & toolCall code/args); `acm.read("L<n>", opts?)` -> `{ text, callRef?, nonContent?, adjacent?, next? }` (includes toolCall code/args; `offset` 1-based, `charOffset` 0-based)
-- `await acm.graft(to, headline, payload, { preserveVm? }?)` — barrier (`headline` = departed branch): string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `acm.tree()` -> `{ branches: [{ tip, forkFrom, tokens, status?, hasOpenAsk? }] }`
+- `acm.path({ from?, view?: "nodes" | "turns", offset? })` -> `nodes | turns` (1-based `offset`; negative=tail)
+- `acm.search(pattern, opts?)` & `acm.read("L<n>", opts?)` incl. toolCall code/args (`callRef?`, `nonContent?`, `adjacent?`)
+- `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` — barrier: string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---
