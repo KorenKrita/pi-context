@@ -172,7 +172,7 @@ const RESOLVE_OPEN_THRESHOLD = 0.68;
 const RESOLVE_CONSTRAINT_THRESHOLD = 0.65;
 const DROPPED_OPEN_THRESHOLD = 0.70;
 const PAYLOAD_COVERS_FAIL_THRESHOLD = 0.40;
-const MISSED_ITEM_THRESHOLD = 0.55;
+const MISSED_ITEM_THRESHOLD = 0.70;
 const CONTINUES_ANCHOR_THRESHOLD = 0.75;
 const BRANCH_STATUS_THRESHOLD = 0.55;
 const BRANCH_OPEN_ASK_THRESHOLD = 0.70;
@@ -183,10 +183,82 @@ function clipText(raw: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
+function clipTail(raw: string, maxChars: number): string {
+  const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `…${cleaned.slice(-Math.max(1, maxChars - 1))}`;
+}
+
 function clipHeadTail(raw: string, headChars: number, tailChars: number): string {
   const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
   if (cleaned.length <= headChars + tailChars + 5) return cleaned;
   return `${cleaned.slice(0, headChars)} … ${cleaned.slice(-tailChars)}`;
+}
+
+function extractDroppedTurnReply(
+  entryId: string,
+  effective: readonly SessionEntry[],
+  index: SessionIndex,
+): string {
+  const pos = effective.findIndex((e) => e.id === entryId);
+  if (pos >= 0) {
+    let reply = "";
+    for (let i = pos + 1; i < effective.length; i++) {
+      const e = effective[i]!;
+      if (index.hiddenIds.has(e.id)) continue;
+      if (
+        (e.type === "message" && e.message.role === "user") ||
+        e.type === "branch_summary" ||
+        e.type === "custom_message"
+      ) {
+        break;
+      }
+      if (isExcludedBashExecution(e)) continue;
+      if (entryRole(e) === "assistant") {
+        const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
+        if (stopReason === "error" || stopReason === "aborted") continue;
+        const t = extractAssistantText(e, index.replacements).trim();
+        if (t) reply = t;
+      }
+    }
+    return reply;
+  }
+
+  // Carried historical user node (via an earlier branch_summary): walk its original branch forward to the next turn boundary.
+  const originTail: SessionEntry[] = [];
+  const visited = new Set<string>([entryId]);
+  let curId: string = entryId;
+  while (originTail.length < 128) {
+    const children = index.childrenByParent.get(curId);
+    if (!children || children.length === 0) break;
+    const next = children.find((c) => c.type !== "branch_summary") ?? children[0]!;
+    if (visited.has(next.id)) break;
+    visited.add(next.id);
+    if (
+      !index.hiddenIds.has(next.id) &&
+      ((next.type === "message" && next.message.role === "user") ||
+        next.type === "branch_summary" ||
+        next.type === "custom_message")
+    ) {
+      break;
+    }
+    originTail.push(next);
+    curId = next.id;
+  }
+  if (originTail.length === 0) return "";
+  const originPath = [...getPathToEntry(index.byId, entryId), ...originTail];
+  const originIndex = createBranchIndexView(index, originPath);
+  let reply = "";
+  for (const e of originTail) {
+    if (originIndex.hiddenIds.has(e.id) || index.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
+    if (entryRole(e) === "assistant") {
+      const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
+      if (stopReason === "error" || stopReason === "aborted") continue;
+      const t = extractAssistantText(e, originIndex.replacements).trim();
+      if (t) reply = t;
+    }
+  }
+  return reply;
 }
 
 function readBoolProb(answers: Record<string, ClassifierAnswer | undefined>, key: string): number {
@@ -1234,9 +1306,34 @@ export class AmbientJevCoordinator {
     const remainingSlots = Math.max(0, 6 - pickedKnown.length);
     const pickedUntagged = remainingSlots > 0 ? untaggedDropped.slice(-remainingSlots) : [];
     const droppedSample = [...pickedKnown, ...pickedUntagged].sort((a, b) => a.line - b.line);
+    const effectiveBranch = sliceEffectiveBranch(params.activeBranch);
+    const timelineUsersByLine = new Map<number, { ref: string; line: number; text: string }>();
+    for (const e of effectiveBranch) {
+      if (params.index.hiddenIds.has(e.id)) continue;
+      if (e.type !== "message" || e.message.role !== "user") continue;
+      const txt = extractNodeText(e, params.index.replacements).trim();
+      if (!txt || isSyntheticUserPrompt(txt)) continue;
+      const ln = params.index.lineById.get(e.id);
+      if (ln !== undefined) timelineUsersByLine.set(ln, { ref: formatLine(ln), line: ln, text: txt });
+    }
+    for (const d of droppedSample) {
+      if (!timelineUsersByLine.has(d.line)) {
+        const txt = extractNodeText(d.entry, params.index.replacements).trim();
+        if (txt) timelineUsersByLine.set(d.line, { ref: d.ref, line: d.line, text: txt });
+      }
+    }
+    const timelineUsers = [...timelineUsersByLine.values()].sort((a, b) => a.line - b.line);
+
     const droppedMap: JsonObject = {};
     for (const d of droppedSample) {
-      droppedMap[d.ref] = clipText(extractNodeText(d.entry, params.index.replacements), 500);
+      const userText = extractNodeText(d.entry, params.index.replacements);
+      const replyText = extractDroppedTurnReply(d.entryId, effectiveBranch, params.index);
+      const nextUser = timelineUsers.find((u) => u.line > d.line);
+      droppedMap[d.ref] = {
+        user: clipText(userText, 360),
+        assistant_reply_end: replyText ? clipTail(replyText, 320) : "(no assistant reply yet)",
+        ...(nextUser ? { next_user_turn: `${nextUser.ref}: ${clipText(nextUser.text, 180)}` } : {}),
+      };
     }
 
     const anchorsMap: JsonObject = {};
@@ -1349,16 +1446,11 @@ export class AmbientJevCoordinator {
       droppedHasOpenProb >= DROPPED_OPEN_THRESHOLD &&
       payloadCoversProb <= PAYLOAD_COVERS_FAIL_THRESHOLD
     ) {
-      let missedItems = droppedSample;
-      if (droppedSample.length > 1) {
-        const flagged = droppedSample.filter((d) => readBoolProb(answers, `missed_${d.ref}`) >= MISSED_ITEM_THRESHOLD);
-        if (flagged.length > 0) {
-          missedItems = flagged;
-        } else {
-          const knownFlagged = droppedSample.filter((d) => activeOpenIds.has(d.entryId));
-          if (knownFlagged.length > 0) missedItems = knownFlagged;
-        }
-      }
+      const missedItems =
+        droppedSample.length > 1
+          ? droppedSample.filter((d) => readBoolProb(answers, `missed_${d.ref}`) >= MISSED_ITEM_THRESHOLD)
+          : droppedSample;
+      if (missedItems.length > 0) {
       const excerpts = missedItems
         .map((d) => `${d.ref}: "${clipText(extractNodeText(d.entry, params.index.replacements), 120)}"`)
         .join("; ");
@@ -1394,6 +1486,7 @@ export class AmbientJevCoordinator {
           ...(keepingAnchor ? { recommendedAnchorRef: keepingAnchor.ref } : {}),
         },
       };
+      }
     }
 
     // Check 2: PREFER_SAFE_ANCHOR (Strict Option A)

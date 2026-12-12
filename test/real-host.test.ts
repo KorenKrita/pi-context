@@ -854,6 +854,7 @@ describe("pi-context real Pi host integration regressions", () => {
             let p = 0.05;
             if (k === "dropped_has_open_obligation") p = 0.95;
             if (k === "payload_covers_dropped") p = hasCarried ? 0.95 : 0.05;
+            if (k.startsWith("missed_")) p = hasCarried ? 0.05 : 0.95;
             out[k] = { type: "noul", noul: p };
           }
         }
@@ -974,6 +975,10 @@ describe("pi-context real Pi host integration regressions", () => {
             if (k === "payload_covers_dropped") {
               const carried = (st.carried_verbatim_refs ?? {}) as Record<string, unknown>;
               p = oldestRef && Boolean(carried[oldestRef]) ? 0.95 : 0.05;
+            }
+            if (k.startsWith("missed_")) {
+              const carried = (st.carried_verbatim_refs ?? {}) as Record<string, unknown>;
+              p = oldestRef && Boolean(carried[oldestRef]) ? 0.05 : 0.95;
             }
             out[k] = { type: "noul", noul: p };
           }
@@ -1099,6 +1104,10 @@ describe("pi-context real Pi host integration regressions", () => {
             if (k === "payload_covers_dropped") {
               const hasCarried = Boolean(st.carried_verbatim_refs && Object.keys(st.carried_verbatim_refs as Record<string, unknown>).length > 0);
               p = hasCarried ? 0.95 : 0.05;
+            }
+            if (k.startsWith("missed_")) {
+              const hasCarried = Boolean(st.carried_verbatim_refs && Object.keys(st.carried_verbatim_refs as Record<string, unknown>).length > 0);
+              p = hasCarried ? 0.05 : 0.95;
             }
             out[k] = { type: "noul", noul: p };
           }

@@ -726,4 +726,117 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     }
   });
 
+  test("8. Call Site B preflight enriches dropped_user_turns with reply/next_user_turn, resolves carried-node replies on origin branch, and avoids blind multi-item fallback below 0.70", async () => {
+    const h = createHarness({ ambientJev: { cacheDir: null } });
+    const sm = createFakeSession("sess-preflight-enrich");
+    sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
+    // Greeting anchor so we can graft to it cleanly
+    const u0 = sm.append({ type: "message", message: { role: "user", content: "你好" } } as any);
+    const a0 = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "你好呀" }] } } as any);
+
+    // Turn 1: wrong premise (later superseded by Turn 2) — also test origin-branch reply lookup after a branch_summary carries u1
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "检查 HMR 是否重跑 scan.ts" } } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "已核实：HMR 不会重跑 scan.ts，猜想不成立。" }] },
+    } as any);
+    // Aborted assistant turn must be ignored when extracting reply
+    sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "ABORTED_NOISE" }] },
+    } as any);
+
+    // Create a branch_summary carrying u1 verbatim onto a0, simulating a carried historical user node from a prior branch
+    const u1Idx0 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const u1LineNum = u1Idx0.lineById.get(u1.id)!;
+    sm.branchWithSummary(a0.id, "Carried u1", {
+      kind: "acm_graft",
+      headline: "Prior branch",
+      blocks: [
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: u1.id, line: u1LineNum } },
+        { kind: "synthesis", text: "Continuing after prior branch." },
+      ],
+    });
+
+    // Turn 2 on active branch retracts Turn 1 and asks for full-reload list (completed)
+    const u2 = sm.append({ type: "message", message: { role: "user", content: "行，那个猜想整个都错了，改查 full-reload 清单" } } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "full-reload 完整触发条件清单已梳理完毕。" }] },
+    } as any);
+    // Current user turn
+    sm.append({ type: "message", message: { role: "user", content: "现在继续核查生产构建隔离" } } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const a0Ref = `L${idx.lineById.get(a0.id)!}`;
+    const u1Ref = `L${idx.lineById.get(u1.id)!}`;
+    const u2Ref = `L${idx.lineById.get(u2.id)!}`;
+
+    let lastState: any = null;
+    let missedScores: Record<string, number> = {};
+    const makeCtx = (): any => ({
+      sessionManager: sm,
+      model: { contextWindow: 400_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, req: any) => {
+          lastState = req.state;
+          const answers: Record<string, any> = {
+            dropped_has_open_obligation: { type: "bool", probability: 0.80 },
+            payload_covers_dropped: { type: "bool", probability: 0.25 },
+            continues_anchor_thread: { type: "bool", probability: 0.90 },
+          };
+          for (const [k, p] of Object.entries(missedScores)) {
+            answers[k] = { type: "bool", probability: p };
+          }
+          return { stopReason: "stop", answers };
+        },
+      },
+    });
+
+    const graftTool = h.tools.get("acm_graft")!;
+    const runAttempt = async (callId: string, to: string) => {
+      const args = { to, headline: "Prior audits", payload: [{ ref: "current_user" }, { text: "Proceeding to build audit." }] };
+      const b = sm.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: callId, name: "acm_graft", arguments: args }] },
+      } as any);
+      const res = await graftTool.execute(callId, args, undefined, undefined, makeCtx());
+      sm.entries.pop();
+      sm.leafId = b.parentId;
+      await h.emit("agent_settled", { aborted: true }, makeCtx());
+      return res;
+    };
+
+    // Case A: Multi-item aggregate OR bias (open=0.80, cov=0.25) but EVERY per-item missed_* < 0.70 (including borderline 0.69) -> MUST allow (no blind fallback)
+    missedScores = { [`missed_${u1Ref}`]: 0.42, [`missed_${u2Ref}`]: 0.69 };
+    const rAllow = await runAttempt("tc-allow", a0Ref);
+    expect(rAllow.isError).toBeFalsy();
+
+    // Verify enriched dropped_user_turns state structure (both origin-branch carried u1 and active-branch u2)
+    const dropped = lastState.dropped_user_turns;
+    expect(typeof dropped[u1Ref]).toBe("object");
+    expect(dropped[u1Ref].user).toContain("检查 HMR 是否重跑 scan.ts");
+    expect(dropped[u1Ref].assistant_reply_end).toContain("猜想不成立");
+    expect(dropped[u1Ref].assistant_reply_end).not.toContain("ABORTED_NOISE");
+    expect(dropped[u1Ref].next_user_turn).toContain(`${u2Ref}:`);
+    expect(dropped[u1Ref].next_user_turn).toContain("猜想整个都错了");
+
+    expect(typeof dropped[u2Ref]).toBe("object");
+    expect(dropped[u2Ref].user).toContain("改查 full-reload 清单");
+    expect(dropped[u2Ref].assistant_reply_end).toContain("清单已梳理完毕");
+    expect(dropped[u2Ref].next_user_turn).toContain("现在继续核查生产构建隔离");
+
+    // Case B: One item crosses MISSED_ITEM_THRESHOLD (0.76 >= 0.70) -> blocks and cites ONLY that item
+    missedScores = { [`missed_${u1Ref}`]: 0.30, [`missed_${u2Ref}`]: 0.76 };
+    const rBlock = await runAttempt("tc-block", a0Ref);
+    expect(rBlock.isError).toBe(true);
+    expect(rBlock.details.code).toBe("DROPPED_OPEN_USER_THREAD");
+    expect(rBlock.content[0].text).toContain(u2Ref);
+    expect(rBlock.content[0].text).not.toContain(u1Ref);
+
+    // unused u0 reference guard
+    expect(u0.id).toBeTruthy();
+  });
+
 });
