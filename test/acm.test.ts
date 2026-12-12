@@ -3350,8 +3350,10 @@ describe("pi-context (ACM time-tree primitives)", () => {
     ]);
     expect(prep2.ok).toBe(true);
     if (prep2.ok) {
-      expect(prep2.prepared.targetId).toBe(setup.id);
-      expect(prep2.prepared.targetDisplay).toBe("root");
+      // Linear-chain fix: post-graft continuation with no new literal user turn anchors on g1 instead of collapsing to root.
+      const g1Line = idx2.lineById.get(g1Id)!;
+      expect(prep2.prepared.targetId).toBe(g1Id);
+      expect(prep2.prepared.targetDisplay).toBe(`L${g1Line}`);
       const synthBlock = prep2.prepared.blocks[0]!;
       expect(synthBlock.kind === "synthesis" && synthBlock.refs?.[0]?.entryId).toBe(curUser.id);
       const verbBlock = prep2.prepared.blocks[1]!;
@@ -3390,7 +3392,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     // Nested 3rd-level branch_summary referencing gB1 verbatim
     const idxB2 = buildSessionIndex(smB.getEntries(), smB.getSessionId(), smB.getBranch());
     const gB1Line = idxB2.lineById.get(gB1)!;
-    smB.branchWithSummary(
+    const gB2 = smB.branchWithSummary(
       t1Asst.id,
       "nested graft",
       {
@@ -3407,11 +3409,12 @@ describe("pi-context (ACM time-tree primitives)", () => {
     smB.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "more scouting" }] } } as any);
 
     const idxB3 = buildSessionIndex(smB.getEntries(), smB.getSessionId(), smB.getBranch());
+    const gB2Line = idxB3.lineById.get(gB2)!;
     const prepB = prepareGraft(idxB3, smB.getBranch(), "before_current_turn", "test branch", [{ ref: "current_user" }]);
     expect(prepB.ok).toBe(true);
     if (prepB.ok) {
-      expect(prepB.prepared.targetId).toBe(t1Asst.id);
-      expect(prepB.prepared.targetDisplay).toBe(`L${t1AsstLine}`);
+      expect(prepB.prepared.targetId).toBe(gB2);
+      expect(prepB.prepared.targetDisplay).toBe(`L${gB2Line}`);
       expect(prepB.prepared.blocks[0]?.kind === "verbatim" && prepB.prepared.blocks[0].ref.entryId).toBe(t2User.id);
     }
 

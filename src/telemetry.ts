@@ -10,9 +10,12 @@ import {
   extractNodeText,
   findNearestSafeEntry,
   getAssistantToolCallIds,
+  getPathToEntry,
   formatLine,
   isContentBearingEntry,
+  isSafeGraftTarget,
   previewText,
+  resolveBeforeCurrentTurnTarget,
   sliceEffectiveBranch,
   type AssistantUsageTokens,
   type SessionIndex,
@@ -198,6 +201,41 @@ export interface ArchiveHint {
   score: number;
 }
 
+export interface TurnTagSummary {
+  pivotsFromPrev?: boolean;
+  outcome?: "completed" | "partial_ongoing" | "dead_end" | "chat_or_ack";
+  defersFutureTopic?: boolean;
+  leavesUnaddressedAsk?: boolean;
+  setsStandingConstraint?: boolean;
+}
+
+export interface OpenLedgerItem {
+  entryId: string;
+  ref: string;
+  line: number;
+  kind: "deferred" | "unaddressed" | "constraint";
+  preview: string;
+}
+
+export interface ViewportAmbientContext {
+  turnTags?: ReadonlyMap<string, TurnTagSummary>;
+  openItems?: readonly OpenLedgerItem[];
+  priorSlot2EntryId?: string | null;
+}
+
+export interface SafeAnchorRecommendation {
+  slot: "before_current_turn" | "clean_phase_boundary" | "milestone_summary";
+  ref: string;
+  entryId: string;
+  line: number;
+  targetTokens: number;
+  shedTokens: number;
+  reason: string;
+  preview: string;
+  dropsOpenRefs: string[];
+  score: number;
+}
+
 export interface TelemetryConfig {
   /** Max token growth before emitting a mid-turn view (actual step = min(maxStepTokens, max(20k, floor(window * stepRatio)))). */
   maxStepTokens: number;
@@ -250,6 +288,7 @@ interface BranchSegment {
   writes: number;
   commits: number;
   baseEntryId: string;
+  endEntryId: string;
   basePreview: string;
   preview: string;
   replyPreview: string;
@@ -425,11 +464,18 @@ function countEffectiveAssistantToolCalls(entry: SessionEntry, replacements: Rea
   return count;
 }
 
-function compactSegments(segments: readonly ScaledSegment[], maxHead = 5, tailKeep = 2): ScaledSegment[] {
+function compactSegments(
+  segments: readonly ScaledSegment[],
+  maxHead = 5,
+  tailKeep = 2,
+  pinnedBaseIds?: ReadonlySet<string>,
+): ScaledSegment[] {
   if (segments.length <= maxHead + tailKeep) {
     return segments.map((s) => ({ ...s }));
   }
-  const boundaryLines = segments.filter((s) => s.isBoundary).map((s) => s.startLine);
+  const boundaryLines = segments
+    .filter((s) => s.isBoundary || pinnedBaseIds?.has(s.baseEntryId))
+    .map((s) => s.startLine);
   const keep = Math.min(tailKeep, segments.length);
   const head = segments.slice(0, segments.length - keep).map((s) => ({ ...s }));
   const tail = segments.slice(segments.length - keep).map((s) => ({ ...s }));
@@ -440,7 +486,15 @@ function compactSegments(segments: readonly ScaledSegment[], maxHead = 5, tailKe
     for (let i = 0; i < head.length - 1; i++) {
       const left = head[i]!;
       const right = head[i + 1]!;
-      if (left.isBoundary || right.isBoundary || left.endLine > right.startLine) continue;
+      if (
+        left.isBoundary ||
+        right.isBoundary ||
+        pinnedBaseIds?.has(left.baseEntryId) ||
+        pinnedBaseIds?.has(right.baseEntryId) ||
+        left.endLine > right.startLine
+      ) {
+        continue;
+      }
       if (boundaryLines.some((bl) => bl >= left.startLine && bl <= right.endLine)) continue;
       const sum = left.scaledTokens + right.scaledTokens;
       if (sum < bestSum) {
@@ -452,6 +506,7 @@ function compactSegments(segments: readonly ScaledSegment[], maxHead = 5, tailKe
     const a = head[bestIdx]!;
     const b = head[bestIdx + 1]!;
     a.endLine = b.endLine;
+    a.endEntryId = b.endEntryId;
     a.scaledTokens += b.scaledTokens;
     a.scaledTool += b.scaledTool;
     a.tokens += b.tokens;
@@ -887,6 +942,7 @@ function collectBranchMetrics(
         writes: writesCount,
         commits: commitsCount,
         baseEntryId: e.id,
+        endEntryId: e.id,
         basePreview: preview,
         preview,
         replyPreview: "",
@@ -903,6 +959,7 @@ function collectBranchMetrics(
       curTurnNonUserTokens = 0;
     } else {
       curSeg.endLine = line;
+      curSeg.endEntryId = e.id;
       curSeg.tokens += tok;
       if (isTool) curSeg.toolTokens += tok;
       curSeg.toolCalls += entryToolCalls;
@@ -1158,6 +1215,255 @@ function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[
   ];
 }
 
+function estimateTargetTokensAtEntry(
+  m: BranchMetrics,
+  targetEntryId: string,
+  cumTokensByEndEntryId: ReadonlyMap<string, number>,
+): number {
+  const segTok = cumTokensByEndEntryId.get(targetEntryId);
+  if (segTok !== undefined) return segTok;
+  const targetPath = new Set(getPathToEntry(m.index.byId, targetEntryId).map((e) => e.id));
+  let rawSum = 0;
+  for (const item of m.visibleItems) {
+    if (targetPath.has(item.id)) rawSum += item.tok;
+  }
+  return Math.max(m.overheadTokens, m.overheadTokens + Math.round(rawSum * m.liveScale));
+}
+
+function computeDroppedOpenRefsForTarget(
+  m: BranchMetrics,
+  targetEntryId: string,
+  openItems: readonly OpenLedgerItem[],
+  excludeEntryId?: string,
+): string[] {
+  if (openItems.length === 0) return [];
+  const pathIds = new Set(getPathToEntry(m.index.byId, targetEntryId).map((e) => e.id));
+  const dropped: string[] = [];
+  for (const item of openItems) {
+    if (excludeEntryId && item.entryId === excludeEntryId) continue;
+    if (!pathIds.has(item.entryId)) dropped.push(item.ref);
+  }
+  return dropped;
+}
+
+function selectSafeAnchorsFromMetrics(
+  m: BranchMetrics,
+  branch: readonly SessionEntry[],
+  contextWindow: number,
+  ambient: ViewportAmbientContext | undefined,
+  isMidTurn: boolean,
+): {
+  anchors: SafeAnchorRecommendation[];
+  slot2EntryId: string | null;
+  pinnedBaseIds: Set<string>;
+} {
+  const pinnedBaseIds = new Set<string>();
+  const openItems = ambient?.openItems ?? [];
+  for (const item of openItems) pinnedBaseIds.add(item.entryId);
+
+  if (m.segments.length === 0 || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+    return { anchors: [], slot2EntryId: null, pinnedBaseIds };
+  }
+
+  const minShedTokens = Math.max(20_000, Math.floor(contextWindow * 0.025));
+  const maxTargetTokens = Math.floor(contextWindow * 0.70);
+  const cumTokens: number[] = [];
+  const cumTokensByEndEntryId = new Map<string, number>();
+  let running = m.overheadTokens;
+  for (let i = 0; i < m.segments.length; i++) {
+    const seg = m.segments[i]!;
+    running += seg.scaledTokens;
+    cumTokens.push(running);
+    cumTokensByEndEntryId.set(seg.endEntryId, running);
+  }
+
+  const lastSeg = m.segments[m.segments.length - 1]!;
+  const currentTurnBaseId = lastSeg.isUserTurn ? lastSeg.baseEntryId : undefined;
+  const anchors: SafeAnchorRecommendation[] = [];
+  const usedEntryIds = new Set<string>();
+
+  // Slot 1: before_current_turn (keeps prior lineage, sheds trailing work)
+  const bct = resolveBeforeCurrentTurnTarget(m.index, branch);
+  if (bct.targetId && bct.targetDisplay !== "root" && isSafeGraftTarget(m.index.byId, bct.targetId).safe) {
+    const targetTokens = estimateTargetTokensAtEntry(m, bct.targetId, cumTokensByEndEntryId);
+    const shedTokens = Math.max(0, m.totalTokens - targetTokens);
+    const midTurnHeavy = isMidTurn && (lastSeg.scaledTokens >= 25_000 || m.currentTurnSteps.length >= 6);
+    if (targetTokens <= maxTargetTokens && (shedTokens >= minShedTokens || midTurnHeavy)) {
+      const targetLine = m.index.lineById.get(bct.targetId) ?? 0;
+      const targetEntry = m.index.byId.get(bct.targetId);
+      const isSummary = targetEntry?.type === "branch_summary";
+      const segForBct = m.segments.find((s) => s.endEntryId === bct.targetId || s.baseEntryId === bct.targetId);
+      if (segForBct) pinnedBaseIds.add(segForBct.baseEntryId);
+      anchors.push({
+        slot: "before_current_turn",
+        ref: bct.targetDisplay,
+        entryId: bct.targetId,
+        line: targetLine,
+        targetTokens,
+        shedTokens,
+        reason: isSummary ? "before_current_turn (keeps prior summary)" : "before_current_turn (keeps prior turns)",
+        preview: segForBct?.preview ?? "",
+        dropsOpenRefs: computeDroppedOpenRefsForTarget(m, bct.targetId, openItems, currentTurnBaseId),
+        score: 100,
+      });
+      usedEntryIds.add(bct.targetId);
+    }
+  }
+
+  // Slot 2: best clean semantic phase boundary (drops 0 open obligations)
+  const turnTags = ambient?.turnTags;
+  const phaseCandidates: SafeAnchorRecommendation[] = [];
+  const maxSegIdx = m.segments.length - 2; // strictly prior to trailing segment
+  for (let i = 0; i <= maxSegIdx; i++) {
+    const seg = m.segments[i]!;
+    const entryId = seg.endEntryId;
+    if (usedEntryIds.has(entryId)) continue;
+    if (!isSafeGraftTarget(m.index.byId, entryId).safe) continue;
+    const targetTokens = cumTokens[i]!;
+    const shedTokens = Math.max(0, m.totalTokens - targetTokens);
+    if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
+    const dropsOpenRefs = computeDroppedOpenRefsForTarget(m, entryId, openItems, currentTurnBaseId);
+    if (dropsOpenRefs.length > 0) continue;
+
+    const segTag = turnTags?.get(seg.baseEntryId);
+    const nextSeg = m.segments[i + 1];
+    const nextTag = nextSeg ? turnTags?.get(nextSeg.baseEntryId) : undefined;
+
+    let score = Math.min(4, Math.floor(shedTokens / 50_000));
+    if (nextTag?.pivotsFromPrev) score += 3;
+    if (segTag?.outcome === "completed" || seg.commits > 0) score += 2;
+    if (nextTag?.outcome === "dead_end") score += 2;
+    if (targetTokens > contextWindow * 0.45) score -= 2;
+
+    let reason = `keeps through L${seg.endLine}`;
+    if (nextTag?.pivotsFromPrev) reason = "before topic shift";
+    else if (nextTag?.outcome === "dead_end") reason = "before dead-end";
+    else if (segTag?.outcome === "completed") reason = "task completed";
+    else if (seg.commits > 0) reason = "after commit";
+    else if (seg.isBoundary) reason = "prior summary milestone";
+
+    phaseCandidates.push({
+      slot: "clean_phase_boundary",
+      ref: formatLine(seg.endLine),
+      entryId,
+      line: seg.endLine,
+      targetTokens,
+      shedTokens,
+      reason,
+      preview: seg.preview,
+      dropsOpenRefs,
+      score,
+    });
+  }
+
+  let slot2: SafeAnchorRecommendation | null = null;
+  if (phaseCandidates.length > 0) {
+    phaseCandidates.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.shedTokens - a.shedTokens));
+    const best = phaseCandidates[0]!;
+    const priorId = ambient?.priorSlot2EntryId;
+    const priorCand = priorId ? phaseCandidates.find((c) => c.entryId === priorId) : undefined;
+    slot2 = priorCand && best.score < priorCand.score + 2 ? priorCand : best;
+    anchors.push(slot2);
+    usedEntryIds.add(slot2.entryId);
+    const segForSlot2 = m.segments.find((s) => s.endEntryId === slot2!.entryId);
+    if (segForSlot2) pinnedBaseIds.add(segForSlot2.baseEntryId);
+  }
+
+  // Slot 3: deep milestone branch_summary (when distinct and meaningfully deeper than Slot 2)
+  for (let i = maxSegIdx; i >= 0; i--) {
+    const seg = m.segments[i]!;
+    if (!seg.isBoundary) continue;
+    const entry = m.index.byId.get(seg.endEntryId);
+    if (!entry || entry.type !== "branch_summary") continue;
+    if (usedEntryIds.has(seg.endEntryId)) continue;
+    if (!isSafeGraftTarget(m.index.byId, seg.endEntryId).safe) continue;
+    const targetTokens = cumTokens[i]!;
+    const shedTokens = Math.max(0, m.totalTokens - targetTokens);
+    if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
+    if (slot2 && shedTokens < slot2.shedTokens + 40_000) continue;
+    const dropsOpenRefs = computeDroppedOpenRefsForTarget(m, seg.endEntryId, openItems, currentTurnBaseId);
+    anchors.push({
+      slot: "milestone_summary",
+      ref: formatLine(seg.endLine),
+      entryId: seg.endEntryId,
+      line: seg.endLine,
+      targetTokens,
+      shedTokens,
+      reason: "prior summary milestone",
+      preview: seg.preview,
+      dropsOpenRefs,
+      score: 0,
+    });
+    usedEntryIds.add(seg.endEntryId);
+    pinnedBaseIds.add(seg.baseEntryId);
+    break;
+  }
+
+  return { anchors, slot2EntryId: slot2?.entryId ?? null, pinnedBaseIds };
+}
+
+/**
+ * Pure synchronous helper computing eligible safe graft anchors for a branch, shared between
+ * `<acm_view>` rendering and `acm_graft` preflight evaluation.
+ */
+export function computeEligibleSafeAnchors(
+  branch: readonly SessionEntry[],
+  allEntries: readonly SessionEntry[],
+  sessionId: string,
+  contextWindow: number,
+  ambient?: ViewportAmbientContext,
+  systemProjection?: EffectiveSystemProjection,
+  isMidTurn = true,
+): {
+  anchors: SafeAnchorRecommendation[];
+  totalTokens: number;
+  overheadTokens: number;
+  pastRedline: boolean;
+} {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
+    return { anchors: [], totalTokens: 0, overheadTokens: 0, pastRedline: false };
+  }
+  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection);
+  const redlineThreshold = Math.floor(contextWindow * DEFAULT_TELEMETRY_CONFIG.redlineRatio);
+  const { anchors } = selectSafeAnchorsFromMetrics(m, branch, contextWindow, ambient, isMidTurn);
+  return {
+    anchors,
+    totalTokens: m.totalTokens,
+    overheadTokens: m.overheadTokens,
+    pastRedline: m.totalTokens >= redlineThreshold,
+  };
+}
+
+function formatOpenItemsLines(openItems?: readonly OpenLedgerItem[]): string[] {
+  if (!openItems || openItems.length === 0) return [];
+  return [
+    `open/deferred:`,
+    ...openItems.slice(0, 6).map((item) => `  ${item.ref} [${item.kind}] "${previewText(item.preview, 72)}"`),
+  ];
+}
+
+function formatSafeAnchorsLines(
+  anchors: readonly SafeAnchorRecommendation[],
+  overheadTokens: number,
+  totalTokens: number,
+  pastRedline: boolean,
+): string[] {
+  if (anchors.length === 0) return [];
+  const lines: string[] = [`safe anchors (prefix KV-cached):`];
+  for (const a of anchors) {
+    const warn = a.dropsOpenRefs.length > 0 ? ` · drops open ${a.dropsOpenRefs.join(", ")}` : "";
+    lines.push(
+      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (sheds ~${fmtK(a.shedTokens)} · cached${warn})`,
+    );
+  }
+  const rootShed = Math.max(0, totalTokens - overheadTokens);
+  const rootNote = pastRedline
+    ? `0% cached · redline bypass`
+    : `0% cached · topic reset only (needs { forceRoot: true } on same thread)`;
+  lines.push(`  root  resets ancestry -> ~${fmtK(overheadTokens)} tok (sheds ~${fmtK(rootShed)} · ${rootNote})`);
+  return lines;
+}
+
 export interface TurnViewportDiagnostics {
   decision: "injected_expanded" | "injected_compact" | "injected_hints_only" | "suppressed";
   triggerReason?: "redline" | "fog" | "tokens_bucket" | "hints_only";
@@ -1179,6 +1485,9 @@ export interface TurnViewportDiagnostics {
   priorSegmentCount?: number;
   compactedSegmentCount?: number;
   archiveHintsAttached: number;
+  selectedAnchorRefs?: string[];
+  slot2EntryId?: string | null;
+  openItemCount?: number;
   viewChars?: number;
   viewTokens?: number;
 }
@@ -1191,6 +1500,7 @@ export function buildTurnViewportWithDiagnostics(
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
   archiveHints?: readonly ArchiveHint[],
   systemProjection?: EffectiveSystemProjection,
+  ambient?: ViewportAmbientContext,
 ): { text: string | null; diagnostics: TurnViewportDiagnostics } {
   const hintCount = archiveHints?.length ?? 0;
   if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
@@ -1314,8 +1624,17 @@ export function buildTurnViewportWithDiagnostics(
     };
   }
 
-  const shownPrior = compactSegments(priorSegments, 5, 2);
+  const { anchors, slot2EntryId, pinnedBaseIds } = selectSafeAnchorsFromMetrics(
+    m,
+    branch,
+    contextWindow,
+    ambient,
+    false,
+  );
+  const shownPrior = compactSegments(priorSegments, 5, 2, pinnedBaseIds);
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
+  const openLines = formatOpenItemsLines(ambient?.openItems);
+  const anchorLines = formatSafeAnchorsLines(anchors, m.overheadTokens, m.totalTokens, pastRedline);
 
   const branchHead = pastRedline
     ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (HARD REDLINE — window ceiling reached)`
@@ -1335,6 +1654,8 @@ export function buildTurnViewportWithDiagnostics(
     `prior context (~${fmtK(priorTotalTokens)} tokens):`,
     ...shownPrior.map((s) => formatSegmentLine(s)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
+    ...openLines,
+    ...anchorLines,
     ...hintLines,
     ...(footer ? [footer] : []),
     `</acm_view>`,
@@ -1354,6 +1675,9 @@ export function buildTurnViewportWithDiagnostics(
       crossedToolBucket,
       priorSegmentCount: priorSegments.length,
       compactedSegmentCount: shownPrior.length,
+      ...(anchors.length > 0 ? { selectedAnchorRefs: anchors.map((a) => a.ref) } : {}),
+      slot2EntryId,
+      openItemCount: ambient?.openItems?.length ?? 0,
       viewChars: text.length,
       viewTokens: estimateTextTokens(text),
     },
@@ -1368,6 +1692,7 @@ export function buildTurnViewport(
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
   archiveHints?: readonly ArchiveHint[],
   systemProjection?: EffectiveSystemProjection,
+  ambient?: ViewportAmbientContext,
 ): string | null {
   return buildTurnViewportWithDiagnostics(
     branch,
@@ -1377,6 +1702,7 @@ export function buildTurnViewport(
     cfg,
     archiveHints,
     systemProjection,
+    ambient,
   ).text;
 }
 
@@ -1414,6 +1740,9 @@ export interface MidTurnViewportDiagnostics {
   stepTokensThreshold?: number;
   priorSegmentCount?: number;
   compactedSegmentCount?: number;
+  selectedAnchorRefs?: string[];
+  slot2EntryId?: string | null;
+  openItemCount?: number;
   viewChars?: number;
   viewTokens?: number;
 }
@@ -1426,6 +1755,7 @@ export function evaluateMidTurnViewportWithDiagnostics(
   baseline: MidTurnBaseline | ReadonlyMap<string, MidTurnBaseline> | undefined,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
   systemProjection?: EffectiveSystemProjection,
+  ambient?: ViewportAmbientContext,
 ): { result: MidTurnViewportResult | null; diagnostics: MidTurnViewportDiagnostics } {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
     return {
@@ -1547,8 +1877,17 @@ export function evaluateMidTurnViewportWithDiagnostics(
       ? `branch: ~${fmtK(m.totalTokens)} tokens (in fog zone)`
       : `branch: ~${fmtK(m.totalTokens)} tokens`;
 
-  const shownPrior = priorSegments.length > 0 ? compactSegments(priorSegments, 4, 2) : [];
+  const { anchors, slot2EntryId, pinnedBaseIds } = selectSafeAnchorsFromMetrics(
+    m,
+    branch,
+    contextWindow,
+    ambient,
+    true,
+  );
+  const shownPrior = priorSegments.length > 0 ? compactSegments(priorSegments, 4, 2, pinnedBaseIds) : [];
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
+  const openLines = formatOpenItemsLines(ambient?.openItems);
+  const anchorLines = formatSafeAnchorsLines(anchors, m.overheadTokens, m.totalTokens, pastRedline);
 
   const curRange = lastSeg.startLine === lastSeg.endLine ? `L${lastSeg.startLine}` : `L${lastSeg.startLine}..L${lastSeg.endLine}`;
   const curBits: string[] = [`${stepCount} ${stepCount === 1 ? "step" : "steps"}`];
@@ -1568,6 +1907,8 @@ export function evaluateMidTurnViewportWithDiagnostics(
 
   lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);
   lines.push(...formatMidTurnStepLines(m.currentTurnSteps, 3, 3));
+  lines.push(...openLines);
+  lines.push(...anchorLines);
   if (pastRedline) {
     lines.push(
       `HARD REDLINE: cross via acm.graft before any further tool calls or work (VM bindings clear by default — pass { preserveVm: true } to keep them; clearing bindings does not delete @pN pages; work resumes immediately on the lighter branch) — do not defer into host compaction.`,
@@ -1598,6 +1939,9 @@ export function evaluateMidTurnViewportWithDiagnostics(
       decision: "injected_expanded",
       triggerReason: reason === "tokens" ? "tokens_delta" : reason,
       compactedSegmentCount: shownPrior.length,
+      ...(anchors.length > 0 ? { selectedAnchorRefs: anchors.map((a) => a.ref) } : {}),
+      slot2EntryId,
+      openItemCount: ambient?.openItems?.length ?? 0,
       viewChars: text.length,
       viewTokens,
     },

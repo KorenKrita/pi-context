@@ -14,10 +14,10 @@ import {
   formatLine,
   getPathToEntry,
   isContentBearingEntry,
-  isConversationalEntry,
   isSafeGraftTarget,
   makeDurableRef,
   parseLineRef,
+  resolveBeforeCurrentTurnTarget,
   resolveDurableRefLine,
   resolveSetupRootId,
   sliceEffectiveBranch,
@@ -399,33 +399,79 @@ function findLatestVisibleContentEntryBefore(
   return null;
 }
 
-function resolveBeforeCurrentTurnTarget(
+/**
+ * Collects all non-hidden user entries currently visible on `activeBranch` (either directly or
+ * carried verbatim through a `branch_summary` on `activeBranch`) that will be absent from
+ * `ancestry(targetId)` and NOT carried verbatim by `blocks`.
+ * Returned in ascending chronological line order.
+ */
+export function collectDroppedUserEntries(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
-  effectiveBranch: readonly SessionEntry[],
-): { targetId: string | null; targetDisplay: string } {
-  const latestUser = findLatestVisibleUserEntry(index, effectiveBranch);
-  if (latestUser) {
-    const activeIdx = activeBranch.findIndex((e) => e.id === latestUser.anchorEntry.id);
-    const effectiveIds = new Set(effectiveBranch.map((e) => e.id));
-    for (let i = activeIdx - 1; i >= 0; i--) {
-      const entry = activeBranch[i]!;
-      if (!effectiveIds.has(entry.id)) continue;
-      if (index.hiddenIds.has(entry.id)) continue;
-      if (!isConversationalEntry(entry)) continue;
-      if (isSafeGraftTarget(index.byId, entry.id).safe) {
-        const line = index.lineById.get(entry.id);
-        return {
-          targetId: entry.id,
-          targetDisplay: line !== undefined ? formatLine(line) : "root",
-        };
+  targetId: string | null,
+  blocks: readonly GraftBlock[],
+): Array<{ entry: SessionEntry; entryId: string; line: number; ref: string }> {
+  const effectiveActive = sliceEffectiveBranch(activeBranch);
+
+  // Build set of user entry IDs that remain visible via target ancestry (direct or carried in surviving grafts).
+  const retainedUserIds = new Set<string>();
+  if (targetId) {
+    const targetPath = sliceEffectiveBranch(getPathToEntry(index.byId, targetId));
+    for (const e of targetPath) {
+      if (index.hiddenIds.has(e.id)) continue;
+      if (e.type === "message" && e.message.role === "user") {
+        retainedUserIds.add(e.id);
+      } else if (e.type === "branch_summary") {
+        collectCarriedUserIdsInGraft(index, e, retainedUserIds);
       }
     }
   }
-  return {
-    targetId: resolveSetupRootId(activeBranch),
-    targetDisplay: "root",
+
+  // Add user entry IDs carried verbatim by the new graft's blocks.
+  const inspectRef = (ref: DurableRef) => {
+    if (!resolveDurableRefLine(ref, index)) return;
+    const target = index.byId.get(ref.entryId);
+    if (!target || index.hiddenIds.has(target.id)) return;
+    if (target.type === "message" && target.message.role === "user") {
+      retainedUserIds.add(target.id);
+    } else if (target.type === "branch_summary") {
+      collectCarriedUserIdsInGraft(index, target, retainedUserIds);
+    }
   };
+  for (const block of blocks) {
+    if (block.kind === "verbatim") {
+      inspectRef(block.ref);
+    } else if (block.kind === "verbatim_range") {
+      for (const r of block.refs) inspectRef(r);
+    }
+  }
+
+  // Collect all user entries visible on activeBranch that are NOT retained.
+  const seenDropped = new Set<string>();
+  const dropped: Array<{ entry: SessionEntry; entryId: string; line: number; ref: string }> = [];
+  const considerUserId = (userId: string) => {
+    if (retainedUserIds.has(userId) || seenDropped.has(userId) || index.hiddenIds.has(userId)) return;
+    const entry = index.byId.get(userId);
+    const line = index.lineById.get(userId);
+    if (!entry || line === undefined) return;
+    if (entry.type !== "message" || entry.message.role !== "user") return;
+    seenDropped.add(userId);
+    dropped.push({ entry, entryId: userId, line, ref: formatLine(line) });
+  };
+
+  for (const entry of effectiveActive) {
+    if (index.hiddenIds.has(entry.id)) continue;
+    if (entry.type === "message" && entry.message.role === "user") {
+      considerUserId(entry.id);
+    } else if (entry.type === "branch_summary") {
+      const carried = new Set<string>();
+      collectCarriedUserIdsInGraft(index, entry, carried);
+      for (const uid of carried) considerUserId(uid);
+    }
+  }
+
+  dropped.sort((a, b) => a.line - b.line);
+  return dropped;
 }
 
 export function prepareGraft(

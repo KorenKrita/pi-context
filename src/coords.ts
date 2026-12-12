@@ -318,6 +318,68 @@ export function findNearestSafeEntry(
   return null;
 }
 
+/**
+ * Resolves the `"before_current_turn"` graft target along the active branch:
+ * - If a non-hidden `branch_summary` appears after the latest literal `user` turn (post-graft
+ *   continuation with no new user message yet), anchors on that `branch_summary` when safe so
+ *   repeated grafts form a linear `summary_1 -> summary_2` chain instead of collapsing to `"root"`.
+ * - Otherwise, anchors on the nearest safe conversational entry strictly before the latest literal
+ *   `user` turn, falling back to `resolveSetupRootId` (`"root"`) on the first turn.
+ */
+export function resolveBeforeCurrentTurnTarget(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  effectiveBranch: readonly SessionEntry[] = sliceEffectiveBranch(activeBranch),
+): { targetId: string | null; targetDisplay: string } {
+  const effectiveIds = new Set(effectiveBranch.map((e) => e.id));
+  for (let i = effectiveBranch.length - 1; i >= 0; i--) {
+    const entry = effectiveBranch[i]!;
+    if (index.hiddenIds.has(entry.id)) continue;
+    if (entry.type === "branch_summary") {
+      if (isSafeGraftTarget(index.byId, entry.id).safe) {
+        const line = index.lineById.get(entry.id);
+        return {
+          targetId: entry.id,
+          targetDisplay: line !== undefined ? formatLine(line) : "root",
+        };
+      }
+      // Unsafe branch_summary (e.g., dangling pre-summary toolCall): search strictly before it.
+      const activeIdx = activeBranch.findIndex((e) => e.id === entry.id);
+      for (let j = activeIdx - 1; j >= 0; j--) {
+        const prev = activeBranch[j]!;
+        if (!effectiveIds.has(prev.id) || index.hiddenIds.has(prev.id) || !isConversationalEntry(prev)) continue;
+        if (isSafeGraftTarget(index.byId, prev.id).safe) {
+          const line = index.lineById.get(prev.id);
+          return {
+            targetId: prev.id,
+            targetDisplay: line !== undefined ? formatLine(line) : "root",
+          };
+        }
+      }
+      break;
+    }
+    if (entry.type === "message" && entry.message.role === "user") {
+      const activeIdx = activeBranch.findIndex((e) => e.id === entry.id);
+      for (let j = activeIdx - 1; j >= 0; j--) {
+        const prev = activeBranch[j]!;
+        if (!effectiveIds.has(prev.id) || index.hiddenIds.has(prev.id) || !isConversationalEntry(prev)) continue;
+        if (isSafeGraftTarget(index.byId, prev.id).safe) {
+          const line = index.lineById.get(prev.id);
+          return {
+            targetId: prev.id,
+            targetDisplay: line !== undefined ? formatLine(line) : "root",
+          };
+        }
+      }
+      break;
+    }
+  }
+  return {
+    targetId: resolveSetupRootId(activeBranch),
+    targetDisplay: "root",
+  };
+}
+
 export function entryRole(entry: SessionEntry): string {
   if (entry.type === "branch_summary") return "summary";
   if (entry.type === "compaction") return "compaction";

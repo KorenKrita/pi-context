@@ -259,7 +259,7 @@ const GraftParams = Type.Object({
   to: Type.String({
     minLength: 1,
     description:
-      '"before_current_turn" (mid-turn: shed this turn\'s trail while keeping prior lineage), safe "L<n>" (trim/rewind to keep path up to L<n>, or leap to another branch tip), or "root" (step back to setup when no prior path serves as a whole).',
+      'Preferred: "before_current_turn" (mid-turn: keep prior lineage/summary cached and shed this turn) or a safe "L<n>" anchor from <acm_view> / acm.path(). Use "root" only when pivoting to an unrelated topic (blocked on the same thread unless forceRoot: true).',
   }),
   headline: Type.String({
     minLength: 1,
@@ -280,6 +280,12 @@ const GraftParams = Type.Object({
     Type.Boolean({
       description:
         "Keep departed codemode VM top-level bindings alive across the crossing (default false: clears prior bindings; pass true to preserve them).",
+    }),
+  ),
+  forceRoot: Type.Optional(
+    Type.Boolean({
+      description:
+        'Confirm an intentional "root" reset when continuing the same thread despite eligible safe anchors (default false).',
     }),
   ),
 });
