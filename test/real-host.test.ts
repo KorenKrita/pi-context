@@ -1518,7 +1518,7 @@ describe("pi-context real Pi host integration regressions", () => {
         const sibReqText = JSON.stringify(host.llm.requests[reqsBeforeSib] ?? {});
         expect(sibReqText).not.toContain(`${hopUserRef} [constraint]`);
 
-        // SC3: independent followUp custom_message running synthesis-only graft onto toolResult must NOT overwrite human reply
+        // SC3: independent followUp custom_message running synthesis-only graft onto toolResult must recover the departed human reply and NEVER overwrite it with UNRELATED_NIGHTLY_REPORT
         await host.session.navigateTree(anchorLeaf, { summarize: false });
         q.push({ tool: "read", id: "sc3-rd", args: { path: "note.txt" } }, { text: "HUMAN_REPLY_NO_SUDO" });
         await host.session.prompt("Check sudo requirement in note.");
@@ -1541,7 +1541,7 @@ describe("pi-context real Pi host integration regressions", () => {
         );
         await host.session.prompt("Run unrelated check.");
         const sc3Pre = host.llm.systemOneRequests.slice(sysBeforeSc3).find((r) => Boolean((r.state as Record<string, unknown>)?.dropped_user_turns));
-        expect(((sc3Pre?.state as Record<string, unknown>)?.dropped_user_turns as Record<string, Record<string, string>>)?.[sc3UserRef]?.assistant_reply_end).toBe("(no assistant reply yet)");
+        expect(((sc3Pre?.state as Record<string, unknown>)?.dropped_user_turns as Record<string, Record<string, string>>)?.[sc3UserRef]?.assistant_reply_end).toBe("HUMAN_REPLY_NO_SUDO");
       } finally {
         await host.dispose();
       }
@@ -2050,6 +2050,212 @@ describe("pi-context real Pi host integration regressions", () => {
           await host.dispose();
         }
       }
+    }
+  });
+
+  test("R1 A1/A2/A3/INC2/INC4/SC2 (real host): same-op retry error scoping, partial_ongoing & rewind-off-source preflight, safe-tool-anchor reply recovery, and Call Site B per-tier carried prioritization + synthesis-only summary", async () => {
+    const q: ScriptedReply[] = [];
+    let partialTurnAsk = "";
+    const host = await createRealPiHost({
+      queue: q,
+      ambientJev: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const st = (body.state ?? {}) as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const [k, def] of Object.entries(qs)) {
+          if (def.type === "choice") {
+            const ks = Object.keys(def.criteria ?? {});
+            const ask = String(st.turn_user_ask ?? "");
+            const chosen =
+              k === "turn_outcome" && partialTurnAsk && ask.includes(partialTurnAsk)
+                ? "partial_ongoing"
+                : ks.includes("completed")
+                  ? "completed"
+                  : ks[0]!;
+            out[k] = {
+              type: "choice",
+              choice: chosen,
+              probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.94 : 0.03])),
+              confidence: 0.94,
+            };
+          } else if (def.type === "noul") {
+            const synth = String(st.graft_synthesis ?? "");
+            const allowGraft = synth.includes("SYNTH_HEAD");
+            const p =
+              k === "dropped_has_open_obligation"
+                ? allowGraft ? 0.05 : 0.92
+                : k === "payload_covers_dropped"
+                  ? allowGraft ? 0.95 : 0.1
+                  : k.startsWith("missed_")
+                    ? allowGraft ? 0.05 : 0.9
+                    : 0.05;
+            out[k] = { type: "noul", noul: p };
+          }
+        }
+        return out;
+      },
+    });
+    const refOf = (id: string) => `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch()).lineById.get(id)!}`;
+    const waitUntil = async (fn: () => boolean) => {
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("waitUntil timeout");
+    };
+    const tagReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.turn_outcome));
+    const preReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.dropped_has_open_obligation));
+    const depReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status));
+
+    try {
+      // A1: read("missing-config.json") fails, then unrelated read("note.txt") succeeds -> STILL 1 unresolved error
+      const tags0 = tagReqs().length;
+      q.push(
+        { tool: "read", id: "a1-miss", args: { path: "missing-config.json" } },
+        { tool: "read", id: "a1-note", args: { path: "note.txt" } },
+        { text: "Config missing; read note only." },
+      );
+      await host.session.prompt("Inspect missing-config.json and note.txt.");
+      await waitUntil(() => tagReqs().length > tags0);
+      expect((tagReqs()[tags0]!.state as { turn_effects: string }).turn_effects).toBe("0 writes, 0 commits, 1 unresolved errors");
+
+      // A1 positive: same-operation retry in subsequent batch clears earlier failure -> 0 unresolved errors
+      const tags1 = tagReqs().length;
+      q.push(
+        { tool: "read", id: "a1-retry-1", args: { path: "transient-retry.txt" } },
+        { tool: "write", id: "a1-mk", args: { path: "transient-retry.txt", content: "ok" } },
+        { tool: "read", id: "a1-retry-2", args: { path: "transient-retry.txt" } },
+        { text: "Recovered read succeeded." },
+      );
+      await host.session.prompt("Create and read transient-retry.txt.");
+      await waitUntil(() => tagReqs().length > tags1);
+      expect((tagReqs()[tags1]!.state as { turn_effects: string }).turn_effects).toBe("0 writes, 0 commits, 0 unresolved errors");
+
+      // A2: carried turn tagged partial_ongoing (0 open bool flags) MUST NOT be skipped by Call Site C
+      partialTurnAsk = "Audit backup inventory and await restore sign-off";
+      const tags2 = tagReqs().length;
+      q.push({ text: "Inventory done; restore still awaits approval." });
+      await host.session.prompt(partialTurnAsk);
+      await waitUntil(() => tagReqs().length > tags2);
+      const partialU = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const partialRef = refOf(partialU.id);
+      q.push(
+        { tool: "acm_graft", id: "a2-carry", args: { to: "root", forceRoot: true, headline: "carry-partial", payload: [{ ref: partialRef }, { ref: "current_user" }, { text: "Continue." }] } },
+        { text: "Carried partial turn." },
+      );
+      await host.session.prompt("Carry audit inventory forward.");
+      const preBeforeA2 = preReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "a2-drop", args: { to: "root", forceRoot: true, headline: "drop-partial", payload: [{ text: "Switch task." }] } },
+        { text: "Blocked drop." },
+      );
+      await host.session.prompt("Drop audit inventory.");
+      expect(preReqs().length).toBeGreaterThan(preBeforeA2);
+      expect((preReqs()[preBeforeA2]!.state as { dropped_user_turns?: Record<string, unknown> }).dropped_user_turns?.[partialRef]).toBeDefined();
+
+      // SC2: completed turn rewound via /tree before its terminal reply -> carrying it verbatim MUST NOT trust off-source completed tag
+      partialTurnAsk = "";
+      const tags3 = tagReqs().length;
+      q.push(
+        { tool: "read", id: "sc2-r1", args: { path: "note.txt" } },
+        { text: "SC2_ORIGINAL_COMPLETED_REPLY" },
+      );
+      await host.session.prompt("SC2 read note and summarize.");
+      await waitUntil(() => tagReqs().length > tags3);
+      const sc2Branch = host.sm.getBranch();
+      const sc2User = [...sc2Branch].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const sc2ToolRes = [...sc2Branch].reverse().find((e) => e.type === "message" && e.message.role === "toolResult")!;
+      const sc2UserRef = refOf(sc2User.id);
+      await host.session.navigateTree(sc2ToolRes.id, { summarize: false });
+      q.push(
+        { tool: "acm_graft", id: "sc2-carry", args: { to: "root", forceRoot: true, headline: "sc2-carry", payload: [{ ref: sc2UserRef }, { ref: "current_user" }, { text: "Carry without finishing." }] } },
+        { text: "Carried sc2." },
+      );
+      await host.session.prompt("Carry SC2 ask after rewind.");
+      const preBeforeSc2 = preReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "sc2-drop", args: { to: "root", forceRoot: true, headline: "sc2-drop", payload: [{ text: "Unrelated task." }] } },
+        { text: "Blocked sc2 drop." },
+      );
+      await host.session.prompt("Drop SC2 ask.");
+      expect(preReqs().length).toBeGreaterThan(preBeforeSc2);
+      const sc2Dropped = (preReqs()[preBeforeSc2]!.state as { dropped_user_turns?: Record<string, { assistant_reply_end?: string }> }).dropped_user_turns?.[sc2UserRef];
+      expect(sc2Dropped?.assistant_reply_end).toBe("(no assistant reply yet)");
+
+      // INC2: safe tool anchor within turn 1 reused by turn 2's graft still recovers turn 1's departed terminal reply
+      await host.session.navigateTree(sc2ToolRes.id, { summarize: false });
+      const inc2G1Args: Record<string, unknown> = { to: "PLACEHOLDER", headline: "inc2-mid", payload: [{ ref: "current_user" }, { text: "mid" }] };
+      const inc2G2Args: Record<string, unknown> = { to: "PLACEHOLDER", headline: "inc2-reuse", payload: [{ ref: "current_user" }, { text: "reuse" }] };
+      q.push(
+        { tool: "read", id: "inc2-rd", args: { path: "note.txt" } },
+        { text: "INC2_INTERIM_CHECK" },
+      );
+      await host.session.prompt("INC2 read note and produce report.");
+      const inc2Branch = host.sm.getBranch();
+      const inc2User = [...inc2Branch].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const inc2ToolRes = [...inc2Branch].reverse().find((e) => e.type === "message" && e.message.role === "toolResult")!;
+      const inc2UserRef = refOf(inc2User.id);
+      const inc2ToolRef = refOf(inc2ToolRes.id);
+      await host.session.navigateTree(inc2ToolRes.id, { summarize: false });
+      inc2G1Args.to = inc2ToolRef;
+      inc2G2Args.to = inc2ToolRef;
+      q.push(
+        { tool: "acm_graft", id: "inc2-g1", args: inc2G1Args },
+        { text: "INC2_FIRST_REPORT_DONE" },
+      );
+      await host.session.agent.continue();
+      q.push(
+        { tool: "acm_graft", id: "inc2-g2", args: inc2G2Args },
+        { text: "Second turn on same anchor." },
+      );
+      await host.session.prompt("INC2 reuse same tool anchor.");
+      const preBeforeInc2 = preReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "inc2-drop", args: { to: "root", forceRoot: true, headline: "inc2-drop", payload: [{ text: "new work" }] } },
+        { text: "Dropped inc2." },
+      );
+      await host.session.prompt("INC2 drop prior branch.");
+      expect(preReqs().length).toBeGreaterThan(preBeforeInc2);
+      const inc2Dropped = (preReqs()[preBeforeInc2]!.state as { dropped_user_turns?: Record<string, { assistant_reply_end?: string }> }).dropped_user_turns?.[inc2UserRef];
+      expect(inc2Dropped?.assistant_reply_end).toBe("INC2_FIRST_REPORT_DONE");
+
+      // A3 + INC4: Call Site B compact step-down prioritizes current tier's sampled asks AND preserves synthesis opening without [verbatim header
+      const cjkPad = "中文审计日志核对缓存一致性与持久化事务边界。".repeat(80);
+      const rangeRefs: string[] = [];
+      for (let i = 1; i <= 11; i++) {
+        q.push({ text: i === 11 ? `CONCLUSION_HEAD ${"中文结论详细说明。".repeat(900)} CONCLUSION_TAIL` : `Done ${i}.` });
+        await host.session.prompt(`ASK${i}_HEAD ${cjkPad} ASK${i}_TAIL`);
+        const u = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+        rangeRefs.push(refOf(u.id));
+      }
+      const depBeforeA3 = depReqs().length;
+      const mixedPayload = [
+        { range: [rangeRefs[0]!, rangeRefs[4]!] },
+        ...rangeRefs.slice(5).map((r) => ({ ref: r })),
+        { text: `SYNTH_HEAD ${"中文交接摘要核心约束与目标说明。".repeat(300)} SYNTH_TAIL` },
+      ];
+      q.push(
+        { tool: "acm_graft", id: "a3-mixed", args: { to: "root", forceRoot: true, headline: "a3-compact-mixed", payload: mixedPayload } },
+        { text: "Committed mixed range." },
+      );
+      await host.session.prompt("Commit compact-mixed graft.");
+      await waitUntil(() => depReqs().length > depBeforeA3);
+      const bState = depReqs()[depBeforeA3]!.state as {
+        user_asks?: string[];
+        graft_carried_user_refs?: Record<string, string>;
+        graft_carried_summary?: string;
+      };
+      expect(bState.graft_carried_summary).toContain("SYNTH_HEAD");
+      expect(bState.graft_carried_summary).toContain("SYNTH_TAIL");
+      expect(bState.graft_carried_summary).not.toContain("[verbatim");
+      // The newest 3 asks (9, 10, 11) must all appear in graft_carried_user_refs even after compact step-down
+      for (const r of rangeRefs.slice(-3)) {
+        expect(bState.graft_carried_user_refs?.[r]).toBeDefined();
+      }
+    } finally {
+      await host.dispose();
     }
   });
 });

@@ -2559,6 +2559,11 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 if (!txt || isSyntheticUserPrompt(txt)) continue;
                 graftCarriedUserRefs.push({ ref: formatLine(line), preview: txt });
               }
+              const synthesisOnlyText = pending.prepared.blocks
+                .filter((blk): blk is Extract<(typeof pending.prepared.blocks)[number], { kind: "synthesis" }> => blk.kind === "synthesis")
+                .map((blk) => blk.text.trim())
+                .filter(Boolean)
+                .join("\n\n");
               ambientJev.scheduleDepartedBranchIndexing({
                 smKey: sm as object,
                 sm,
@@ -2569,7 +2574,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 departedTipId: preCommitLeafId,
                 forkAncestorId: pending.prepared.targetId,
                 headline: pending.prepared.headline,
-                graftCarriedSummary: plainSummary,
+                ...(synthesisOnlyText ? { graftCarriedSummary: synthesisOnlyText } : {}),
                 ...(graftCarriedUserRefs.length > 0 ? { graftCarriedUserRefs } : {}),
               });
             }

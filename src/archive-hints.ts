@@ -426,7 +426,7 @@ function extractAssistantVisibleProse(
  * ("Let me check...") do not crowd out final findings, while keeping concise final conclusions
  * (e.g. short Chinese summary lines).
  */
-function extractTailConclusion(raw: string, maxChars: number): string {
+function extractTailConclusion(raw: string, maxChars: number, accumulateMultiPara = false): string {
   const cleaned = cleanText(raw).trim();
   if (!cleaned) return "";
   const paras = cleaned
@@ -434,18 +434,22 @@ function extractTailConclusion(raw: string, maxChars: number): string {
     .map((p) => p.replace(/\s+/g, " ").trim())
     .filter((p) => p.length > 0 && !/^```/.test(p));
   if (paras.length === 0) return clipText(cleaned, maxChars);
-  // Skip opening preamble paragraph when there are >= 2 paragraphs so "Let me inspect..." does not crowd out findings.
-  const minIdx = paras.length >= 2 ? 1 : 0;
   let acc = paras[paras.length - 1]!;
-  for (let i = paras.length - 2; i >= minIdx; i--) {
-    const cand = `${paras[i]} | ${acc}`;
-    if (cand.length > maxChars) {
-      if (i === paras.length - 2 && acc.length < maxChars * 0.5) {
-        acc = cand;
+  if (accumulateMultiPara) {
+    // Skip opening preamble paragraph when there are >= 2 paragraphs so "Let me inspect..." does not crowd out findings.
+    const minIdx = paras.length >= 2 ? 1 : 0;
+    for (let i = paras.length - 2; i >= minIdx; i--) {
+      const cand = `${paras[i]} | ${acc}`;
+      if (cand.length > maxChars) {
+        if (i === paras.length - 2 && acc.length < maxChars * 0.5) {
+          acc = cand;
+        }
+        break;
       }
-      break;
+      acc = cand;
     }
-    acc = cand;
+  } else if (acc.length < maxChars * 0.5 && paras.length >= 3) {
+    acc = `${paras[paras.length - 2]} | ${acc}`;
   }
   if (acc.length <= maxChars) return acc;
   return `…${acc.slice(acc.length - Math.max(1, maxChars - 1))}`;
@@ -805,22 +809,24 @@ function toolResultCommittedGraft(entry: SessionEntry, replacements: ReadonlyMap
 function extractSynthesisBlocks(
   entry: SessionEntry,
   replacements: ReadonlyMap<string, unknown>,
-  maxBlockChars = L1_TIER_RICH.activeCarriedMax,
+  maxBlockChars = 600,
+  useFlexClip = false,
 ): string[] {
+  const clip = useFlexClip ? clipFlex : clipText;
   if (entry.type !== "branch_summary") return [];
   if (replacements.has(entry.id)) {
-    const replaced = clipFlex(extractNodeText(entry, replacements), maxBlockChars);
+    const replaced = clip(extractNodeText(entry, replacements), maxBlockChars);
     return replaced ? [replaced] : [];
   }
   const d = entry.details as Partial<AcmGraftDetails> | undefined;
   if (d?.kind !== "acm_graft" || !Array.isArray(d.blocks)) {
-    const plain = clipFlex(extractNodeText(entry, replacements), maxBlockChars);
+    const plain = clip(extractNodeText(entry, replacements), maxBlockChars);
     return plain ? [plain] : [];
   }
   const out: string[] = [];
   for (const block of d.blocks) {
     if (block && block.kind === "synthesis" && typeof block.text === "string") {
-      const t = clipFlex(block.text, maxBlockChars);
+      const t = clip(block.text, maxBlockChars);
       if (t) out.push(t);
     }
   }
@@ -838,8 +844,14 @@ interface ActiveBranchData {
   recentTurns: Array<{ key: string; user: string; asst: string; touchedPaths: string[] }>;
 }
 
-function extractActiveBranchData(index: SessionIndex, activeBranch: readonly SessionEntry[]): ActiveBranchData {
+function extractActiveBranchData(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  tier: L1DetailTier = L1_TIER_STANDARD,
+  useRichExtraction = false,
+): ActiveBranchData {
   const effective = sliceEffectiveBranch(activeBranch);
+  const clip = useRichExtraction ? clipFlex : clipText;
   let carriedFromLastGraft: string | undefined;
 
   // 1. Scan visible branch_summary entries on effective window (newest first):
@@ -848,13 +860,13 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
   const carriedRefs: Record<string, string> = {};
   const seenCarried = new Set<string>();
   const appendCarriedRef = (ref: DurableRef) => {
-    if (Object.keys(carriedRefs).length >= L1_TIER_RICH.activeCarriedRefsMax) return;
+    if (Object.keys(carriedRefs).length >= tier.activeCarriedRefsMax) return;
     const resolvedLine = resolveDurableRefLine(ref, index);
     if (!resolvedLine || seenCarried.has(ref.entryId) || index.hiddenIds.has(ref.entryId)) return;
     seenCarried.add(ref.entryId);
     const src = index.byId.get(ref.entryId);
     if (!src) return;
-    const text = clipFlex(extractNodeText(src, index.replacements), L1_TIER_RICH.activeCarriedRefChars);
+    const text = clip(extractNodeText(src, index.replacements), tier.activeCarriedRefChars);
     if (text) carriedRefs[resolvedLine] = text;
   };
 
@@ -864,9 +876,10 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
     if (index.hiddenIds.has(e.id) || e.type !== "branch_summary") continue;
     if (!seenNewestSummary) {
       seenNewestSummary = true;
-      const synBlocks = extractSynthesisBlocks(e, index.replacements, L1_TIER_RICH.activeCarriedMax);
+      const blockMax = useRichExtraction ? tier.activeCarriedMax : 600;
+      const synBlocks = extractSynthesisBlocks(e, index.replacements, blockMax, useRichExtraction);
       if (synBlocks.length > 0) {
-        carriedFromLastGraft = clipFlex(synBlocks.join(" | "), L1_TIER_RICH.activeCarriedMax);
+        carriedFromLastGraft = clip(synBlocks.join(" | "), tier.activeCarriedMax);
       }
     }
     if (!index.replacements.has(e.id)) {
@@ -905,7 +918,7 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
       if (cur) turns.push(cur);
       cur = {
         line: index.lineById.get(e.id) ?? 0,
-        user: clipFlex(extractNodeText(e, index.replacements), L1_TIER_RICH.activeTurnUserMax),
+        user: clip(extractNodeText(e, index.replacements), tier.activeTurnUserMax),
         asst: "",
         entries: [e],
       };
@@ -921,14 +934,14 @@ function extractActiveBranchData(index: SessionIndex, activeBranch: readonly Ses
       cur.entries.push(e);
       if (role === "assistant") {
         const prose = extractAssistantVisibleProse(e, index.replacements);
-        if (prose) cur.asst = extractTailConclusion(prose, L1_TIER_RICH.activeTurnAsstMax);
+        if (prose) cur.asst = extractTailConclusion(prose, tier.activeTurnAsstMax, useRichExtraction);
       }
     }
   }
   if (cur) turns.push(cur);
 
   const recentTurns: ActiveBranchData["recentTurns"] = [];
-  for (const t of turns.slice(-L1_TIER_RICH.activeRecentTurnsMax)) {
+  for (const t of turns.slice(-tier.activeRecentTurnsMax)) {
     const { touchedPaths } = extractTouchedPathsAndErrors(t.entries, index.hiddenIds, index.replacements, 8, 0);
     if (!t.user && !t.asst && touchedPaths.length === 0) continue;
     recentTurns.push({
@@ -1014,6 +1027,13 @@ export function buildActiveBranchSummary(index: SessionIndex, activeBranch: read
  * are never sent to external classifier APIs. Intentionally omits carried `branch_summary`
  * synthesis to avoid repeating standing constraints across archived branches.
  */
+interface InternalArchiveCandidate extends ArchiveCandidate {
+  richUserAsk?: string;
+  richConclusion?: string;
+  richExcerpt?: string;
+  richErrors?: string[];
+}
+
 export function buildArchiveCandidates(
   allEntries: readonly SessionEntry[],
   activeBranch: readonly SessionEntry[],
@@ -1022,6 +1042,18 @@ export function buildArchiveCandidates(
   maxCandidates = DEFAULT_ARCHIVE_HINTS_CONFIG.maxCandidates,
   departedBranchMeta?: ReadonlyMap<string, DepartedBranchMeta>,
 ): { index: SessionIndex; candidates: ArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number } {
+  return buildArchiveCandidatesInternal(allEntries, activeBranch, sessionId, activeLeafId, maxCandidates, departedBranchMeta, false);
+}
+
+function buildArchiveCandidatesInternal(
+  allEntries: readonly SessionEntry[],
+  activeBranch: readonly SessionEntry[],
+  sessionId: string,
+  activeLeafId: string | null,
+  maxCandidates = DEFAULT_ARCHIVE_HINTS_CONFIG.maxCandidates,
+  departedBranchMeta?: ReadonlyMap<string, DepartedBranchMeta>,
+  includeRichFields = false,
+): { index: SessionIndex; candidates: InternalArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number } {
   const index = buildSessionIndex(allEntries, sessionId, activeBranch);
   const activeSet = new Set(activeBranch.map((e) => e.id));
   const archivedTips: Array<{ entry: SessionEntry; line: number }> = [];
@@ -1043,7 +1075,7 @@ export function buildArchiveCandidates(
   archivedTips.sort((a, b) => b.line - a.line);
 
   const headlineMaps = buildDepartedHeadlineMaps(index);
-  const candidates: ArchiveCandidate[] = [];
+  const candidates: InternalArchiveCandidate[] = [];
   let redactedOmitted = 0;
 
   for (const { entry: tip, line: tipLine } of archivedTips) {
@@ -1146,14 +1178,17 @@ export function buildArchiveCandidates(
     }
 
     // Extract paths/errors from workExcl (scanning ONLY pre-barrier code on committed graft barrier cells!)
-    const { touchedPaths, errors } = extractTouchedPathsAndErrors(
+    const maxErrors = includeRichFields ? L1_TIER_RICH.branchErrorsMax : L1_TIER_STANDARD.branchErrorsMax;
+    const { touchedPaths, errors: extractedErrors } = extractTouchedPathsAndErrors(
       workExcl,
       branchIndex.hiddenIds,
       branchIndex.replacements,
       BRANCH_PATHS_MAX,
-      L1_TIER_RICH.branchErrorsMax,
+      maxErrors,
       committedGraftAsstIds,
     );
+    const errors = extractedErrors.slice(0, L1_TIER_STANDARD.branchErrorsMax);
+    const richErrors = includeRichFields ? extractedErrors : undefined;
 
     // Filter out pure graft-noise entries when extracting userAsk / conclusion / fallback excerpt
     const contentExcl = workExcl.filter(
@@ -1162,32 +1197,44 @@ export function buildArchiveCandidates(
         !isGraftOnlyAssistantEntry(e, branchIndex.replacements),
     );
 
-    const exclUsers = contentExcl
+    const exclUserRawTexts = contentExcl
       .filter((e) => entryRole(e) === "user")
-      .map((e) => clipFlex(extractNodeText(e, branchIndex.replacements), L1_TIER_RICH.branchUserAskMax))
-      .filter(Boolean);
+      .map((e) => extractNodeText(e, branchIndex.replacements))
+      .filter((t) => cleanText(t).replace(/\s+/g, " ").trim().length > 0);
     const exclAsstProses = contentExcl
       .filter((e) => entryRole(e) === "assistant")
       .map((e) => extractAssistantVisibleProse(e, branchIndex.replacements))
       .filter(Boolean);
 
-    const userAsk = exclUsers.length > 0 ? exclUsers[exclUsers.length - 1] : undefined;
-    const conclusion =
-      exclAsstProses.length > 0
-        ? extractTailConclusion(exclAsstProses[exclAsstProses.length - 1]!, L1_TIER_RICH.branchConclusionMax)
+    const lastUserRaw = exclUserRawTexts.length > 0 ? exclUserRawTexts[exclUserRawTexts.length - 1] : undefined;
+    const lastAsstRaw = exclAsstProses.length > 0 ? exclAsstProses[exclAsstProses.length - 1] : undefined;
+
+    // Public ArchiveCandidate fields always preserve standard 240-char / 3-error baseline defaults.
+    // Rich fields are populated ONLY for internal L1 elastic tiering (rich/medium).
+    const userAsk = lastUserRaw ? clipText(lastUserRaw, L1_TIER_STANDARD.branchUserAskMax) : undefined;
+    const richUserAsk =
+      includeRichFields && lastUserRaw ? clipFlex(lastUserRaw, L1_TIER_RICH.branchUserAskMax) : undefined;
+    const conclusion = lastAsstRaw
+      ? extractTailConclusion(lastAsstRaw, L1_TIER_STANDARD.branchConclusionMax, false)
+      : undefined;
+    const richConclusion =
+      includeRichFields && lastAsstRaw
+        ? extractTailConclusion(lastAsstRaw, L1_TIER_RICH.branchConclusionMax, true)
         : undefined;
 
     // Fallback visible toolResult excerpt (stripping mixed-barrier staging receipt) only when
     // a branch has neither userAsk nor assistant prose conclusion.
     let excerpt: string | undefined;
+    let richExcerpt: string | undefined;
     if (!userAsk && !conclusion) {
       for (let i = contentExcl.length - 1; i >= 0; i--) {
         const cand = contentExcl[i]!;
         if (cand.type !== "message" || cand.message.role !== "toolResult") continue;
         const rawText = extractVisibleToolResultText(cand, branchIndex.replacements);
-        const clipped = clipFlex(rawText, L1_TIER_RICH.branchExcerptMax);
+        const clipped = clipText(rawText, L1_TIER_STANDARD.branchExcerptMax);
         if (clipped) {
           excerpt = clipped;
+          if (includeRichFields) richExcerpt = clipFlex(rawText, L1_TIER_RICH.branchExcerptMax);
           break;
         }
       }
@@ -1222,6 +1269,10 @@ export function buildArchiveCandidates(
       ...(excerpt ? { excerpt } : {}),
       ...(meta?.status ? { status: meta.status } : {}),
       ...(meta?.hasOpenAsk ? { hasOpenAsk: true } : {}),
+      ...(richUserAsk ? { richUserAsk } : {}),
+      ...(richConclusion ? { richConclusion } : {}),
+      ...(richExcerpt ? { richExcerpt } : {}),
+      ...(richErrors ? { richErrors } : {}),
     });
   }
 
@@ -1481,7 +1532,7 @@ function formatCompactStatusPrefix(cand: ArchiveCandidate): string {
 }
 
 function buildWireCard(
-  cand: ArchiveCandidate,
+  cand: InternalArchiveCandidate,
   compact: boolean,
   formatPath: (p: string) => string = shortenHomePath,
   tier: L1DetailTier = L1_TIER_STANDARD,
@@ -1497,23 +1548,34 @@ function buildWireCard(
         : {}),
     };
   }
-  const clippedErrors = cand.errors.slice(0, tier.branchErrorsMax);
+  const isStandard = tier === L1_TIER_STANDARD;
+  const userAskSrc = isStandard ? cand.userAsk : (cand.richUserAsk ?? cand.userAsk);
+  const conclusionSrc = isStandard ? cand.conclusion : (cand.richConclusion ?? cand.conclusion);
+  const excerptSrc = isStandard ? cand.excerpt : (cand.richExcerpt ?? cand.excerpt);
+  const errorSrc = isStandard ? cand.errors : (cand.richErrors ?? cand.errors);
+  const clippedErrors = errorSrc.slice(0, tier.branchErrorsMax);
   return {
     ...(cand.headline ? { headline: cand.headline } : {}),
     ...(cand.status ? { status: cand.status } : {}),
     ...(cand.hasOpenAsk ? { has_open_ask: true } : {}),
-    ...(cand.userAsk ? { user_ask: clipFlex(cand.userAsk, tier.branchUserAskMax) } : {}),
-    ...(cand.conclusion ? { conclusion: clipTail(cand.conclusion, tier.branchConclusionMax) } : {}),
+    ...(userAskSrc
+      ? { user_ask: isStandard ? userAskSrc : clipFlex(userAskSrc, tier.branchUserAskMax) }
+      : {}),
+    ...(conclusionSrc
+      ? { conclusion: isStandard ? conclusionSrc : clipTail(conclusionSrc, tier.branchConclusionMax) }
+      : {}),
     ...(cand.touchedPaths.length > 0 ? { touched_paths: cand.touchedPaths.map(formatPath).join(", ") } : {}),
     ...(clippedErrors.length > 0 ? { errors: clippedErrors.join("; ") } : {}),
-    ...(cand.excerpt ? { excerpt: clipFlex(cand.excerpt, tier.branchExcerptMax) } : {}),
+    ...(excerptSrc
+      ? { excerpt: isStandard ? excerptSrc : clipFlex(excerptSrc, tier.branchExcerptMax) }
+      : {}),
   };
 }
 
 function renderWirePayload(
   rawUserAsk: string,
   activeData: ActiveBranchData,
-  selected: ReadonlyArray<{ cand: ArchiveCandidate; compact: boolean }>,
+  selected: ReadonlyArray<{ cand: InternalArchiveCandidate; compact: boolean }>,
   tier: L1DetailTier = L1_TIER_STANDARD,
 ): { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } {
   const ordered = selected.slice().sort((a, b) => a.cand.tipLine - b.cand.tipLine);
@@ -1552,7 +1614,7 @@ function renderWirePayload(
 function fitCandidatesToBudget(
   rawUserAsk: string,
   activeData: ActiveBranchData,
-  candidates: readonly ArchiveCandidate[],
+  candidates: readonly InternalArchiveCandidate[],
 ): {
   state: JsonObject;
   questions: Record<string, ClassifierQuestion>;
@@ -1601,7 +1663,7 @@ function fitCandidatesToBudget(
   // Fallback: allocate budget newest-first at standard detail by evaluating the exact outbound wire
   // state (with path_base derived from actually retained paths) and exact choice questions.
   const newestFirst = candidates.slice().sort((a, b) => b.tipLine - a.tipLine);
-  const selected: Array<{ cand: ArchiveCandidate; compact: boolean }> = [];
+  let selected: Array<{ cand: InternalArchiveCandidate; compact: boolean }> = [];
   let best: { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } | null = null;
   let bestChars = 0;
   let bestTokens = 0;
@@ -1750,13 +1812,14 @@ export async function evaluateArchiveHintsWithDiagnostics(
   }
   if (!model) return finish([], { outcome: "no_classifier" });
 
-  const { index, candidates, totalArchivedTips, redactedOmitted } = buildArchiveCandidates(
+  const { index, candidates, totalArchivedTips, redactedOmitted } = buildArchiveCandidatesInternal(
     input.allEntries,
     input.activeBranch,
     input.sessionId,
     input.activeLeafId,
     input.config.maxCandidates,
     input.departedBranchMeta,
+    true,
   );
   if (candidates.length === 0) {
     return finish([], {
@@ -1777,7 +1840,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     });
   }
 
-  const activeData = extractActiveBranchData(index, input.activeBranch);
+  const activeData = extractActiveBranchData(index, input.activeBranch, L1_TIER_RICH, true);
   const { state, questions, kept, keptFull, keptCompact, droppedByBudget, wireStateChars, estJevTokens, keptTips } =
     fitCandidatesToBudget(rawUserAsk, activeData, candidates);
   const packDiag = {

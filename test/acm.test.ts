@@ -7463,4 +7463,153 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(estimateJevRequestTokens(capturedState, capturedQuestions)).toBeLessThanOrEqual(27_000);
     expect(JSON.stringify(capturedState).length).toBeLessThanOrEqual(72_000);
   });
+
+  test("64. R1 A4/A5/INC3 regressions: public buildActiveBranchSummary & buildArchiveCandidates preserve baseline caps while 60 multi-paragraph branches keep full L1 standard coverage", async () => {
+    const sm = createFakeSession("sess-r1-a4-a5-inc3");
+    const rootU = sm.append({ type: "message", message: { role: "user", content: "Root setup" } } as any);
+    const rootA = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Ready." }] } } as any);
+
+    // 60 archived branches with multi-paragraph conclusions (final paragraph ~120c, middle ~200c) and >3 errors
+    for (let i = 0; i < 60; i++) {
+      sm.leafId = rootA.id;
+      sm.append({ type: "message", message: { role: "user", content: `Module ${i} audit: verify config bounds (${"detail_".repeat(i === 0 ? 50 : 2)})` } } as any);
+      sm.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "text",
+              text: `先检查模块${i}的入口。\n\n中间过程核对了配置项与并发锁边界，记录细节：${"过程详情".repeat(45)}。\n\n模块${i}最终结论：核心逻辑验证通过，边界已覆盖，无需额外改动。`,
+            },
+          ],
+        },
+      } as any);
+      if (i === 0) {
+        for (let e = 0; e < 5; e++) {
+          sm.append({
+            type: "message",
+            message: {
+              role: "toolResult",
+              toolCallId: `err-${e}`,
+              toolName: "bash",
+              isError: true,
+              content: [{ type: "text", text: `Command failed #${e}: exit code 1` }],
+              details: { exitCode: 1 },
+            },
+          } as any);
+        }
+      }
+    }
+
+    // Active branch with long synthesis (>2,000c), 8 carried refs (>400c each), and 5 recent turns (>500c each)
+    sm.leafId = rootA.id;
+    const refIds: string[] = [];
+    for (let r = 0; r < 8; r++) {
+      const ru = sm.append({ type: "message", message: { role: "user", content: `Ref-${r}: ${"R".repeat(450)}` } } as any);
+      refIds.push(ru.id);
+    }
+    const idxRef = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const blocks: any[] = [
+      { kind: "synthesis", text: `SYNTH_START ${"S".repeat(2200)} SYNTH_END` },
+      ...refIds.map((id) => ({
+        kind: "verbatim",
+        ref: { sessionId: sm.getSessionId(), entryId: id, line: idxRef.lineById.get(id)! },
+      })),
+    ];
+    sm.leafId = rootA.id;
+    sm.append({
+      type: "branch_summary",
+      fromId: rootA.id,
+      summary: "carried",
+      details: { kind: "acm_graft", headline: "Active", blocks },
+    } as any);
+    for (let t = 0; t < 5; t++) {
+      sm.append({ type: "message", message: { role: "user", content: `Turn-${t}: ${"U".repeat(500)}` } } as any);
+      sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `Reply-${t}: ${"A".repeat(500)}` }] } } as any);
+    }
+
+    // A5: public buildActiveBranchSummary preserves baseline caps (1200 / 6x320 / 3x(320/240))
+    const pubIdx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const pubActive = buildActiveBranchSummary(pubIdx, sm.getBranch()) as any;
+    expect(pubActive.carried_from_last_graft.length).toBeLessThanOrEqual(1_200);
+    expect(Object.keys(pubActive.carried_refs).length).toBeLessThanOrEqual(6);
+    for (const v of Object.values<string>(pubActive.carried_refs)) expect(v.length).toBeLessThanOrEqual(320);
+    expect(Object.keys(pubActive.recent_turns).length).toBeLessThanOrEqual(3);
+    for (const turn of Object.values<any>(pubActive.recent_turns)) {
+      expect(turn.user_ask.length).toBeLessThanOrEqual(320);
+      expect(turn.conclusion.length).toBeLessThanOrEqual(240);
+    }
+
+    // INC3: public buildArchiveCandidates preserves baseline caps (240/240/240 and <=3 errors)
+    const { candidates } = buildArchiveCandidates(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.getLeafId());
+    expect(candidates.length).toBe(60);
+    for (const c of candidates) {
+      if (c.userAsk) expect(c.userAsk.length).toBeLessThanOrEqual(240);
+      if (c.conclusion) expect(c.conclusion.length).toBeLessThanOrEqual(240);
+      if (c.excerpt) expect(c.excerpt.length).toBeLessThanOrEqual(240);
+      expect(c.errors.length).toBeLessThanOrEqual(3);
+    }
+
+    // A4: L1 standard fallback keeps all 60 multi-paragraph branches without rich conclusion leakage
+    const h = createHarness({
+      archiveHints: { enabled: true, provider: "typesafe", model: "jev-latest", threshold: 0.65 },
+    });
+    const oldestCand = candidates[0]!;
+    let l1State: any = null;
+    let l1Questions: any = null;
+    const l1Ctx: any = {
+      sessionManager: sm,
+      model: { contextWindow: 200_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, ctx: any) => {
+          l1State = ctx.state;
+          l1Questions = ctx.questions;
+          const choiceKeys = Object.keys(ctx.questions.which_archived_branch?.criteria ?? {});
+          return {
+            stopReason: "stop",
+            model: "jev-latest",
+            answers: {
+              resumes_archived: { type: "bool", probability: 0.92 },
+              recalls_archived: { type: "bool", probability: 0.85 },
+              repeats_dead_end: { type: "bool", probability: 0.04 },
+              which_archived_branch: {
+                type: "choice",
+                choice: oldestCand.semanticKey,
+                probabilities: Object.fromEntries(choiceKeys.map((k) => [k, k === oldestCand.semanticKey ? 0.94 : 0.001])),
+                confidence: 0.94,
+              },
+            },
+          };
+        },
+      },
+    };
+    const promptText = "回顾一下模块0到模块59的历史核查结果";
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: promptText, systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      l1Ctx,
+    );
+    expect(l1State).not.toBeNull();
+    expect(Object.keys(l1State.archived_branches).length).toBe(60);
+    expect(l1Questions.which_archived_branch.criteria[oldestCand.semanticKey]).toBeDefined();
+    expect(estimateJevRequestTokens(l1State, l1Questions)).toBeLessThanOrEqual(27_000);
+    expect(JSON.stringify(l1State).length).toBeLessThanOrEqual(72_000);
+
+    // Append user message (as Pi does after before_agent_start) and verify oldest retained branch coordinate renders into <acm_view>
+    sm.append({ type: "message", message: { role: "user", content: promptText } } as any);
+    const projected = (await h.emit(
+      "context_with_system",
+      {
+        systemPrompt: "base",
+        messages: [{ role: "user", content: promptText }],
+      },
+      l1Ctx,
+    )) as { messages?: Array<{ content?: unknown }> };
+    const injectedText = JSON.stringify(projected?.messages ?? []);
+    expect(injectedText).toContain("<acm_view>");
+    expect(injectedText).toContain(oldestCand.tip);
+    expect(rootU.id).toBeTruthy();
+  });
 });

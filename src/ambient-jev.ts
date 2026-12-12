@@ -190,7 +190,6 @@ const DEPARTED_BRANCH_TIERS = [
 ] as const;
 
 const MAX_PREFLIGHT_CARRIED = PREFLIGHT_TIERS[0].carriedMax;
-const MAX_DEPARTED_CARRIED = DEPARTED_BRANCH_TIERS[0].carriedRefsMax;
 const MAX_PERSISTED_DEPARTED = 128;
 const SIDECAR_DEBOUNCE_MS = 250;
 
@@ -391,8 +390,6 @@ function scanTurnReply(
 ): string {
   let reply = "";
   let turnEnded = false;
-  const anchorEntry = startIdx > 0 ? path[startIdx - 1] : undefined;
-  const anchorId = anchorEntry?.type === "branch_summary" ? anchorEntry.id : undefined;
   for (let i = startIdx; i < path.length; i++) {
     const e = path[i]!;
     // Check turn boundaries BEFORE visibility filtering so a hidden user turn or hidden terminal reply
@@ -409,11 +406,14 @@ function scanTurnReply(
       ) {
         continue;
       }
-      // When a later graft re-anchored on this turn's anchor (e.g. L209 -> L291), this turn's settled
-      // reply lives on that subsequent summary's departed fromId lineage immediately after anchorId.
+      // When a later graft re-anchored on an anchor within this turn (either the carrying branch_summary
+      // or a safe tool/assistant anchor reached in this turn), this turn's settled reply lives on that
+      // subsequent summary's departed fromId lineage immediately after reAnchorId.
+      const reAnchorId = i > 0 ? path[i - 1]?.id : undefined;
       if (
         !reply &&
-        anchorId &&
+        reAnchorId &&
+        e.parentId === reAnchorId &&
         !seenDepartedSummaries.has(e.id) &&
         !viewIndex.hiddenIds.has(e.id) &&
         !activeIndex.hiddenIds.has(e.id)
@@ -422,11 +422,11 @@ function scanTurnReply(
         if (typeof fromId === "string" && fromId && fromId !== "root") {
           seenDepartedSummaries.add(e.id);
           const fromPath = getPathToEntry(activeIndex.byId, fromId);
-          const fromAnchorIdx = fromPath.findIndex((x) => x.id === anchorId);
+          const fromAnchorIdx = fromPath.findIndex((x) => x.id === reAnchorId);
           if (fromAnchorIdx >= 0) {
             const fromView = createBranchIndexView(activeIndex, fromPath);
             const fromEffective = sliceEffectiveBranch(fromPath);
-            const effAnchorIdx = fromEffective.findIndex((x) => x.id === anchorId);
+            const effAnchorIdx = fromEffective.findIndex((x) => x.id === reAnchorId);
             if (effAnchorIdx >= 0) {
               const departedReply = scanTurnReply(
                 fromEffective,
@@ -732,6 +732,74 @@ function isTurnTagValidForIndex(
   return computeEntriesEditFingerprint(index, rec.sourceEntryIds) === rec.editFingerprint;
 }
 
+/**
+ * Verifies that a graft-carried turn's settled tag (completed or chat_or_ack with zero open kinds)
+ * actually derives its visible settlement evidence from the carrying summary's fromId source lineage
+ * (not from an unrelated sibling branch left behind after /tree rollback).
+ */
+function isCarriedTurnTagSettledOnSource(
+  rec: TurnTagRecord,
+  effectiveBranch: readonly SessionEntry[],
+  index: SessionIndex,
+): boolean {
+  if (rec.outcome !== "completed" && rec.outcome !== "chat_or_ack") return false;
+  if (extractOpenKinds(rec).length > 0) return false;
+  if (!isTurnTagValidForIndex(rec, index)) return false;
+
+  const sourceIds = rec.sourceEntryIds;
+  if (!Array.isArray(sourceIds) || sourceIds.length === 0) return false;
+  const evidenceIds = sourceIds.filter((id) => id !== rec.entryId);
+  if (evidenceIds.length === 0) return false;
+
+  const seenSummaries = new Set<string>();
+  const hasVisibleEvidenceOnSource = (path: readonly SessionEntry[], viewIndex: SessionIndex): boolean => {
+    for (let i = path.length - 1; i >= 0; i--) {
+      const e = path[i]!;
+      if (e.type !== "branch_summary" || viewIndex.hiddenIds.has(e.id) || index.hiddenIds.has(e.id)) continue;
+      if (seenSummaries.has(e.id)) continue;
+      const carried = new Set<string>();
+      collectCarriedUserIdsInGraft(viewIndex, e, carried);
+      if (!carried.has(rec.entryId)) continue;
+      seenSummaries.add(e.id);
+
+      const fromId = (e as { fromId?: unknown }).fromId;
+      if (typeof fromId !== "string" || !fromId || fromId === "root") continue;
+      const sourcePath = getPathToEntry(index.byId, fromId);
+      if (sourcePath.length === 0) continue;
+      const sourceView = createBranchIndexView(index, sourcePath);
+      const sourceEffective = sliceEffectiveBranch(sourcePath);
+      const visibleSourceIds = new Set<string>();
+      for (const se of sourceEffective) {
+        if (!sourceView.hiddenIds.has(se.id) && !index.hiddenIds.has(se.id)) {
+          visibleSourceIds.add(se.id);
+        }
+      }
+      if (evidenceIds.every((id) => visibleSourceIds.has(id))) {
+        return true;
+      }
+      if (hasVisibleEvidenceOnSource(sourceEffective, sourceView)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return hasVisibleEvidenceOnSource(effectiveBranch, index);
+}
+
+function canonicalJson(val: unknown): string {
+  if (val === null || typeof val !== "object") return JSON.stringify(val) ?? "undefined";
+  if (Array.isArray(val)) return `[${val.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(val as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+function exactToolOperationKey(toolName: string, args: unknown): string {
+  return `${toolName}:${canonicalJson(args ?? {})}`;
+}
+
 function sanitizeSessionIdForFile(sessionId: string): string {
   const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 128);
   return safe.length > 0 ? safe : "session";
@@ -874,7 +942,9 @@ function extractLatestSettledHumanTurn(
   let replyText = "";
   let writes = 0;
   let commits = 0;
-  let errors = 0;
+  let batchIdx = 0;
+  const callMetaById = new Map<string, { batchIdx: number; key: string }>();
+  let unresolvedErrors: Array<{ batchIdx: number; key: string | null }> = [];
   const turnEntryIds: string[] = target.isGrafted ? [target.entry.id] : [];
 
   for (const e of turnEntries) {
@@ -882,6 +952,21 @@ function extractLatestSettledHumanTurn(
     if (index.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
     const role = entryRole(e);
     if (role === "assistant") {
+      const content = (e as { message?: { content?: unknown } }).message?.content;
+      if (Array.isArray(content)) {
+        const calls = content.filter(
+          (p): p is { type: "toolCall"; id?: unknown; name?: unknown; arguments?: unknown } =>
+            Boolean(p && typeof p === "object" && (p as { type?: unknown }).type === "toolCall"),
+        );
+        if (calls.length > 0) {
+          batchIdx++;
+          for (const c of calls) {
+            if (typeof c.id === "string" && typeof c.name === "string") {
+              callMetaById.set(c.id, { batchIdx, key: exactToolOperationKey(c.name, c.arguments) });
+            }
+          }
+        }
+      }
       const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
       if (stopReason === "error" || stopReason === "aborted" || isAssistantToolUse(e)) continue;
       const t = extractAssistantText(e, index.replacements).trim();
@@ -890,21 +975,28 @@ function extractLatestSettledHumanTurn(
       const msg = (
         e as {
           message?: {
+            toolCallId?: unknown;
             toolName?: unknown;
             isError?: unknown;
             details?: { postBarrier?: { tool?: unknown; hasContent?: unknown } };
           };
         }
       ).message;
+      const meta = typeof msg?.toolCallId === "string" ? callMetaById.get(msg.toolCallId) : undefined;
+      const opKey = meta?.key ?? null;
+      const resultBatchIdx = meta?.batchIdx ?? batchIdx;
       if (msg?.isError === true) {
-        errors++;
+        unresolvedErrors.push({ batchIdx: resultBatchIdx, key: opKey });
       } else {
         const isPureGraftBarrier =
           msg?.toolName === "acm_graft" ||
           isGraftStagedToolResult(e, index.replacements) ||
           (msg?.details?.postBarrier?.tool === "acm_graft" && msg?.details?.postBarrier?.hasContent === false);
-        if (!isPureGraftBarrier) {
-          errors = 0;
+        // Only a subsequent batch with a verified identical toolCall (name + args) clears an earlier failure.
+        if (!isPureGraftBarrier && opKey !== null) {
+          unresolvedErrors = unresolvedErrors.filter(
+            (err) => !(err.key !== null && err.key === opKey && err.batchIdx < resultBatchIdx),
+          );
         }
       }
     }
@@ -922,7 +1014,7 @@ function extractLatestSettledHumanTurn(
   if (line === undefined) return null;
 
   const prevUser = targetPosIdx > 0 ? userPositions[targetPosIdx - 1] : undefined;
-  const effectsSummary = `${writes} writes, ${commits} commits, ${errors} unresolved errors`;
+  const effectsSummary = `${writes} writes, ${commits} commits, ${unresolvedErrors.length} unresolved errors`;
   const editFingerprint = computeEntriesEditFingerprint(index, turnEntryIds);
 
   return {
@@ -1634,15 +1726,16 @@ export class AmbientJevCoordinator {
       ).map((i) => i.entryId),
     );
 
+    const effectiveBranchForTrust = sliceEffectiveBranch(params.activeBranch);
     const directEffectiveIds = new Set<string>();
-    for (const e of sliceEffectiveBranch(params.activeBranch)) {
+    for (const e of effectiveBranchForTrust) {
       if (!params.index.hiddenIds.has(e.id)) directEffectiveIds.add(e.id);
     }
 
     // Check dropped user turns that are either flagged open OR untagged/invalidated (never skip untagged turns!).
     // For graft-carried turns whose replies already moved off effectiveBranch via an earlier anchored graft,
-    // trust an unedited, cleanly-settled tag (completed/chat_or_ack with zero open kinds) so chained grafts
-    // do not keep re-auditing already-finished history.
+    // trust a cleanly-settled tag (completed/chat_or_ack with zero open kinds) ONLY when its visible
+    // settlement evidence actually lies on the carrying summary's fromId source lineage.
     const candidateDropped = humanDropped.filter((d) => {
       if (activeOpenIds.has(d.entryId)) return true;
       const tag = st.turnTags.get(d.entryId);
@@ -1650,8 +1743,7 @@ export class AmbientJevCoordinator {
       if (isTurnTagValidForIndex(tag, params.index, directEffectiveIds, true)) return false;
       if (
         !directEffectiveIds.has(d.entryId) &&
-        extractOpenKinds(tag).length === 0 &&
-        isTurnTagValidForIndex(tag, params.index)
+        isCarriedTurnTagSettledOnSource(tag, effectiveBranchForTrust, params.index)
       ) {
         return false;
       }
@@ -2264,16 +2356,24 @@ export class AmbientJevCoordinator {
     const lastConclusion = lastSettledConclusion || fallbackConclusion;
     if (userAskEntries.length === 0 && !lastConclusion && rawErrors.length === 0) return;
 
-    const maxAskRefSet = new Set(userAskEntries.slice(-DEPARTED_BRANCH_TIERS[0].userAsksMax).map((a) => a.ref));
     const allCarried = (params.graftCarriedUserRefs ?? []).filter((item) => item.ref && item.preview);
-    const matchingCarried = allCarried.filter((item) => maxAskRefSet.has(item.ref));
-    const otherCarried = allCarried.filter((item) => !maxAskRefSet.has(item.ref));
-    const pickedCarried = [...matchingCarried, ...otherCarried].slice(0, MAX_DEPARTED_CARRIED);
+    const selectCarriedForTier = (
+      tierAskRefSet: ReadonlySet<string>,
+      maxRefs: number,
+    ): Array<{ ref: string; preview: string }> => {
+      const matching = allCarried.filter((item) => tierAskRefSet.has(item.ref));
+      const other = allCarried.filter((item) => !tierAskRefSet.has(item.ref));
+      return [...matching, ...other].slice(0, maxRefs);
+    };
+    // Cover all carried user refs that any tier could select in the edit-invalidation fingerprint.
     const extraDepIds: string[] = [];
-    for (const item of pickedCarried) {
-      const ln = parseLineRef(item.ref);
-      const id = ln !== null ? index.idByLine.get(ln) : undefined;
-      if (id && !extraDepIds.includes(id)) extraDepIds.push(id);
+    for (const tier of DEPARTED_BRANCH_TIERS) {
+      const tierAskRefSet = new Set(userAskEntries.slice(-tier.userAsksMax).map((a) => a.ref));
+      for (const item of selectCarriedForTier(tierAskRefSet, tier.carriedRefsMax)) {
+        const ln = parseLineRef(item.ref);
+        const id = ln !== null ? index.idByLine.get(ln) : undefined;
+        if (id && !extraDepIds.includes(id)) extraDepIds.push(id);
+      }
     }
 
     const editFingerprint = computeDepartedBranchFingerprint(branchView, path, extraDepIds);
@@ -2303,7 +2403,7 @@ export class AmbientJevCoordinator {
         return;
       }
       const viaGraft = Boolean(
-        (params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0) || pickedCarried.length > 0,
+        (params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0) || allCarried.length > 0,
       );
 
       const questions: Record<string, ClassifierQuestion> = {
@@ -2349,10 +2449,12 @@ export class AmbientJevCoordinator {
       let estTokens = Number.POSITIVE_INFINITY;
       let fits = false;
       for (const tier of DEPARTED_BRANCH_TIERS) {
-        const tierAsks = userAskEntries.slice(-tier.userAsksMax).map((a) => clipFlex(a.text, tier.userAskChars));
+        const tierAskEntries = userAskEntries.slice(-tier.userAsksMax);
+        const tierAskRefSet = new Set(tierAskEntries.map((a) => a.ref));
+        const tierAsks = tierAskEntries.map((a) => clipFlex(a.text, tier.userAskChars));
         const tierErrors = rawErrors.slice(-tier.errorsMax).map((err) => clipText(err, tier.errorChars));
         const carriedUserMap: JsonObject = {};
-        for (const item of pickedCarried.slice(0, tier.carriedRefsMax)) {
+        for (const item of selectCarriedForTier(tierAskRefSet, tier.carriedRefsMax)) {
           carriedUserMap[item.ref] = clipFlex(item.preview, tier.carriedRefChars);
         }
         const hasCarriedUserRefs = Object.keys(carriedUserMap).length > 0;
