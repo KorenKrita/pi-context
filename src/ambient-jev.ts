@@ -1,0 +1,1503 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { ClassifierAnswer, ClassifierQuestion, JsonObject } from "@earendil-works/pi-ai";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+  buildSessionIndex,
+  cleanText,
+  createBranchIndexView,
+  entryRole,
+  extractNodeEffects,
+  extractNodeText,
+  formatLine,
+  getPathToEntry,
+  isContentBearingEntry,
+  previewText,
+  resolveDurableRefLine,
+  sliceEffectiveBranch,
+  type SessionIndex,
+} from "./coords.js";
+import {
+  collectCarriedUserIdsInGraft,
+  collectDroppedUserEntries,
+  type PreparedGraft,
+} from "./graft.js";
+import {
+  DEFAULT_ARCHIVE_HINTS_CONFIG,
+  estimateJevRequestTokens,
+  isSyntheticUserPrompt,
+} from "./archive-hints.js";
+import {
+  isExcludedBashExecution,
+  type OpenLedgerItem,
+  type SafeAnchorRecommendation,
+  type TurnTagSummary,
+  type ViewportAmbientContext,
+} from "./telemetry.js";
+
+export type DepartedBranchStatus = "completed" | "paused_unfinished" | "dead_end_failed";
+
+export interface DepartedBranchIndexEntry {
+  tipId: string;
+  editFingerprint: string;
+  status?: DepartedBranchStatus;
+  hasOpenAsk?: boolean;
+  updatedAt: number;
+}
+
+export interface TurnTagRecord extends TurnTagSummary {
+  entryId: string;
+  editFingerprint: string;
+  ref: string;
+  line: number;
+  preview: string;
+  resolvedItemIds?: string[];
+  updatedAt: number;
+}
+
+export interface AmbientJevConfig {
+  /** Enable background ambient Jev tagging, graft preflight gate, and departed-branch indexing (default true). */
+  enabled?: boolean;
+  /** Classifier provider id under Pi's modelRegistry (default "typesafe"). */
+  provider?: string;
+  /** Classifier model id under Pi's modelRegistry (default "jev-latest"). */
+  model?: string;
+  /** Timeout budget in ms for background tagging/indexing and graft preflight (default 3000). */
+  timeoutMs?: number;
+  /** Optional sidecar cache directory for persisted sessions (default ~/.pi/agent/acm/ambient; pass null to disable disk cache). */
+  cacheDir?: string | null;
+}
+
+export const DEFAULT_AMBIENT_JEV_CONFIG: Required<Omit<AmbientJevConfig, "cacheDir">> & { cacheDir: string | null } = {
+  enabled: true,
+  provider: DEFAULT_ARCHIVE_HINTS_CONFIG.provider,
+  model: DEFAULT_ARCHIVE_HINTS_CONFIG.model,
+  timeoutMs: 3000,
+  cacheDir: join(homedir(), ".pi", "agent", "acm", "ambient"),
+};
+
+export interface AmbientJevEvalDiag {
+  trigger: "turn_tag" | "departed_branch";
+  outcome: "tagged" | "indexed" | "skipped_disabled" | "skipped_cached" | "skipped_no_target" | "no_classifier" | "timeout" | "error" | "bad_response" | "aborted";
+  elapsedMs: number;
+  targetEntryId?: string;
+  targetRef?: string;
+  estJevTokens?: number;
+  classifierProvider?: string;
+  classifierModel?: string;
+  stopReason?: string;
+  turnOutcome?: TurnTagSummary["outcome"];
+  pivotsFromPrev?: boolean;
+  openedKind?: OpenLedgerItem["kind"];
+  resolvedCount?: number;
+  branchStatus?: DepartedBranchStatus;
+  hasOpenAsk?: boolean;
+  errorMessage?: string;
+}
+
+export interface GraftPreflightResult {
+  allowed: boolean;
+  code?: "DROPPED_OPEN_USER_THREAD" | "PREFER_SAFE_ANCHOR";
+  message?: string;
+  diagnostics: GraftPreflightDiagnostics;
+}
+
+export interface GraftPreflightDiagnostics {
+  outcome:
+    | "fast_pass"
+    | "allowed"
+    | "blocked_dropped_open"
+    | "blocked_prefer_anchor"
+    | "bypassed_redline"
+    | "skipped_disabled"
+    | "no_classifier"
+    | "timeout"
+    | "error"
+    | "bad_response";
+  elapsedMs: number;
+  droppedUserCount: number;
+  candidateDroppedRefs: string[];
+  checkedSameThread: boolean;
+  forceRoot: boolean;
+  estJevTokens?: number;
+  droppedHasOpenProb?: number;
+  payloadCoversProb?: number;
+  continuesAnchorProb?: number;
+  recommendedAnchorRef?: string;
+  errorMessage?: string;
+}
+
+interface ClassifierRegistryLike {
+  findOfType?: (type: "classifier", provider: string, id: string) => unknown;
+  classify?: (
+    model: unknown,
+    context: { state: JsonObject; questions: Record<string, ClassifierQuestion> },
+    options?: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
+  ) => Promise<{
+    stopReason?: string;
+    model?: string;
+    answers?: Record<string, ClassifierAnswer | undefined>;
+    errorMessage?: string;
+  }>;
+}
+
+interface PersistedAmbientPayload {
+  version: 1;
+  sessionId: string;
+  turnTags: TurnTagRecord[];
+  departedBranches: DepartedBranchIndexEntry[];
+}
+
+const MAX_JEV_TOKENS = 27_000;
+const MAX_OPEN_ITEMS = 6;
+const MAX_PERSISTED_TURN_TAGS = 256;
+const MAX_PERSISTED_DEPARTED = 128;
+const SIDECAR_DEBOUNCE_MS = 250;
+
+// Thresholds calibrated empirically against live jev-1.14.0
+const PIVOT_THRESHOLD = 0.70;
+const OUTCOME_THRESHOLD = 0.65;
+const DEFER_THRESHOLD = 0.68;
+const UNADDRESSED_THRESHOLD = 0.72;
+const CONSTRAINT_THRESHOLD = 0.75;
+const RESOLVE_OPEN_THRESHOLD = 0.68;
+const RESOLVE_CONSTRAINT_THRESHOLD = 0.65;
+const DROPPED_OPEN_THRESHOLD = 0.70;
+const PAYLOAD_COVERS_FAIL_THRESHOLD = 0.40;
+const CONTINUES_ANCHOR_THRESHOLD = 0.75;
+const BRANCH_STATUS_THRESHOLD = 0.55;
+const BRANCH_OPEN_ASK_THRESHOLD = 0.70;
+
+function clipText(raw: string, maxChars: number): string {
+  const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function clipHeadTail(raw: string, headChars: number, tailChars: number): string {
+  const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
+  if (cleaned.length <= headChars + tailChars + 5) return cleaned;
+  return `${cleaned.slice(0, headChars)} … ${cleaned.slice(-tailChars)}`;
+}
+
+function readBoolProb(answers: Record<string, ClassifierAnswer | undefined>, key: string): number {
+  const ans = answers[key];
+  if (ans && ans.type === "bool" && typeof ans.probability === "number" && Number.isFinite(ans.probability)) {
+    return ans.probability;
+  }
+  return 0;
+}
+
+function readChoiceWinner(
+  answers: Record<string, ClassifierAnswer | undefined>,
+  key: string,
+): { choice: string; prob: number } | null {
+  const ans = answers[key];
+  if (!ans || ans.type !== "choice" || typeof ans.choice !== "string") return null;
+  const prob =
+    ans.probabilities && typeof ans.probabilities[ans.choice] === "number" && Number.isFinite(ans.probabilities[ans.choice])
+      ? ans.probabilities[ans.choice]!
+      : typeof ans.confidence === "number" && Number.isFinite(ans.confidence)
+        ? ans.confidence
+        : 0;
+  return { choice: ans.choice, prob };
+}
+
+function resolveClassifier(
+  ctx: ExtensionContext,
+  provider: string,
+  modelId: string,
+): { registry: ClassifierRegistryLike; model: unknown } | { error?: string } {
+  const registry = (ctx as { modelRegistry?: unknown }).modelRegistry as ClassifierRegistryLike | undefined;
+  if (!registry || typeof registry.findOfType !== "function" || typeof registry.classify !== "function") {
+    return {};
+  }
+  try {
+    const model = registry.findOfType("classifier", provider, modelId);
+    if (!model) return {};
+    return { registry, model };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function runClassifierWithTimeout(
+  registry: ClassifierRegistryLike,
+  model: unknown,
+  state: JsonObject,
+  questions: Record<string, ClassifierQuestion>,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<
+  | { ok: true; stopReason: string; answers: Record<string, ClassifierAnswer | undefined> }
+  | { ok: false; kind: "timeout" | "aborted" | "error" | "bad_response"; errorMessage?: string; stopReason?: string }
+> {
+  if (externalSignal?.aborted) return { ok: false, kind: "aborted" };
+  const ac = new AbortController();
+  const onExternalAbort = () => ac.abort();
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  type RaceVal =
+    | { kind: "timeout" }
+    | { kind: "aborted" }
+    | { kind: "error"; errorMessage: string }
+    | { kind: "done"; stopReason: string; answers?: Record<string, ClassifierAnswer | undefined>; errorMessage?: string };
+
+  const deadline = new Promise<RaceVal>((resolve) => {
+    timer = setTimeout(() => {
+      ac.abort();
+      resolve({ kind: "timeout" });
+    }, timeoutMs);
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+  });
+
+  const work = (async (): Promise<RaceVal> => {
+    try {
+      const res = await registry.classify!(model, { state, questions }, { signal: ac.signal, timeoutMs });
+      if (externalSignal?.aborted) return { kind: "aborted" };
+      return {
+        kind: "done",
+        stopReason: typeof res?.stopReason === "string" ? res.stopReason : "unknown",
+        ...(res?.answers ? { answers: res.answers } : {}),
+        ...(typeof res?.errorMessage === "string" ? { errorMessage: res.errorMessage } : {}),
+      };
+    } catch (err) {
+      if (externalSignal?.aborted) return { kind: "aborted" };
+      return { kind: "error", errorMessage: err instanceof Error ? err.message : String(err) };
+    }
+  })();
+
+  try {
+    const raced = await Promise.race([work, deadline]);
+    if (raced.kind === "timeout") return { ok: false, kind: "timeout" };
+    if (raced.kind === "aborted") return { ok: false, kind: "aborted" };
+    if (raced.kind === "error") return { ok: false, kind: "error", errorMessage: raced.errorMessage };
+    if (raced.stopReason !== "complete" || !raced.answers) {
+      return {
+        ok: false,
+        kind: "bad_response",
+        stopReason: raced.stopReason,
+        ...(raced.errorMessage ? { errorMessage: raced.errorMessage } : {}),
+      };
+    }
+    return { ok: true, stopReason: raced.stopReason, answers: raced.answers };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+/**
+ * Deterministic fingerprint of context_edit visibility/replacements affecting a set of entry IDs.
+ * Any redaction (`context_edit(null)`) or replacement touching the turn/branch invalidates its cache entry.
+ */
+export function computeEntriesEditFingerprint(
+  branchIndex: SessionIndex,
+  entryIds: readonly string[],
+): string {
+  const parts: string[] = [];
+  for (const id of entryIds) {
+    if (branchIndex.hiddenIds.has(id)) {
+      parts.push(`H:${id}`);
+    } else if (branchIndex.replacements.has(id)) {
+      parts.push(`R:${id}`);
+    }
+  }
+  if (parts.length === 0) return "clean";
+  parts.sort();
+  return parts.join(",");
+}
+
+function sanitizeSessionIdForFile(sessionId: string): string {
+  const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 128);
+  return safe.length > 0 ? safe : "session";
+}
+
+function extractAssistantText(entry: SessionEntry, replacements: ReadonlyMap<string, unknown>): string {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return "";
+  const raw = replacements.has(entry.id) ? replacements.get(entry.id) : entry.message.content;
+  if (typeof raw === "string") return raw;
+  if (!Array.isArray(raw)) return "";
+  const chunks: string[] = [];
+  for (const part of raw) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "text" &&
+      typeof (part as { text?: unknown }).text === "string"
+    ) {
+      chunks.push((part as { text: string }).text);
+    }
+  }
+  return chunks.join("\n");
+}
+
+function isGitCommitCmd(cmd: string): boolean {
+  return /(?:^|\s)git(?:\s+[^\n|;&]+)?\s+commit(?:\s|$)/.test(cmd);
+}
+
+interface ExtractedSettledTurn {
+  entryId: string;
+  ref: string;
+  line: number;
+  editFingerprint: string;
+  prevUserAsk?: string;
+  userAsk: string;
+  assistantReply: string;
+  effectsSummary: string;
+  priorBranchSlice: SessionEntry[];
+}
+
+function extractLatestSettledHumanTurn(
+  index: SessionIndex,
+  activeBranch: readonly SessionEntry[],
+  skipCurrentOpenTurn = false,
+): ExtractedSettledTurn | null {
+  const effective = sliceEffectiveBranch(activeBranch);
+  if (effective.length === 0) return null;
+
+  // Locate human user turns (non-hidden, non-synthetic) along effective branch
+  const userPositions: Array<{ idx: number; entry: SessionEntry; text: string }> = [];
+  for (let i = 0; i < effective.length; i++) {
+    const e = effective[i]!;
+    if (index.hiddenIds.has(e.id)) continue;
+    if (e.type !== "message" || e.message.role !== "user") continue;
+    const rawText = extractNodeText(e, index.replacements);
+    if (!rawText.trim() || isSyntheticUserPrompt(rawText)) continue;
+    userPositions.push({ idx: i, entry: e, text: rawText });
+  }
+  if (userPositions.length === 0) return null;
+
+  const targetPosIdx = skipCurrentOpenTurn ? userPositions.length - 2 : userPositions.length - 1;
+  if (targetPosIdx < 0) return null;
+
+  const target = userPositions[targetPosIdx]!;
+  const nextUserIdx = targetPosIdx + 1 < userPositions.length ? userPositions[targetPosIdx + 1]!.idx : effective.length;
+  const turnEntries = effective.slice(target.idx, nextUserIdx);
+
+  // Require at least one non-aborted/non-error assistant text reply in this turn
+  let replyText = "";
+  let writes = 0;
+  let commits = 0;
+  let errors = 0;
+  const turnEntryIds: string[] = [];
+
+  for (const e of turnEntries) {
+    turnEntryIds.push(e.id);
+    if (index.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
+    const role = entryRole(e);
+    if (role === "assistant") {
+      const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
+      if (stopReason === "error" || stopReason === "aborted") continue;
+      const t = extractAssistantText(e, index.replacements).trim();
+      if (t) replyText = t;
+    } else if (role === "toolResult") {
+      if ((e as { message?: { isError?: unknown } }).message?.isError === true) errors++;
+    }
+    const eff = extractNodeEffects(e);
+    if (eff) {
+      writes += eff.writes?.length ?? 0;
+      for (const c of eff.commands ?? []) {
+        if (typeof c.cmd === "string" && c.exitCode === 0 && isGitCommitCmd(c.cmd)) commits++;
+      }
+    }
+  }
+
+  if (!replyText) return null;
+  const line = index.lineById.get(target.entry.id);
+  if (line === undefined) return null;
+
+  const prevUser = targetPosIdx > 0 ? userPositions[targetPosIdx - 1] : undefined;
+  const effectsSummary = `${writes} writes, ${commits} commits, ${errors} errors`;
+  const editFingerprint = computeEntriesEditFingerprint(index, turnEntryIds);
+
+  return {
+    entryId: target.entry.id,
+    ref: formatLine(line),
+    line,
+    editFingerprint,
+    ...(prevUser ? { prevUserAsk: prevUser.text } : {}),
+    userAsk: target.text,
+    assistantReply: replyText,
+    effectsSummary,
+    priorBranchSlice: effective.slice(0, target.idx),
+  };
+}
+
+function primaryOpenKind(tag: TurnTagSummary): OpenLedgerItem["kind"] | null {
+  if (tag.defersFutureTopic) return "deferred";
+  if (tag.leavesUnaddressedAsk) return "unaddressed";
+  if (tag.setsStandingConstraint) return "constraint";
+  return null;
+}
+
+interface SessionAmbientState {
+  sessionId: string;
+  persisted: boolean;
+  loadedFromDisk: boolean;
+  epoch: number;
+  inFlightAbort: AbortController | null;
+  inFlightPromise: Promise<void> | null;
+  pendingJobs: Array<() => Promise<void>>;
+  turnTags: Map<string, TurnTagRecord>;
+  departedBranches: Map<string, DepartedBranchIndexEntry>;
+  slot2ByBoundary: Map<string, string | null>;
+  saveTimer: ReturnType<typeof setTimeout> | null;
+  dirty: boolean;
+}
+
+/**
+ * Coordinates background ambient Jev tagging (Call Site A), synchronous/on-demand graft preflight
+ * gating (Call Site B), and background departed-branch indexing (Call Site C).
+ *
+ * Strictly zero .jsonl mutation: state lives in memory with optional debounced atomic sidecar
+ * persistence for persisted sessions, invalidated by context_edit fingerprints.
+ */
+export class AmbientJevCoordinator {
+  private readonly cfg: Required<Omit<AmbientJevConfig, "cacheDir">> & { cacheDir: string | null };
+  private readonly states = new WeakMap<object, SessionAmbientState>();
+  private readonly onEvalDiag: ((ctx: ExtensionContext, sm: unknown, diag: AmbientJevEvalDiag) => void) | undefined;
+
+  constructor(
+    config?: AmbientJevConfig,
+    onEvalDiag?: (ctx: ExtensionContext, sm: unknown, diag: AmbientJevEvalDiag) => void,
+  ) {
+    this.cfg = {
+      enabled: config?.enabled ?? DEFAULT_AMBIENT_JEV_CONFIG.enabled,
+      provider: config?.provider ?? DEFAULT_AMBIENT_JEV_CONFIG.provider,
+      model: config?.model ?? DEFAULT_AMBIENT_JEV_CONFIG.model,
+      timeoutMs: config?.timeoutMs ?? DEFAULT_AMBIENT_JEV_CONFIG.timeoutMs,
+      cacheDir: config?.cacheDir === undefined ? DEFAULT_AMBIENT_JEV_CONFIG.cacheDir : config.cacheDir,
+    };
+    this.onEvalDiag = onEvalDiag;
+  }
+
+  private getState(smKey: object, sessionId: string, persisted: boolean): SessionAmbientState {
+    let st = this.states.get(smKey);
+    if (!st || st.sessionId !== sessionId) {
+      st = {
+        sessionId,
+        persisted,
+        loadedFromDisk: false,
+        epoch: 0,
+        inFlightAbort: null,
+        inFlightPromise: null,
+        pendingJobs: [],
+        turnTags: new Map(),
+        departedBranches: new Map(),
+        slot2ByBoundary: new Map(),
+        saveTimer: null,
+        dirty: false,
+      };
+      this.states.set(smKey, st);
+    }
+    return st;
+  }
+
+  private sidecarPath(sessionId: string): string | null {
+    if (!this.cfg.cacheDir) return null;
+    return join(this.cfg.cacheDir, `${sanitizeSessionIdForFile(sessionId)}.json`);
+  }
+
+  /** Best-effort async hydration from sidecar JSON for persisted sessions (non-authoritative). */
+  async hydrateIfPersisted(smKey: object, sessionId: string, persisted: boolean): Promise<void> {
+    if (!this.cfg.enabled || !persisted) return;
+    const st = this.getState(smKey, sessionId, persisted);
+    if (st.loadedFromDisk) return;
+    st.loadedFromDisk = true;
+    const path = this.sidecarPath(sessionId);
+    if (!path) return;
+    try {
+      const raw = await readFile(path, "utf8");
+      const parsed = JSON.parse(raw) as Partial<PersistedAmbientPayload>;
+      if (parsed.version !== 1 || parsed.sessionId !== sessionId) return;
+      if (Array.isArray(parsed.turnTags)) {
+        for (const t of parsed.turnTags) {
+          if (t && typeof t.entryId === "string" && typeof t.editFingerprint === "string" && !st.turnTags.has(t.entryId)) {
+            st.turnTags.set(t.entryId, t);
+          }
+        }
+      }
+      if (Array.isArray(parsed.departedBranches)) {
+        for (const b of parsed.departedBranches) {
+          if (b && typeof b.tipId === "string" && typeof b.editFingerprint === "string" && !st.departedBranches.has(b.tipId)) {
+            st.departedBranches.set(b.tipId, b);
+          }
+        }
+      }
+    } catch {
+      // Missing or corrupt sidecar degrades cleanly to empty cache.
+    }
+  }
+
+  private scheduleSave(st: SessionAmbientState): void {
+    if (!st.persisted || !this.cfg.cacheDir) return;
+    st.dirty = true;
+    if (st.saveTimer !== null) return;
+    st.saveTimer = setTimeout(() => {
+      st.saveTimer = null;
+      void this.flushStateToDisk(st);
+    }, SIDECAR_DEBOUNCE_MS);
+    if (typeof (st.saveTimer as { unref?: () => void }).unref === "function") {
+      (st.saveTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private async flushStateToDisk(st: SessionAmbientState): Promise<void> {
+    if (!st.dirty || !st.persisted) return;
+    const path = this.sidecarPath(st.sessionId);
+    if (!path) return;
+    st.dirty = false;
+    try {
+      const turnTags = [...st.turnTags.values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_PERSISTED_TURN_TAGS);
+      const departedBranches = [...st.departedBranches.values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_PERSISTED_DEPARTED);
+      const payload: PersistedAmbientPayload = {
+        version: 1,
+        sessionId: st.sessionId,
+        turnTags,
+        departedBranches,
+      };
+      await mkdir(dirname(path), { recursive: true });
+      const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmp, JSON.stringify(payload), "utf8");
+      await rename(tmp, path);
+    } catch {
+      // Non-authoritative cache: never fail host session on disk write issues.
+    }
+  }
+
+  /** Cancels in-flight background work (e.g. on session_tree, session_switch, graft commit). */
+  cancelInFlight(smKey: object, sessionId?: string, persisted = false): void {
+    const st = sessionId ? this.getState(smKey, sessionId, persisted) : this.states.get(smKey);
+    if (!st) return;
+    st.epoch++;
+    st.pendingJobs.length = 0;
+    if (st.inFlightAbort) {
+      st.inFlightAbort.abort();
+      st.inFlightAbort = null;
+    }
+  }
+
+  async shutdown(smKey: object): Promise<void> {
+    const st = this.states.get(smKey);
+    if (!st) return;
+    this.cancelInFlight(smKey);
+    if (st.saveTimer !== null) {
+      clearTimeout(st.saveTimer);
+      st.saveTimer = null;
+    }
+    await this.flushStateToDisk(st);
+  }
+
+  private enqueueBackground(st: SessionAmbientState, job: (signal: AbortSignal, epoch: number) => Promise<void>): void {
+    const capturedEpoch = st.epoch;
+    // Keep queue bounded to at most 2 pending jobs (e.g. 1 departed-branch + 1 turn-tag)
+    if (st.pendingJobs.length >= 2) st.pendingJobs.shift();
+    st.pendingJobs.push(async () => {
+      if (st.epoch !== capturedEpoch) return;
+      const ac = new AbortController();
+      st.inFlightAbort = ac;
+      try {
+        await job(ac.signal, capturedEpoch);
+      } finally {
+        if (st.inFlightAbort === ac) st.inFlightAbort = null;
+      }
+    });
+    if (!st.inFlightPromise) {
+      const drain = async () => {
+        try {
+          while (st.pendingJobs.length > 0) {
+            const next = st.pendingJobs.shift()!;
+            await next();
+          }
+        } finally {
+          st.inFlightPromise = null;
+        }
+      };
+      st.inFlightPromise = drain();
+    }
+  }
+
+  /** Awaits completion of currently queued background tasks (for deterministic tests). */
+  async waitForIdle(smKey: object): Promise<void> {
+    const st = this.states.get(smKey);
+    if (!st) return;
+    while (st.inFlightPromise) {
+      await st.inFlightPromise;
+    }
+  }
+
+  /** Records the rendered Slot 2 anchor for anti-flapping hysteresis across mid-turn steps. */
+  recordRenderedSlot2(smKey: object, sessionId: string, persisted: boolean, boundaryId: string, slot2EntryId: string | null): void {
+    const st = this.getState(smKey, sessionId, persisted);
+    st.slot2ByBoundary.set(boundaryId, slot2EntryId);
+  }
+
+  /**
+   * Computes active unresolved open items along \`activeBranch\` strictly from immutable per-turn tags
+   * verified against current context_edit fingerprints.
+   */
+  computeActiveOpenItems(
+    smKey: object,
+    sessionId: string,
+    persisted: boolean,
+    index: SessionIndex,
+    activeBranch: readonly SessionEntry[],
+  ): OpenLedgerItem[] {
+    const st = this.getState(smKey, sessionId, persisted);
+    if (st.turnTags.size === 0) return [];
+    const effective = sliceEffectiveBranch(activeBranch);
+
+    // Collect visible user entries along activeBranch (direct + carried verbatim in branch_summary)
+    const visibleUserIds: string[] = [];
+    const seen = new Set<string>();
+    const addUser = (uid: string) => {
+      if (seen.has(uid) || index.hiddenIds.has(uid)) return;
+      const e = index.byId.get(uid);
+      if (!e || e.type !== "message" || e.message.role !== "user") return;
+      seen.add(uid);
+      visibleUserIds.push(uid);
+    };
+    for (const e of effective) {
+      if (index.hiddenIds.has(e.id)) continue;
+      if (e.type === "message" && e.message.role === "user") {
+        addUser(e.id);
+      } else if (e.type === "branch_summary") {
+        const carried = new Set<string>();
+        collectCarriedUserIdsInGraft(index, e, carried);
+        for (const uid of carried) addUser(uid);
+      }
+    }
+
+    // Collect resolved IDs from valid tagged turns on effectiveBranch
+    const resolvedIds = new Set<string>();
+    const validTagByUserId = new Map<string, TurnTagRecord>();
+    for (const uid of visibleUserIds) {
+      const rec = st.turnTags.get(uid);
+      if (!rec) continue;
+      // Verify the user entry itself hasn't been hidden/replaced since tagging
+      const curUserFp = computeEntriesEditFingerprint(index, [uid]);
+      if (curUserFp !== "clean" && !rec.editFingerprint.includes(curUserFp)) continue;
+      validTagByUserId.set(uid, rec);
+      for (const r of rec.resolvedItemIds ?? []) resolvedIds.add(r);
+    }
+
+    const items: OpenLedgerItem[] = [];
+    for (const uid of visibleUserIds) {
+      if (resolvedIds.has(uid)) continue;
+      const rec = validTagByUserId.get(uid);
+      if (!rec) continue;
+      const kind = primaryOpenKind(rec);
+      if (!kind) continue;
+      const line = index.lineById.get(uid) ?? rec.line;
+      const entry = index.byId.get(uid);
+      const freshPreview = entry ? previewText(cleanText(extractNodeText(entry, index.replacements)), 72) : rec.preview;
+      if (!freshPreview) continue;
+      items.push({
+        entryId: uid,
+        ref: formatLine(line),
+        line,
+        kind,
+        preview: freshPreview,
+      });
+    }
+
+    items.sort((a, b) => a.line - b.line);
+    return items.slice(-MAX_OPEN_ITEMS);
+  }
+
+  /** Builds a synchronous ViewportAmbientContext snapshot for <acm_view> rendering (0ms). */
+  getViewportAmbientContext(
+    smKey: object,
+    sessionId: string,
+    persisted: boolean,
+    index: SessionIndex,
+    activeBranch: readonly SessionEntry[],
+    boundaryId: string,
+  ): ViewportAmbientContext {
+    const st = this.getState(smKey, sessionId, persisted);
+    const turnTags = new Map<string, TurnTagSummary>();
+    for (const [entryId, rec] of st.turnTags.entries()) {
+      if (index.hiddenIds.has(entryId)) continue;
+      const curUserFp = computeEntriesEditFingerprint(index, [entryId]);
+      if (curUserFp !== "clean" && !rec.editFingerprint.includes(curUserFp)) continue;
+      turnTags.set(entryId, rec);
+    }
+    const openItems = this.computeActiveOpenItems(smKey, sessionId, persisted, index, activeBranch);
+    return {
+      turnTags,
+      openItems,
+      priorSlot2EntryId: st.slot2ByBoundary.get(boundaryId) ?? null,
+    };
+  }
+
+  /**
+   * Returns a read-only map of valid departed-branch index metadata verified against each branch's
+   * current context_edit fingerprint (zero leakage across redactions).
+   */
+  getDepartedBranchMetaMap(
+    smKey: object,
+    sessionId: string,
+    persisted: boolean,
+    index: SessionIndex,
+  ): Map<string, { status?: DepartedBranchStatus; hasOpenAsk?: boolean }> {
+    const st = this.getState(smKey, sessionId, persisted);
+    const out = new Map<string, { status?: DepartedBranchStatus; hasOpenAsk?: boolean }>();
+    for (const [tipId, rec] of st.departedBranches.entries()) {
+      const path = getPathToEntry(index.byId, tipId);
+      if (path.length === 0) continue;
+      const branchView = createBranchIndexView(index, path);
+      if (branchView.hiddenIds.has(tipId)) continue;
+      const fp = computeEntriesEditFingerprint(branchView, path.map((e) => e.id));
+      if (fp !== rec.editFingerprint) continue;
+      if (rec.status !== undefined || rec.hasOpenAsk !== undefined) {
+        out.set(tipId, {
+          ...(rec.status ? { status: rec.status } : {}),
+          ...(rec.hasOpenAsk !== undefined ? { hasOpenAsk: rec.hasOpenAsk } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Call Site A: Schedules fire-and-forget ambient Jev tagging for the latest settled human turn.
+   * Never blocks the caller; cancels cleanly on branch switch/shutdown.
+   */
+  scheduleTurnTagging(params: {
+    smKey: object;
+    sm: unknown;
+    ctx: ExtensionContext;
+    sessionId: string;
+    persisted: boolean;
+    allEntries: readonly SessionEntry[];
+    activeBranch: readonly SessionEntry[];
+    skipCurrentOpenTurn?: boolean;
+  }): void {
+    if (!this.cfg.enabled) return;
+    const st = this.getState(params.smKey, params.sessionId, params.persisted);
+    const index = buildSessionIndex(params.allEntries, params.sessionId, params.activeBranch);
+    const turn = extractLatestSettledHumanTurn(index, params.activeBranch, params.skipCurrentOpenTurn ?? false);
+    if (!turn) return;
+
+    const existing = st.turnTags.get(turn.entryId);
+    if (existing && existing.editFingerprint === turn.editFingerprint) return;
+
+    const priorOpenItems = this.computeActiveOpenItems(
+      params.smKey,
+      params.sessionId,
+      params.persisted,
+      index,
+      turn.priorBranchSlice,
+    );
+
+    this.enqueueBackground(st, async (signal, capturedEpoch) => {
+      const startedAt = performance.now();
+      const emit = (diag: Omit<AmbientJevEvalDiag, "trigger" | "elapsedMs">) => {
+        this.onEvalDiag?.(params.ctx, params.sm, {
+          trigger: "turn_tag",
+          elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
+          targetEntryId: turn.entryId,
+          targetRef: turn.ref,
+          classifierProvider: this.cfg.provider,
+          classifierModel: this.cfg.model,
+          ...diag,
+        });
+      };
+
+      const resolved = resolveClassifier(params.ctx, this.cfg.provider, this.cfg.model);
+      if (!("registry" in resolved)) {
+        emit({ outcome: "no_classifier", ...(resolved.error ? { errorMessage: resolved.error } : {}) });
+        return;
+      }
+
+      const openItemsMap: JsonObject = {};
+      const openItemByKey = new Map<string, OpenLedgerItem>();
+      for (const item of priorOpenItems) {
+        const key = `${item.ref}_${item.kind}`;
+        openItemsMap[key] = clipText(item.preview, 240);
+        openItemByKey.set(key, item);
+      }
+
+      const state: JsonObject = {
+        ...(turn.prevUserAsk ? { prev_user_ask: clipText(turn.prevUserAsk, 400) } : {}),
+        turn_user_ask: clipText(turn.userAsk, 1200),
+        turn_assistant_reply: clipHeadTail(turn.assistantReply, 300, 600),
+        turn_effects: turn.effectsSummary,
+        ...(priorOpenItems.length > 0 ? { open_items: openItemsMap } : {}),
+      };
+
+      const questions: Record<string, ClassifierQuestion> = {
+        ...(turn.prevUserAsk
+          ? {
+              pivots_from_prev_turn: {
+                type: "bool",
+                instructions: "Does `turn_user_ask` start a distinct new topic or task unrelated to `prev_user_ask`?",
+                criteria: {
+                  true: "User shifts to a different repo, bug, or independent topic from `prev_user_ask`",
+                  false: "User continues, refines, approves, or follows up on the work in `prev_user_ask`",
+                },
+              },
+            }
+          : {}),
+        turn_outcome: {
+          type: "choice",
+          instructions: "What is the outcome of `turn_user_ask` in `turn_assistant_reply` and `turn_effects`?",
+          criteria: {
+            completed: "Concrete requested answer, analysis, or code change was delivered without unresolved failure",
+            partial_ongoing: "Partial progress made, follow-up pending, or waiting on user confirmation",
+            dead_end: "Attempted approach failed, errored out, or was disproven/abandoned without resolving the ask",
+            chat_or_ack: "Brief acknowledgement, greeting, or casual chat with no substantive task deliverable",
+          },
+        },
+        defers_future_topic: {
+          type: "bool",
+          instructions: "Does `turn_user_ask` explicitly defer a topic or task to be handled or discussed later?",
+          criteria: {
+            true: "User explicitly sets aside a topic/task for later discussion or follow-up (e.g., 'discuss later', 'handle afterwards', '后面单独讨论')",
+            false: "User does not explicitly defer any separate topic or task for later",
+          },
+        },
+        leaves_unaddressed_ask: {
+          type: "bool",
+          instructions:
+            "Does `turn_user_ask` contain a concrete request or question that was not yet answered or completed in `turn_assistant_reply`?",
+          criteria: {
+            true: "A concrete sub-request or question in `turn_user_ask` remains unanswered or unexecuted after `turn_assistant_reply`",
+            false: "Every immediate request in `turn_user_ask` was addressed in `turn_assistant_reply`, or `turn_user_ask` is only a short confirmation",
+          },
+        },
+        sets_standing_constraint: {
+          type: "bool",
+          instructions: "Does `turn_user_ask` set an ongoing rule or boundary meant to hold across subsequent turns?",
+          criteria: {
+            true: "User states a multi-turn rule, prohibition, or mode limit (e.g., read-only, do not commit/push, scope/style rule)",
+            false: "User only gives a single-turn task or question with no multi-turn standing constraint",
+          },
+        },
+      };
+
+      for (const [key] of openItemByKey.entries()) {
+        questions[`resolve_${key}`] = {
+          type: "bool",
+          instructions: `Did this turn (\`turn_user_ask\`, \`turn_assistant_reply\`, \`turn_effects\`) resolve, complete, lift, or supersede open item \`${key}\`?`,
+          criteria: {
+            true: `Open item \`${key}\` was addressed, completed, explicitly cancelled, or superseded by user authorization that lifts or replaces it`,
+            false: `Open item \`${key}\` remains unaddressed, deferred, or still restricting later turns`,
+          },
+        };
+      }
+
+      const estTokens = estimateJevRequestTokens(state, questions);
+      if (estTokens > MAX_JEV_TOKENS) {
+        emit({ outcome: "error", estJevTokens: estTokens, errorMessage: "turn_tag_exceeded_token_budget" });
+        return;
+      }
+
+      const res = await runClassifierWithTimeout(
+        resolved.registry,
+        resolved.model,
+        state,
+        questions,
+        this.cfg.timeoutMs,
+        signal,
+      );
+      if (st.epoch !== capturedEpoch) {
+        emit({ outcome: "aborted", estJevTokens: estTokens });
+        return;
+      }
+      if (!res.ok) {
+        emit({
+          outcome: res.kind,
+          estJevTokens: estTokens,
+          ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+          ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+        });
+        return;
+      }
+
+      const answers = res.answers;
+      const pivotsFromPrev = turn.prevUserAsk ? readBoolProb(answers, "pivots_from_prev_turn") >= PIVOT_THRESHOLD : false;
+      const winner = readChoiceWinner(answers, "turn_outcome");
+      const outcome =
+        winner &&
+        winner.prob >= OUTCOME_THRESHOLD &&
+        (winner.choice === "completed" ||
+          winner.choice === "partial_ongoing" ||
+          winner.choice === "dead_end" ||
+          winner.choice === "chat_or_ack")
+          ? winner.choice
+          : undefined;
+      const defersFutureTopic = readBoolProb(answers, "defers_future_topic") >= DEFER_THRESHOLD;
+      const leavesUnaddressedAsk = readBoolProb(answers, "leaves_unaddressed_ask") >= UNADDRESSED_THRESHOLD;
+      const setsStandingConstraint = readBoolProb(answers, "sets_standing_constraint") >= CONSTRAINT_THRESHOLD;
+
+      const resolvedItemIds: string[] = [];
+      for (const [key, item] of openItemByKey.entries()) {
+        const threshold = item.kind === "constraint" ? RESOLVE_CONSTRAINT_THRESHOLD : RESOLVE_OPEN_THRESHOLD;
+        if (readBoolProb(answers, `resolve_${key}`) >= threshold) {
+          resolvedItemIds.push(item.entryId);
+        }
+      }
+
+      const record: TurnTagRecord = {
+        entryId: turn.entryId,
+        editFingerprint: turn.editFingerprint,
+        ref: turn.ref,
+        line: turn.line,
+        preview: previewText(cleanText(turn.userAsk), 72),
+        pivotsFromPrev,
+        ...(outcome ? { outcome } : {}),
+        defersFutureTopic,
+        leavesUnaddressedAsk,
+        setsStandingConstraint,
+        ...(resolvedItemIds.length > 0 ? { resolvedItemIds } : {}),
+        updatedAt: Date.now(),
+      };
+      st.turnTags.set(turn.entryId, record);
+      this.scheduleSave(st);
+
+      const openedKind = primaryOpenKind(record) ?? undefined;
+      emit({
+        outcome: "tagged",
+        estJevTokens: estTokens,
+        stopReason: res.stopReason,
+        ...(outcome ? { turnOutcome: outcome } : {}),
+        pivotsFromPrev,
+        ...(openedKind ? { openedKind } : {}),
+        resolvedCount: resolvedItemIds.length,
+      });
+    });
+  }
+
+  /**
+   * Call Site B: On-demand preflight gate for `acm_graft` (Strict Option A).
+   * - 0ms fast-pass when nothing open/untagged is dropped and not an unforced same-thread `"root"` graft.
+   * - Always bypasses at HARD REDLINE (>= redlineRatio) so host compaction is never triggered.
+   * - Fail-open on classifier absence, timeout, or error.
+   */
+  async evaluateGraftPreflight(params: {
+    smKey: object;
+    ctx: ExtensionContext;
+    sessionId: string;
+    persisted: boolean;
+    index: SessionIndex;
+    activeBranch: readonly SessionEntry[];
+    prepared: PreparedGraft;
+    targetKind: "root" | "before_current_turn" | "ancestor" | "other_branch_tip" | "same_branch" | "unknown";
+    forceRoot: boolean;
+    eligibleAnchors: readonly SafeAnchorRecommendation[];
+    pastRedline: boolean;
+    disableTelemetry: boolean;
+  }): Promise<GraftPreflightResult> {
+    const startedAt = performance.now();
+    const elapsed = () => Math.round((performance.now() - startedAt) * 100) / 100;
+
+    if (params.disableTelemetry || !this.cfg.enabled) {
+      return {
+        allowed: true,
+        diagnostics: {
+          outcome: "skipped_disabled",
+          elapsedMs: 0,
+          droppedUserCount: 0,
+          candidateDroppedRefs: [],
+          checkedSameThread: false,
+          forceRoot: params.forceRoot,
+        },
+      };
+    }
+
+    if (params.pastRedline) {
+      return {
+        allowed: true,
+        diagnostics: {
+          outcome: "bypassed_redline",
+          elapsedMs: 0,
+          droppedUserCount: 0,
+          candidateDroppedRefs: [],
+          checkedSameThread: false,
+          forceRoot: params.forceRoot,
+        },
+      };
+    }
+
+    const st = this.getState(params.smKey, params.sessionId, params.persisted);
+    const rawDropped = collectDroppedUserEntries(
+      params.index,
+      params.activeBranch,
+      params.prepared.targetId,
+      params.prepared.blocks,
+    );
+    const humanDropped = rawDropped.filter((d) => {
+      const txt = extractNodeText(d.entry, params.index.replacements);
+      return txt.trim().length > 0 && !isSyntheticUserPrompt(txt);
+    });
+
+    const activeOpenIds = new Set(
+      this.computeActiveOpenItems(
+        params.smKey,
+        params.sessionId,
+        params.persisted,
+        params.index,
+        params.activeBranch,
+      ).map((i) => i.entryId),
+    );
+
+    // Check dropped user turns that are either flagged open OR untagged (never skip untagged turns!).
+    const candidateDropped = humanDropped.filter((d) => {
+      if (activeOpenIds.has(d.entryId)) return true;
+      const tag = st.turnTags.get(d.entryId);
+      if (!tag) return true;
+      const curFp = computeEntriesEditFingerprint(params.index, [d.entryId]);
+      if (curFp !== "clean" && !tag.editFingerprint.includes(curFp)) return true;
+      return false;
+    });
+
+    const checkSameThread =
+      params.targetKind === "root" && !params.forceRoot && params.eligibleAnchors.length > 0;
+
+    if (candidateDropped.length === 0 && !checkSameThread) {
+      return {
+        allowed: true,
+        diagnostics: {
+          outcome: "fast_pass",
+          elapsedMs: elapsed(),
+          droppedUserCount: humanDropped.length,
+          candidateDroppedRefs: [],
+          checkedSameThread: false,
+          forceRoot: params.forceRoot,
+        },
+      };
+    }
+
+    const resolved = resolveClassifier(params.ctx, this.cfg.provider, this.cfg.model);
+    if (!("registry" in resolved)) {
+      return {
+        allowed: true,
+        diagnostics: {
+          outcome: "no_classifier",
+          elapsedMs: elapsed(),
+          droppedUserCount: humanDropped.length,
+          candidateDroppedRefs: candidateDropped.map((d) => d.ref),
+          checkedSameThread: checkSameThread,
+          forceRoot: params.forceRoot,
+          ...(resolved.error ? { errorMessage: resolved.error } : {}),
+        },
+      };
+    }
+
+    // Build compact wire state — intentionally omit graft_headline (which describes the departed branch,
+    // not upcoming carried work) so continues_anchor_thread evaluates carried payload cleanly.
+    const synthParts: string[] = [];
+    const carriedVerbatim: JsonObject = {};
+    let carriedCount = 0;
+    for (const blk of params.prepared.blocks) {
+      if (blk.kind === "synthesis") {
+        synthParts.push(blk.text);
+      } else if (blk.kind === "verbatim" && carriedCount < 6) {
+        const lineStr = resolveDurableRefLine(blk.ref, params.index);
+        const entry = lineStr ? params.index.byId.get(blk.ref.entryId) : undefined;
+        if (lineStr && entry && !params.index.hiddenIds.has(entry.id)) {
+          carriedVerbatim[lineStr] = clipText(extractNodeText(entry, params.index.replacements), 300);
+          carriedCount++;
+        }
+      } else if (blk.kind === "verbatim_range" && carriedCount < 6) {
+        for (const r of blk.refs) {
+          if (carriedCount >= 6) break;
+          const lineStr = resolveDurableRefLine(r, params.index);
+          const entry = lineStr ? params.index.byId.get(r.entryId) : undefined;
+          if (lineStr && entry && !params.index.hiddenIds.has(entry.id) && entryRole(entry) === "user") {
+            carriedVerbatim[lineStr] = clipText(extractNodeText(entry, params.index.replacements), 300);
+            carriedCount++;
+          }
+        }
+      }
+    }
+
+    const droppedSample = candidateDropped.slice(-6);
+    const droppedMap: JsonObject = {};
+    for (const d of droppedSample) {
+      droppedMap[d.ref] = clipText(extractNodeText(d.entry, params.index.replacements), 500);
+    }
+
+    const anchorsMap: JsonObject = {};
+    if (checkSameThread) {
+      for (const a of params.eligibleAnchors.slice(0, 3)) {
+        const prevPart = a.preview ? `; topic: ${clipText(a.preview, 120)}` : "";
+        anchorsMap[a.ref] = `keeps through ${a.ref} (~${Math.round(a.targetTokens / 1000)}k tok, prefix cached; ${a.reason}${prevPart})`;
+      }
+    }
+
+    const state: JsonObject = {
+      graft_target: params.prepared.targetDisplay,
+      graft_synthesis: clipText(synthParts.join("\n\n") || "(no synthesis text)", 2500),
+      ...(Object.keys(carriedVerbatim).length > 0 ? { carried_verbatim_refs: carriedVerbatim } : {}),
+      ...(droppedSample.length > 0 ? { dropped_user_turns: droppedMap } : {}),
+      ...(checkSameThread ? { safe_anchors: anchorsMap } : {}),
+    };
+
+    const questions: Record<string, ClassifierQuestion> = {};
+    if (droppedSample.length > 0) {
+      questions.dropped_has_open_obligation = {
+        type: "bool",
+        instructions:
+          "Does `dropped_user_turns` contain an unfinished request, deferred topic, or active standing rule that still applies?",
+        criteria: {
+          true: "At least one entry in `dropped_user_turns` asks for unfinished work, explicitly defers a topic for later, or states an active rule",
+          false: "Every entry in `dropped_user_turns` is already completed, superseded, or purely conversational acknowledgement",
+        },
+      };
+      questions.payload_covers_dropped = {
+        type: "bool",
+        instructions:
+          "Do `graft_synthesis` and `carried_verbatim_refs` preserve (or explicitly mark resolved/closed) every open obligation from `dropped_user_turns`?",
+        criteria: {
+          true: "Every open ask, deferred topic, and active rule in `dropped_user_turns` is explicitly stated in `graft_synthesis`, quoted in `carried_verbatim_refs`, or explicitly noted as completed/closed",
+          false: "At least one open ask, deferred topic, or active rule in `dropped_user_turns` is omitted from `graft_synthesis` and `carried_verbatim_refs`",
+        },
+      };
+    }
+    if (checkSameThread) {
+      questions.continues_anchor_thread = {
+        type: "bool",
+        instructions:
+          "Does the upcoming work carried in `graft_synthesis` and `carried_verbatim_refs` continue the same project, task, or discussion thread as `safe_anchors`?",
+        criteria: {
+          true: "The carried work continues, follows up on, reviews, or builds directly on the ongoing task or discussion in `safe_anchors`",
+          false: "The carried work switches to an unrelated new topic or task where the ancestry in `safe_anchors` is no longer relevant",
+        },
+      };
+    }
+
+    const estTokens = estimateJevRequestTokens(state, questions);
+    if (estTokens > MAX_JEV_TOKENS) {
+      return {
+        allowed: true,
+        diagnostics: {
+          outcome: "error",
+          elapsedMs: elapsed(),
+          droppedUserCount: humanDropped.length,
+          candidateDroppedRefs: droppedSample.map((d) => d.ref),
+          checkedSameThread: checkSameThread,
+          forceRoot: params.forceRoot,
+          estJevTokens: estTokens,
+          errorMessage: "preflight_exceeded_token_budget",
+        },
+      };
+    }
+
+    const res = await runClassifierWithTimeout(resolved.registry, resolved.model, state, questions, this.cfg.timeoutMs);
+    if (!res.ok) {
+      return {
+        allowed: true,
+        diagnostics: {
+          outcome: res.kind === "timeout" ? "timeout" : res.kind === "bad_response" ? "bad_response" : "error",
+          elapsedMs: elapsed(),
+          droppedUserCount: humanDropped.length,
+          candidateDroppedRefs: droppedSample.map((d) => d.ref),
+          checkedSameThread: checkSameThread,
+          forceRoot: params.forceRoot,
+          estJevTokens: estTokens,
+          ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+        },
+      };
+    }
+
+    const answers = res.answers;
+    const droppedHasOpenProb = droppedSample.length > 0 ? readBoolProb(answers, "dropped_has_open_obligation") : undefined;
+    const payloadCoversProb = droppedSample.length > 0 ? readBoolProb(answers, "payload_covers_dropped") : undefined;
+    const continuesAnchorProb = checkSameThread ? readBoolProb(answers, "continues_anchor_thread") : undefined;
+    const topAnchor = params.eligibleAnchors[0];
+
+    // Check 1: DROPPED_OPEN_USER_THREAD
+    if (
+      droppedSample.length > 0 &&
+      droppedHasOpenProb !== undefined &&
+      payloadCoversProb !== undefined &&
+      droppedHasOpenProb >= DROPPED_OPEN_THRESHOLD &&
+      payloadCoversProb <= PAYLOAD_COVERS_FAIL_THRESHOLD
+    ) {
+      const excerpts = droppedSample
+        .map((d) => `${d.ref}: "${clipText(extractNodeText(d.entry, params.index.replacements), 120)}"`)
+        .join("; ");
+      const keepingAnchor = params.eligibleAnchors.find((a) =>
+        droppedSample.every((d) => !a.dropsOpenRefs.includes(d.ref) && d.line <= a.line),
+      );
+      const anchorHint = keepingAnchor
+        ? ` Recommended safe anchor preserving it: ${keepingAnchor.ref} (~${Math.round(keepingAnchor.targetTokens / 1000)}k tok, prefix KV-cached).`
+        : "";
+      return {
+        allowed: false,
+        code: "DROPPED_OPEN_USER_THREAD",
+        message: `Graft to "${params.prepared.targetDisplay}" would drop uncarried open/deferred user thread(s): ${excerpts}.${anchorHint} Fix by: (1) targeting a safe anchor that keeps them, (2) adding { ref: "${droppedSample[0]!.ref}" } to payload, or (3) explicitly carrying/marking their disposition in payload synthesis.`,
+        diagnostics: {
+          outcome: "blocked_dropped_open",
+          elapsedMs: elapsed(),
+          droppedUserCount: humanDropped.length,
+          candidateDroppedRefs: droppedSample.map((d) => d.ref),
+          checkedSameThread: checkSameThread,
+          forceRoot: params.forceRoot,
+          estJevTokens: estTokens,
+          droppedHasOpenProb,
+          payloadCoversProb,
+          ...(continuesAnchorProb !== undefined ? { continuesAnchorProb } : {}),
+          ...(keepingAnchor ? { recommendedAnchorRef: keepingAnchor.ref } : {}),
+        },
+      };
+    }
+
+    // Check 2: PREFER_SAFE_ANCHOR (Strict Option A)
+    if (
+      checkSameThread &&
+      topAnchor &&
+      continuesAnchorProb !== undefined &&
+      continuesAnchorProb >= CONTINUES_ANCHOR_THRESHOLD
+    ) {
+      const anchorSummary = params.eligibleAnchors
+        .slice(0, 2)
+        .map(
+          (a) =>
+            `${a.ref} (${a.reason}, ~${Math.round(a.targetTokens / 1000)}k tok, sheds ~${Math.round(a.shedTokens / 1000)}k · prefix KV-cached)`,
+        )
+        .join("; ");
+      return {
+        allowed: false,
+        code: "PREFER_SAFE_ANCHOR",
+        message: `Graft to "root" resets prefix KV cache while continuing the same thread. Prefer a safe anchor instead: ${anchorSummary}. If you intentionally want to discard all ancestry on this thread, re-call acm.graft("root", headline, payload, { forceRoot: true }).`,
+        diagnostics: {
+          outcome: "blocked_prefer_anchor",
+          elapsedMs: elapsed(),
+          droppedUserCount: humanDropped.length,
+          candidateDroppedRefs: droppedSample.map((d) => d.ref),
+          checkedSameThread: checkSameThread,
+          forceRoot: params.forceRoot,
+          estJevTokens: estTokens,
+          ...(droppedHasOpenProb !== undefined ? { droppedHasOpenProb } : {}),
+          ...(payloadCoversProb !== undefined ? { payloadCoversProb } : {}),
+          continuesAnchorProb,
+          recommendedAnchorRef: topAnchor.ref,
+        },
+      };
+    }
+
+    return {
+      allowed: true,
+      diagnostics: {
+        outcome: "allowed",
+        elapsedMs: elapsed(),
+        droppedUserCount: humanDropped.length,
+        candidateDroppedRefs: droppedSample.map((d) => d.ref),
+        checkedSameThread: checkSameThread,
+        forceRoot: params.forceRoot,
+        estJevTokens: estTokens,
+        ...(droppedHasOpenProb !== undefined ? { droppedHasOpenProb } : {}),
+        ...(payloadCoversProb !== undefined ? { payloadCoversProb } : {}),
+        ...(continuesAnchorProb !== undefined ? { continuesAnchorProb } : {}),
+      },
+    };
+  }
+
+  /**
+   * Call Site C: Schedules fire-and-forget background indexing for a departed branch tip
+   * (on `acm_graft_outcome: committed` or `session_tree` switch away from a non-ancestor tip).
+   */
+  scheduleDepartedBranchIndexing(params: {
+    smKey: object;
+    sm: unknown;
+    ctx: ExtensionContext;
+    sessionId: string;
+    persisted: boolean;
+    allEntries: readonly SessionEntry[];
+    departedTipId: string;
+    forkAncestorId?: string | null;
+    headline?: string;
+    graftCarriedSummary?: string;
+  }): void {
+    if (!this.cfg.enabled) return;
+    const st = this.getState(params.smKey, params.sessionId, params.persisted);
+    const index = buildSessionIndex(params.allEntries, params.sessionId);
+    const path = getPathToEntry(index.byId, params.departedTipId);
+    if (path.length === 0) return;
+
+    const branchView = createBranchIndexView(index, path);
+    if (branchView.hiddenIds.has(params.departedTipId)) return;
+    const editFingerprint = computeEntriesEditFingerprint(branchView, path.map((e) => e.id));
+    const existing = st.departedBranches.get(params.departedTipId);
+    if (existing && existing.editFingerprint === editFingerprint) return;
+
+    // Extract exclusive span after forkAncestorId (if provided)
+    let startIdx = 0;
+    if (params.forkAncestorId) {
+      const fIdx = path.findIndex((e) => e.id === params.forkAncestorId);
+      if (fIdx >= 0) startIdx = fIdx + 1;
+    }
+    const effective = sliceEffectiveBranch(path);
+    const exclusiveIds = new Set(path.slice(startIdx).map((e) => e.id));
+    const userAsks: string[] = [];
+    const errors: string[] = [];
+    let lastConclusion = "";
+
+    for (const e of effective) {
+      if (!exclusiveIds.has(e.id) || branchView.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
+      if (!isContentBearingEntry(e) || e.type === "branch_summary") continue;
+      const role = entryRole(e);
+      if (role === "user") {
+        const txt = extractNodeText(e, branchView.replacements);
+        if (txt.trim() && !isSyntheticUserPrompt(txt)) {
+          userAsks.push(clipText(txt, 240));
+        }
+      } else if (role === "assistant") {
+        const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
+        if (stopReason !== "error" && stopReason !== "aborted") {
+          const txt = extractAssistantText(e, branchView.replacements).trim();
+          if (txt) lastConclusion = txt;
+        }
+      } else if (role === "toolResult") {
+        if ((e as { message?: { isError?: unknown } }).message?.isError === true && errors.length < 3) {
+          const txt = clipText(extractNodeText(e, branchView.replacements), 160);
+          if (txt) errors.push(txt);
+        }
+      }
+    }
+
+    if (userAsks.length === 0 && !lastConclusion && errors.length === 0) return;
+    const tipLine = index.lineById.get(params.departedTipId);
+    const tipRef = tipLine !== undefined ? formatLine(tipLine) : params.departedTipId;
+
+    this.enqueueBackground(st, async (signal, capturedEpoch) => {
+      const startedAt = performance.now();
+      const emit = (diag: Omit<AmbientJevEvalDiag, "trigger" | "elapsedMs">) => {
+        this.onEvalDiag?.(params.ctx, params.sm, {
+          trigger: "departed_branch",
+          elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
+          targetEntryId: params.departedTipId,
+          targetRef: tipRef,
+          classifierProvider: this.cfg.provider,
+          classifierModel: this.cfg.model,
+          ...diag,
+        });
+      };
+
+      const resolved = resolveClassifier(params.ctx, this.cfg.provider, this.cfg.model);
+      if (!("registry" in resolved)) {
+        emit({ outcome: "no_classifier", ...(resolved.error ? { errorMessage: resolved.error } : {}) });
+        return;
+      }
+
+      const viaGraft = Boolean(params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0);
+      const state: JsonObject = {
+        ...(params.headline ? { headline: clipText(params.headline, 160) } : {}),
+        ...(userAsks.length > 0 ? { user_asks: userAsks.slice(-3) } : {}),
+        ...(lastConclusion ? { last_conclusion: clipHeadTail(lastConclusion, 140, 220) } : {}),
+        ...(errors.length > 0 ? { errors } : {}),
+        ...(viaGraft ? { graft_carried_summary: clipText(params.graftCarriedSummary!, 400) } : {}),
+      };
+
+      const questions: Record<string, ClassifierQuestion> = {
+        branch_status: {
+          type: "choice",
+          instructions: "What is the ending state of this departed branch?",
+          criteria: {
+            completed: "Task or discussion reached a clear conclusion or committed deliverable",
+            paused_unfinished: "Viable partial work or an explicitly paused thread remains open",
+            dead_end_failed: "Branch ended in unresolved errors, a disproven hypothesis, or an abandoned approach",
+          },
+        },
+        ...(viaGraft
+          ? {
+              has_uncarried_open_ask: {
+                type: "bool",
+                instructions:
+                  "Did this departed branch leave a user request or deferred topic that was neither completed in `last_conclusion` nor carried into `graft_carried_summary`?",
+                criteria: {
+                  true: "A user request or deferred topic in `user_asks` remains unfinished and is absent from `graft_carried_summary`",
+                  false: "All user requests in `user_asks` were completed/disproven in `last_conclusion` or carried forward in `graft_carried_summary`",
+                },
+              },
+            }
+          : {
+              has_unfinished_ask: {
+                type: "bool",
+                instructions:
+                  "Did this departed branch leave a user request or deferred topic unfinished when work paused?",
+                criteria: {
+                  true: "At least one user request or deferred topic in `user_asks` remained unfinished in `last_conclusion`",
+                  false: "All user requests in `user_asks` were completed, answered, or cleanly abandoned in `last_conclusion`",
+                },
+              },
+            }),
+      };
+
+      const estTokens = estimateJevRequestTokens(state, questions);
+      if (estTokens > MAX_JEV_TOKENS) {
+        emit({ outcome: "error", estJevTokens: estTokens, errorMessage: "departed_branch_exceeded_token_budget" });
+        return;
+      }
+
+      const res = await runClassifierWithTimeout(
+        resolved.registry,
+        resolved.model,
+        state,
+        questions,
+        this.cfg.timeoutMs,
+        signal,
+      );
+      if (st.epoch !== capturedEpoch) {
+        emit({ outcome: "aborted", estJevTokens: estTokens });
+        return;
+      }
+      if (!res.ok) {
+        emit({
+          outcome: res.kind,
+          estJevTokens: estTokens,
+          ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+          ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+        });
+        return;
+      }
+
+      const winner = readChoiceWinner(res.answers, "branch_status");
+      const status =
+        winner &&
+        winner.prob >= BRANCH_STATUS_THRESHOLD &&
+        (winner.choice === "completed" ||
+          winner.choice === "paused_unfinished" ||
+          winner.choice === "dead_end_failed")
+          ? winner.choice
+          : undefined;
+      const openAskProb = viaGraft
+        ? readBoolProb(res.answers, "has_uncarried_open_ask")
+        : readBoolProb(res.answers, "has_unfinished_ask");
+      const hasOpenAsk = openAskProb >= BRANCH_OPEN_ASK_THRESHOLD;
+
+      const entry: DepartedBranchIndexEntry = {
+        tipId: params.departedTipId,
+        editFingerprint,
+        ...(status ? { status } : {}),
+        hasOpenAsk,
+        updatedAt: Date.now(),
+      };
+      st.departedBranches.set(params.departedTipId, entry);
+      this.scheduleSave(st);
+
+      emit({
+        outcome: "indexed",
+        estJevTokens: estTokens,
+        stopReason: res.stopReason,
+        ...(status ? { branchStatus: status } : {}),
+        hasOpenAsk,
+      });
+    });
+  }
+}
