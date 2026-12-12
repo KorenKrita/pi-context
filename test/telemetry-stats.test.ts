@@ -575,6 +575,34 @@ describe("scripts/telemetry-stats", () => {
       expect(summary.grafts.recall.totalArchiveSearchCalls).toBe(1);
       expect(summary.grafts.recall.totalArchiveSearchHitCalls).toBe(0);
       expect(summary.grafts.attemptErrors).toEqual([["preflight_rejected:REF_NOT_FOUND", 1]]);
+      // Preflight policy rejection codes must stay distinct (not collapsed into OTHER_ERROR)
+      const policySummary = summarizeAcmTelemetry(
+        [
+          makeRecord({
+            event: "acm_graft_attempt",
+            stage: "preflight_rejected",
+            ok: false,
+            rawTo: "L30",
+            targetKind: "ancestor",
+            resolvedTarget: "L30",
+            errorCode: "DROPPED_OPEN_USER_THREAD",
+          }),
+          makeRecord({
+            event: "acm_graft_attempt",
+            stage: "preflight_rejected",
+            ok: false,
+            rawTo: "root",
+            targetKind: "root",
+            resolvedTarget: "root",
+            errorCode: "PREFER_SAFE_ANCHOR",
+          }),
+        ],
+        { days: 7, dir: "/tmp", parseErrors: 0 },
+      );
+      expect(policySummary.grafts.attemptErrors).toEqual([
+        ["preflight_rejected:DROPPED_OPEN_USER_THREAD", 1],
+        ["preflight_rejected:PREFER_SAFE_ANCHOR", 1],
+      ]);
       expect(summary.grafts.recall.totalExactRereadCalls).toBe(4);
       expect(summary.grafts.recall.totalRecentRereadCalls).toBe(2);
       expect(summary.grafts.recall.totalEarlierRereadCalls).toBe(1);
