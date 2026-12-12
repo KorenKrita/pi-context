@@ -21,10 +21,16 @@ type ScriptedReply =
       tool: string;
       id?: string;
       args?: Record<string, unknown>;
+      preamble?: string;
       usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
     };
 
-type SystemOneHandler = (body: Record<string, unknown>) => Record<string, unknown> | { status: number; body: unknown };
+type SystemOneHandler = (
+  body: Record<string, unknown>,
+) =>
+  | Record<string, unknown>
+  | { status: number; body: unknown }
+  | Promise<Record<string, unknown> | { status: number; body: unknown }>;
 
 async function startLoopbackLlm(
   queue: ScriptedReply[],
@@ -45,14 +51,16 @@ async function startLoopbackLlm(
       if (req.url === "/systemone") {
         systemOneRequests.push(body);
         if (onSystemOne) {
-          const custom = onSystemOne(body);
-          if ("status" in custom && typeof custom.status === "number") {
-            res.writeHead(custom.status, { "content-type": "application/json" });
-            res.end(JSON.stringify(custom.body));
-            return;
-          }
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ answers: custom }));
+          void Promise.resolve(onSystemOne(body)).then((custom) => {
+            if (res.writableEnded) return;
+            if ("status" in custom && typeof custom.status === "number") {
+              res.writeHead(custom.status, { "content-type": "application/json" });
+              res.end(JSON.stringify(custom.body));
+              return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ answers: custom }));
+          });
           return;
         }
         const questions = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
@@ -89,6 +97,7 @@ async function startLoopbackLlm(
             ? { role: "assistant", content: next.text }
             : {
                 role: "assistant",
+                ...(next.preamble ? { content: next.preamble } : {}),
                 tool_calls: [
                   {
                     index: 0,
@@ -1388,6 +1397,383 @@ describe("pi-context real Pi host integration regressions", () => {
       expect(reqA2).toBeTruthy();
       const dA2 = (reqA2!.state as Record<string, unknown>).dropped_user_turns as Record<string, Record<string, string>>;
       expect(dA2[u6Ref]?.assistant_reply_end).toBe("ANCESTOR_CONTINUATION_DONE");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R1 A1/A2/INC1/SC1/SC3/SC7 (real host): toolUse preamble excluded, 3-hop recarry lineage, independent custom boundary, sibling ledger isolation, and queued redaction", async () => {
+    const waitUntil = async (fn: () => boolean, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!fn()) {
+        if (Date.now() > deadline) throw new Error("waitUntil timed out");
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+    const makeAnswers = (body: Record<string, unknown>, boolFn: (k: string, st: Record<string, unknown>) => number) => {
+      const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+      const st = (body.state ?? {}) as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [k, q] of Object.entries(qs)) {
+        if (q.type === "choice") {
+          const ks = Object.keys(q.criteria ?? {});
+          const chosen = ks.includes("completed") ? "completed" : ks[0]!;
+          out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.96 : 0.02])), confidence: 0.96 };
+        } else if (q.type === "noul") {
+          out[k] = { type: "noul", noul: boolFn(k, st) };
+        }
+      }
+      return out;
+    };
+
+    // Part 1: A1 (interrupted toolUse preamble) + INC1/SC7 (3-hop carry -> synthesis-only -> recarry) + SC3 (independent custom graft) + A2 (sibling quote ledger isolation)
+    {
+      const q: ScriptedReply[] = [];
+      const host = await createRealPiHost({
+        queue: q,
+        ambientJev: { enabled: true },
+        onSystemOne: (body) =>
+          makeAnswers(body, (k, st) => {
+            if (k === "sets_standing_constraint" && String(st.turn_user_ask ?? "").includes("Keep read-only constraint")) return 0.96;
+            if (k === "payload_covers_dropped") return 0.96;
+            if (k === "dropped_has_open_obligation") return 0.96;
+            return 0.04;
+          }),
+      });
+      try {
+        // Anchor turn
+        q.push({ text: "Anchor ready." });
+        await host.session.prompt("Setup anchor.");
+        const anchorLeaf = host.sm.getLeafId()!;
+        const refOf = (id: string) => `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId()).lineById.get(id)!}`;
+        const anchorRef = refOf(anchorLeaf);
+
+        // A1: carry current_user -> synthesis-only -> toolUse preamble + read -> abort before terminal reply
+        q.push(
+          { tool: "acm_graft", id: "a1-g1", args: { to: anchorRef, headline: "a1-1", payload: [{ ref: "current_user" }, { text: "step 1" }] } },
+          { tool: "acm_graft", id: "a1-g2", args: { to: "before_current_turn", headline: "a1-2", payload: [{ text: "step 2 synthesis only" }] } },
+          { tool: "read", id: "a1-rd", args: { path: "note.txt" }, preamble: "TOOL_ONLY_PROGRESS: reading note." },
+          { text: "Delayed reply to cancel", delayMs: 3000 },
+        );
+        const reqsBeforeAbort = host.llm.requests.length;
+        const pAbort = host.session.prompt("Inspect note and summarize.");
+        await waitUntil(() => host.llm.requests.length >= reqsBeforeAbort + 4);
+        await host.session.abort();
+        await pAbort.catch(() => undefined);
+        const a1User = host.sm.getEntries().find((e) => e.type === "message" && e.message.role === "user" && JSON.stringify(e.message.content).includes("Inspect note and summarize"))!;
+        const a1UserRef = refOf(a1User.id);
+        const sysBeforeA1 = host.llm.systemOneRequests.length;
+        q.push(
+          { tool: "acm_graft", id: "a1-drop", args: { to: anchorRef, headline: "drop-a1", payload: [{ ref: "current_user" }, { text: "switch" }] } },
+          { text: "Switched away from A1." },
+        );
+        await host.session.prompt("Move to next check.");
+        const a1Pre = host.llm.systemOneRequests.slice(sysBeforeA1).find((r) => Boolean((r.state as Record<string, unknown>)?.dropped_user_turns));
+        expect(((a1Pre?.state as Record<string, unknown>)?.dropped_user_turns as Record<string, Record<string, string>>)?.[a1UserRef]?.assistant_reply_end).toBe("(no assistant reply yet)");
+
+        // INC1 + SC7: 3-hop carry -> synthesis-only -> recarry onto anchor -> terminal reply -> turn_tag + preflight read terminal reply
+        const hopAsk = "Three-hop task: Keep read-only constraint active.";
+        q.push(
+          { tool: "acm_graft", id: "h1", args: { to: anchorRef, headline: "hop-1", payload: [{ ref: "current_user" }, { text: "h1" }] } },
+          { tool: "acm_graft", id: "h2", args: { to: "before_current_turn", headline: "hop-2", payload: [{ text: "h2 synthesis only" }] } },
+          { tool: "acm_graft", id: "h3", args: { to: anchorRef, headline: "hop-3", payload: [{ ref: "current_user" }, { text: "h3 recarry" }] } },
+          { text: "TERMINAL_REPLY_HOP_3" },
+        );
+        const tagsBeforeHop = host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.trigger === "turn_tag" && m.outcome === "tagged").length;
+        await host.session.prompt(hopAsk);
+        await waitUntil(() => host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.trigger === "turn_tag" && m.outcome === "tagged").length > tagsBeforeHop);
+        const hopUser = host.sm.getEntries().find((e) => e.type === "message" && e.message.role === "user" && JSON.stringify(e.message.content).includes(hopAsk))!;
+        const hopUserRef = refOf(hopUser.id);
+        const sysBeforeHopDrop = host.llm.systemOneRequests.length;
+        q.push(
+          { tool: "acm_graft", id: "h-drop", args: { to: anchorRef, headline: "drop-hop", payload: [{ ref: "current_user" }, { text: "drop hop" }] } },
+          { text: "Dropped hop." },
+        );
+        await host.session.prompt("Switch after 3-hop.");
+        const hopPre = host.llm.systemOneRequests.slice(sysBeforeHopDrop).find((r) => Boolean((r.state as Record<string, unknown>)?.dropped_user_turns));
+        expect(((hopPre?.state as Record<string, unknown>)?.dropped_user_turns as Record<string, Record<string, string>>)?.[hopUserRef]?.assistant_reply_end).toBe("TERMINAL_REPLY_HOP_3");
+
+        // A2: sibling branch quoting hopUserRef as background must NOT inherit its [constraint] into <acm_view>
+        await host.session.navigateTree(anchorLeaf, { summarize: false });
+        q.push(
+          { tool: "acm_graft", id: "sib-quote", args: { to: anchorRef, headline: "sib", payload: [{ ref: hopUserRef }, { ref: "current_user" }, { text: "background only" }] } },
+          { text: "Sibling noted." },
+          { text: "Follow-up on sibling." },
+        );
+        await host.session.prompt("Use old ask as background only.");
+        const reqsBeforeSib = host.llm.requests.length;
+        await host.session.prompt("Continue sibling task.");
+        const sibReqText = JSON.stringify(host.llm.requests[reqsBeforeSib] ?? {});
+        expect(sibReqText).not.toContain(`${hopUserRef} [constraint]`);
+
+        // SC3: independent followUp custom_message running synthesis-only graft onto toolResult must NOT overwrite human reply
+        await host.session.navigateTree(anchorLeaf, { summarize: false });
+        q.push({ tool: "read", id: "sc3-rd", args: { path: "note.txt" } }, { text: "HUMAN_REPLY_NO_SUDO" });
+        await host.session.prompt("Check sudo requirement in note.");
+        const sc3Branch = host.sm.getBranch();
+        const sc3User = [...sc3Branch].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+        const sc3ToolResult = [...sc3Branch].reverse().find((e) => e.type === "message" && e.message.role === "toolResult")!;
+        const sc3UserRef = refOf(sc3User.id);
+        q.push(
+          { tool: "acm_graft", id: "sc3-bg", args: { to: refOf(sc3ToolResult.id), headline: "bg-build", payload: [{ text: "Nightly build report" }] } },
+          { text: "UNRELATED_NIGHTLY_REPORT" },
+        );
+        await host.session.sendCustomMessage(
+          { customType: "build", content: "Independent nightly build task.", display: false },
+          { deliverAs: "followUp", triggerTurn: true },
+        );
+        const sysBeforeSc3 = host.llm.systemOneRequests.length;
+        q.push(
+          { tool: "acm_graft", id: "sc3-probe", args: { to: "root", forceRoot: true, headline: "probe", payload: [{ ref: "current_user" }, { text: "next" }] } },
+          { text: "Done." },
+        );
+        await host.session.prompt("Run unrelated check.");
+        const sc3Pre = host.llm.systemOneRequests.slice(sysBeforeSc3).find((r) => Boolean((r.state as Record<string, unknown>)?.dropped_user_turns));
+        expect(((sc3Pre?.state as Record<string, unknown>)?.dropped_user_turns as Record<string, Record<string, string>>)?.[sc3UserRef]?.assistant_reply_end).toBe("(no assistant reply yet)");
+      } finally {
+        await host.dispose();
+      }
+    }
+
+    // Part 2: SC1 (queued turn_tag must re-read live host projection and skip redacted reply)
+    {
+      const RAW = "SC1_SECRET_REPLY_TO_REDACT";
+      let replyToRedact: string | undefined;
+      let sawDeparted = false;
+      const blocker = Promise.withResolvers<void>();
+      const redactExt: ExtensionFactory = (pi) => {
+        pi.on("turn_end", () => {
+          if (!replyToRedact) return;
+          const targetId = replyToRedact;
+          replyToRedact = undefined;
+          return { entries: [{ type: "context_edit", targetId, replacement: null }] };
+        });
+      };
+      const host = await createRealPiHost({
+        queue: [
+          { tool: "acm_graft", id: "sc1-g", args: { to: "root", forceRoot: true, headline: "carry", payload: [{ ref: "current_user" }, { text: "go" }] } },
+          { text: RAW },
+          { text: "Redaction committed." },
+        ],
+        extraFactories: [redactExt],
+        ambientJev: { enabled: true },
+        onSystemOne: async (body) => {
+          if ((body.questions as Record<string, unknown>)?.branch_status) {
+            sawDeparted = true;
+            await blocker.promise;
+          }
+          return makeAnswers(body, () => 0.05);
+        },
+      });
+      try {
+        await host.session.prompt("Inspect secret report.");
+        await waitUntil(() => sawDeparted);
+        replyToRedact = host.sm.getLeafId()!;
+        await host.session.prompt("Hide prior assistant reply.");
+        blocker.resolve();
+        await new Promise((r) => setTimeout(r, 80));
+        const leaked = host.llm.systemOneRequests.some((r) => JSON.stringify(r.state ?? {}).includes(RAW));
+        expect(leaked).toBe(false);
+      } finally {
+        blocker.resolve();
+        await host.dispose();
+      }
+    }
+  });
+
+  test("R1 A3/INC2-INC7 (real host): shared-anchor handoff, per-turn handoff retention, summary handoff, restored ask, custom reminder, unrecovered stop error, and off-path edit invalidation", async () => {
+    const waitUntil = async (fn: () => boolean, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!fn()) {
+        if (Date.now() > deadline) throw new Error("waitUntil timed out");
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+    const makeAnswers = (body: Record<string, unknown>) => {
+      const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+      const st = (body.state ?? {}) as Record<string, unknown>;
+      const errs = ((st.errors ?? []) as string[]).join(" ");
+      const asks = (st.user_asks ?? []) as string[];
+      const out: Record<string, unknown> = {};
+      for (const [k, q] of Object.entries(qs)) {
+        if (q.type === "choice") {
+          const ks = Object.keys(q.criteria ?? {});
+          let chosen = ks[0]!;
+          if (k === "turn_outcome") chosen = "completed";
+          if (k === "branch_status") {
+            if (errs.includes("r1-missing")) chosen = "dead_end_failed";
+            else if (asks.some((a) => a.includes("sensitive deferral"))) chosen = "paused_unfinished";
+            else chosen = "completed";
+          }
+          out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.96 : 0.02])), confidence: 0.96 };
+        } else if (q.type === "noul") {
+          let p = 0.04;
+          if (k === "dropped_has_open_obligation" && JSON.stringify(st.dropped_user_turns ?? {}).includes("MUST_CARRY_HANDOFF")) p = 0.96;
+          if (k.startsWith("missed_") && JSON.stringify(st.dropped_user_turns ?? {}).includes("MUST_CARRY_HANDOFF")) p = 0.96;
+          if (k === "has_uncarried_open_ask" && asks.some((a) => a.includes("sensitive deferral"))) p = 0.96;
+          out[k] = { type: "noul", noul: p };
+        }
+      }
+      return out;
+    };
+
+    const q: ScriptedReply[] = [];
+    const host = await createRealPiHost({
+      queue: q,
+      ambientJev: { enabled: true },
+      onSystemOne: makeAnswers,
+    });
+    try {
+      const refOf = (id: string) => `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId()).lineById.get(id)!}`;
+      const depReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status));
+      const readTreeRow = async (tipId: string) => {
+        q.push({ tool: "acm_tree", id: `tree-${host.llm.requests.length}`, args: {} }, { text: "Tree ok." });
+        await host.session.prompt("Show tree.");
+        const tr = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "acm_tree") as {
+          message: { content: Array<{ text: string }> };
+        };
+        const rows = JSON.parse(tr.message.content[0]!.text).branches as Array<{ tip: string; status?: string; hasOpenAsk?: boolean }>;
+        return rows.find((b) => b.tip === refOf(tipId));
+      };
+
+      // Setup base anchor + earlier deferred task (for INC4)
+      q.push({ text: "Base ready." });
+      await host.session.prompt("Base setup.");
+      const baseLeaf = host.sm.getLeafId()!;
+      const earlierAsk = "Deferred inventory of note.txt.";
+      q.push({ text: "Inventory parked." });
+      await host.session.prompt(earlierAsk);
+      const earlierUser = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const earlierRef = refOf(earlierUser.id);
+
+      // INC4: restore earlier ask by explicit L<n> -> complete -> depart -> user_asks must include earlierAsk
+      q.push(
+        { tool: "acm_graft", id: "inc4-restore", args: { to: "root", forceRoot: true, headline: "restore-earlier", payload: [{ ref: earlierRef }, { text: "Resume inventory." }] } },
+        { tool: "read", id: "inc4-rd", args: { path: "note.txt" } },
+        { text: "INVENTORY_DONE" },
+      );
+      await host.session.prompt("Restore parked inventory.");
+      const beforeInc4 = depReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "inc4-leave", args: { to: "root", forceRoot: true, headline: "leave-inc4", payload: [{ ref: "current_user" }, { text: "Next" }] } },
+        { text: "Next started." },
+      );
+      await host.session.prompt("Move on after inventory.");
+      await waitUntil(() => depReqs().length > beforeInc4);
+      const inc4State = depReqs()[beforeInc4]!.state as { user_asks?: string[]; last_conclusion?: string };
+      expect(inc4State.user_asks).toEqual([earlierAsk]);
+      expect(inc4State.last_conclusion).toBe("INVENTORY_DONE");
+
+      // A3: before_current_turn retry anchored on settled reply must NOT archive rejected handoff turn
+      const settledTip = host.sm.getLeafId()!;
+      const beforeA3 = depReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "a3-rej", args: { to: "root", forceRoot: true, headline: "bad", payload: "Bare reset" } },
+        { tool: "acm_graft", id: "a3-ok", args: { to: "before_current_turn", headline: "retry-bct", payload: [{ ref: "current_user" }] } },
+        { text: "Retried cleanly." },
+      );
+      await host.session.prompt("MUST_CARRY_HANDOFF before_current_turn task.");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(depReqs().length).toBe(beforeA3);
+      expect(host.sm.getBranch().some((e) => e.id === settledTip)).toBe(true);
+
+      // INC3: consecutive grafts (before_current_turn summary carrying NEXT -> rejected root -> retry root) must exclude summary-carried NEXT & rejection error
+      const beforeInc3 = depReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "inc3-1", args: { to: "before_current_turn", headline: "inc3-first", payload: [{ ref: "current_user" }] } },
+        { tool: "acm_graft", id: "inc3-2", args: { to: "root", forceRoot: true, headline: "inc3-rej", payload: "Bare reset" } },
+        { tool: "acm_graft", id: "inc3-3", args: { to: "root", forceRoot: true, headline: "inc3-retry", payload: [{ ref: "current_user" }] } },
+        { text: "INC3 done." },
+      );
+      await host.session.prompt("MUST_CARRY_HANDOFF consecutive graft task.");
+      await waitUntil(() => depReqs().length > beforeInc3);
+      const inc3State = depReqs()[beforeInc3]!.state as { user_asks?: string[]; errors?: string[]; last_conclusion?: string };
+      expect(inc3State.errors).toBeUndefined();
+      expect(inc3State.user_asks?.some((a) => a.includes("consecutive graft task"))).toBe(false);
+
+      // INC2: two-task handoff retains intervening uncarried task & its ENOENT error
+      const carryAsk = "Carry this failed deployment forward.";
+      const keepBlockerAsk = "Investigate intervening blocker left behind.";
+      q.push({ tool: "read", id: "inc2-r1", args: { path: "r1-missing-carry.txt" } }, { text: "delay", delayMs: 3000 });
+      const n1 = host.llm.requests.length;
+      const p1 = host.session.prompt(carryAsk);
+      await waitUntil(() => host.llm.requests.length >= n1 + 2);
+      await host.session.abort();
+      await p1.catch(() => undefined);
+      const carryRef = refOf([...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!.id);
+
+      q.push({ tool: "read", id: "inc2-r2", args: { path: "r1-missing-blocker.txt" } }, { text: "delay", delayMs: 3000 });
+      const n2 = host.llm.requests.length;
+      const p2 = host.session.prompt(keepBlockerAsk);
+      await waitUntil(() => host.llm.requests.length >= n2 + 2);
+      await host.session.abort();
+      await p2.catch(() => undefined);
+
+      const beforeInc2 = depReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "inc2-g", args: { to: "root", forceRoot: true, headline: "inc2-two", payload: [{ ref: carryRef }, { ref: "current_user" }] }, usage: { prompt_tokens: 90_000, completion_tokens: 20, total_tokens: 90_020 } },
+        { text: "Resumed carried deployment." },
+      );
+      await host.session.prompt("Retry carried deployment on new branch.");
+      await waitUntil(() => depReqs().length > beforeInc2);
+      const inc2State = depReqs()[beforeInc2]!.state as { user_asks?: string[]; errors?: string[] };
+      expect(inc2State.user_asks).toContain(keepBlockerAsk);
+      expect(inc2State.user_asks).not.toContain(carryAsk);
+      expect(inc2State.errors?.some((e) => e.includes("r1-missing-blocker.txt"))).toBe(true);
+
+      // INC5: aborted failed task + independent custom_message reminder -> reminder must NOT become last_conclusion or hide ENOENT
+      await host.session.navigateTree(baseLeaf, { summarize: false });
+      q.push({ tool: "read", id: "inc5-rd", args: { path: "r1-missing-inc5.txt" } }, { text: "delay", delayMs: 3000 });
+      const n5 = host.llm.requests.length;
+      const p5 = host.session.prompt("Verify checksum for INC5.");
+      await waitUntil(() => host.llm.requests.length >= n5 + 2);
+      await host.session.abort();
+      await p5.catch(() => undefined);
+      q.push({ text: "Daily reminder acknowledged." });
+      await host.session.sendCustomMessage({ customType: "daily_reminder", content: "Acknowledge reminder only.", display: false }, { triggerTurn: true });
+      const beforeInc5 = depReqs().length;
+      await host.session.navigateTree(baseLeaf, { summarize: false });
+      await waitUntil(() => depReqs().length > beforeInc5);
+      const inc5State = depReqs()[beforeInc5]!.state as { last_conclusion?: string; errors?: string[] };
+      expect(inc5State.last_conclusion).toBeUndefined();
+      expect(inc5State.errors?.some((e) => e.includes("r1-missing-inc5.txt"))).toBe(true);
+
+      // INC6: failed read followed by stopping message without recovery -> ENOENT must remain in errors
+      q.push({ tool: "read", id: "inc6-rd", args: { path: "r1-missing-inc6.txt" } }, { text: "I could not complete this request, so I am stopping here." });
+      await host.session.prompt("Verify checksum for INC6.");
+      const beforeInc6 = depReqs().length;
+      await host.session.navigateTree(baseLeaf, { summarize: false });
+      await waitUntil(() => depReqs().length > beforeInc6);
+      const inc6State = depReqs()[beforeInc6]!.state as { last_conclusion?: string; errors?: string[] };
+      expect(inc6State.last_conclusion).toContain("could not complete");
+      expect(inc6State.errors?.some((e) => e.includes("r1-missing-inc6.txt"))).toBe(true);
+
+      // INC7: off-path carried user ask redacted via context_edit(null) invalidates cached departed status in acm_tree
+      const sensAsk = "Check report and keep sensitive deferral open.";
+      q.push(
+        { tool: "acm_graft", id: "inc7-1", args: { to: "root", forceRoot: true, headline: "carry-sens", payload: [{ ref: "current_user" }, { text: "carry" }] } },
+        { text: "Report inspected; deferral open." },
+      );
+      await host.session.prompt(sensAsk);
+      const sensSummary = [...host.sm.getBranch()].reverse().find((e) => e.type === "branch_summary") as { fromId: string };
+      const sensUser = host.sm.getBranch(sensSummary.fromId).find((e) => e.type === "message" && e.message.role === "user" && JSON.stringify(e.message.content).includes(sensAsk))!;
+      const beforeInc7 = depReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "inc7-2", args: { to: "root", forceRoot: true, headline: "depart-sens", payload: [{ ref: "current_user" }, { text: "leave" }] } },
+        { text: "Departed." },
+      );
+      await host.session.prompt("Switch away from sensitive task.");
+      await waitUntil(() => depReqs().length > beforeInc7);
+      const depTipId = ([...host.sm.getBranch()].reverse().find((e) => e.type === "branch_summary") as { fromId: string }).fromId;
+      const beforeRow = await readTreeRow(depTipId);
+      expect(beforeRow?.status).toBe("paused_unfinished");
+      expect(beforeRow?.hasOpenAsk).toBe(true);
+
+      await host.session.navigateTree(sensSummary.fromId, { summarize: false });
+      host.sm.appendContextEdit(sensUser.id, null);
+      const afterRow = await readTreeRow(depTipId);
+      expect(afterRow?.status).toBeUndefined();
+      expect(afterRow?.hasOpenAsk).toBeUndefined();
     } finally {
       await host.dispose();
     }

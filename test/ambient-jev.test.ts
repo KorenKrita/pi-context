@@ -1077,9 +1077,11 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
       headline: "Start transformStats",
       blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: uDone.id, line: uDoneLine } }],
     });
-    // Early tool error later recovered
+    // Early tool error later recovered by a subsequent successful tool call
     sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-err1", name: "codemode", arguments: {} }] } } as any);
     sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-err1", toolName: "codemode", isError: true, content: [{ type: "text", text: "ERR_MODULE_NOT_FOUND before build" }] } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-fix1", name: "codemode", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-fix1", toolName: "codemode", isError: false, content: [{ type: "text", text: "build & tests passed" }] } } as any);
     // Final settled conclusion after fixing the error
     sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "transformStats 已全部实现并通过全部单测与 lint。" }] } } as any);
     // Next turn arrives, triggers preflight rejection error, then succeeds on graft carrying uNext
