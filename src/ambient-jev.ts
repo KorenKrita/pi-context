@@ -195,70 +195,106 @@ function clipHeadTail(raw: string, headChars: number, tailChars: number): string
   return `${cleaned.slice(0, headChars)} … ${cleaned.slice(-tailChars)}`;
 }
 
+function scanTurnReply(
+  path: readonly SessionEntry[],
+  startIdx: number,
+  viewIndex: SessionIndex,
+  activeIndex: SessionIndex,
+): string {
+  let reply = "";
+  for (let i = startIdx; i < path.length; i++) {
+    const e = path[i]!;
+    // Check turn boundaries BEFORE visibility filtering so a hidden user turn never bleeds its reply into the prior turn.
+    // Skip custom_message (e.g. host nextTurn auxiliary context) without breaking the human turn.
+    if ((e.type === "message" && e.message.role === "user") || e.type === "branch_summary") {
+      break;
+    }
+    if (viewIndex.hiddenIds.has(e.id) || activeIndex.hiddenIds.has(e.id) || isExcludedBashExecution(e)) {
+      continue;
+    }
+    if (entryRole(e) === "assistant") {
+      const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
+      if (stopReason === "error" || stopReason === "aborted") continue;
+      const reps = activeIndex.replacements.has(e.id) ? activeIndex.replacements : viewIndex.replacements;
+      const t = extractAssistantText(e, reps).trim();
+      if (t) reply = t;
+    }
+  }
+  return reply;
+}
+
+function findActiveUserIdAtTail(
+  effective: readonly SessionEntry[],
+  viewIndex: SessionIndex,
+): string | null {
+  for (let i = effective.length - 1; i >= 0; i--) {
+    const e = effective[i]!;
+    if (e.type === "message" && e.message.role === "user") {
+      return e.id;
+    }
+    if (e.type === "branch_summary" && !viewIndex.hiddenIds.has(e.id)) {
+      const carried = new Set<string>();
+      collectCarriedUserIdsInGraft(viewIndex, e, carried);
+      let latestId: string | null = null;
+      let latestLine = -1;
+      for (const id of carried) {
+        if (viewIndex.hiddenIds.has(id)) continue;
+        const ln = viewIndex.lineById.get(id) ?? -1;
+        if (ln > latestLine) {
+          latestLine = ln;
+          latestId = id;
+        }
+      }
+      if (latestId) return latestId;
+    }
+  }
+  return null;
+}
+
 function extractDroppedTurnReply(
   entryId: string,
   effective: readonly SessionEntry[],
   index: SessionIndex,
 ): string {
-  const pos = effective.findIndex((e) => e.id === entryId);
-  if (pos >= 0) {
-    let reply = "";
-    for (let i = pos + 1; i < effective.length; i++) {
-      const e = effective[i]!;
-      if (index.hiddenIds.has(e.id)) continue;
-      if (
-        (e.type === "message" && e.message.role === "user") ||
-        e.type === "branch_summary" ||
-        e.type === "custom_message"
-      ) {
-        break;
-      }
-      if (isExcludedBashExecution(e)) continue;
-      if (entryRole(e) === "assistant") {
-        const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
-        if (stopReason === "error" || stopReason === "aborted") continue;
-        const t = extractAssistantText(e, index.replacements).trim();
-        if (t) reply = t;
-      }
-    }
-    return reply;
-  }
+  const seenSummaries = new Set<string>();
 
-  // Carried historical user node (via an earlier branch_summary): walk its original branch forward to the next turn boundary.
-  const originTail: SessionEntry[] = [];
-  const visited = new Set<string>([entryId]);
-  let curId: string = entryId;
-  while (originTail.length < 128) {
-    const children = index.childrenByParent.get(curId);
-    if (!children || children.length === 0) break;
-    const next = children.find((c) => c.type !== "branch_summary") ?? children[0]!;
-    if (visited.has(next.id)) break;
-    visited.add(next.id);
-    if (
-      !index.hiddenIds.has(next.id) &&
-      ((next.type === "message" && next.message.role === "user") ||
-        next.type === "branch_summary" ||
-        next.type === "custom_message")
-    ) {
+  const searchPath = (path: readonly SessionEntry[], viewIndex: SessionIndex): string => {
+    const pos = path.findIndex((e) => e.id === entryId);
+    if (pos >= 0) {
+      return scanTurnReply(path, pos + 1, viewIndex, index);
+    }
+
+    // Locate the latest branch_summary on this path that carries entryId verbatim, then trace its fromId source branch.
+    // Only attribute post-graft replies immediately after that summary to entryId when entryId was the active turn at fromId.
+    for (let i = path.length - 1; i >= 0; i--) {
+      const e = path[i]!;
+      if (e.type !== "branch_summary" || viewIndex.hiddenIds.has(e.id) || index.hiddenIds.has(e.id)) continue;
+      if (seenSummaries.has(e.id)) continue;
+      const carried = new Set<string>();
+      collectCarriedUserIdsInGraft(viewIndex, e, carried);
+      if (!carried.has(entryId)) continue;
+      seenSummaries.add(e.id);
+
+      const fromId = (e as { fromId?: unknown }).fromId;
+      if (typeof fromId === "string" && fromId && fromId !== "root") {
+        const sourcePath = getPathToEntry(index.byId, fromId);
+        if (sourcePath.length > 0) {
+          const sourceView = createBranchIndexView(index, sourcePath);
+          const sourceEffective = sliceEffectiveBranch(sourcePath);
+          if (findActiveUserIdAtTail(sourceEffective, sourceView) === entryId) {
+            const postGraftReply = scanTurnReply(path, i + 1, viewIndex, index);
+            if (postGraftReply) return postGraftReply;
+          }
+          const found = searchPath(sourceEffective, sourceView);
+          if (found) return found;
+        }
+      }
       break;
     }
-    originTail.push(next);
-    curId = next.id;
-  }
-  if (originTail.length === 0) return "";
-  const originPath = [...getPathToEntry(index.byId, entryId), ...originTail];
-  const originIndex = createBranchIndexView(index, originPath);
-  let reply = "";
-  for (const e of originTail) {
-    if (originIndex.hiddenIds.has(e.id) || index.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
-    if (entryRole(e) === "assistant") {
-      const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
-      if (stopReason === "error" || stopReason === "aborted") continue;
-      const t = extractAssistantText(e, originIndex.replacements).trim();
-      if (t) reply = t;
-    }
-  }
-  return reply;
+    return "";
+  };
+
+  return searchPath(effective, index);
 }
 
 function readBoolProb(answers: Record<string, ClassifierAnswer | undefined>, key: string): number {
@@ -1308,19 +1344,30 @@ export class AmbientJevCoordinator {
     const droppedSample = [...pickedKnown, ...pickedUntagged].sort((a, b) => a.line - b.line);
     const effectiveBranch = sliceEffectiveBranch(params.activeBranch);
     const timelineUsersByLine = new Map<number, { ref: string; line: number; text: string }>();
+    const addTimelineUser = (entry: SessionEntry) => {
+      if (params.index.hiddenIds.has(entry.id)) return;
+      const txt = extractNodeText(entry, params.index.replacements).trim();
+      if (!txt || isSyntheticUserPrompt(txt)) return;
+      const ln = params.index.lineById.get(entry.id);
+      if (ln !== undefined && !timelineUsersByLine.has(ln)) {
+        timelineUsersByLine.set(ln, { ref: formatLine(ln), line: ln, text: txt });
+      }
+    };
     for (const e of effectiveBranch) {
       if (params.index.hiddenIds.has(e.id)) continue;
-      if (e.type !== "message" || e.message.role !== "user") continue;
-      const txt = extractNodeText(e, params.index.replacements).trim();
-      if (!txt || isSyntheticUserPrompt(txt)) continue;
-      const ln = params.index.lineById.get(e.id);
-      if (ln !== undefined) timelineUsersByLine.set(ln, { ref: formatLine(ln), line: ln, text: txt });
+      if (e.type === "message" && e.message.role === "user") {
+        addTimelineUser(e);
+      } else if (e.type === "branch_summary") {
+        const carriedIds = new Set<string>();
+        collectCarriedUserIdsInGraft(params.index, e, carriedIds);
+        for (const id of carriedIds) {
+          const carriedEntry = params.index.byId.get(id);
+          if (carriedEntry) addTimelineUser(carriedEntry);
+        }
+      }
     }
     for (const d of droppedSample) {
-      if (!timelineUsersByLine.has(d.line)) {
-        const txt = extractNodeText(d.entry, params.index.replacements).trim();
-        if (txt) timelineUsersByLine.set(d.line, { ref: d.ref, line: d.line, text: txt });
-      }
+      addTimelineUser(d.entry);
     }
     const timelineUsers = [...timelineUsersByLine.values()].sort((a, b) => a.line - b.line);
 

@@ -1174,4 +1174,102 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+
+  test("A2/INC1/INC2/SC3 (real host): carried turn preflight uses full source-branch edits & fromId path, retains carried next_user_turn, and reads same-turn post-graft replies", async () => {
+    const queue: ScriptedReply[] = [
+      // Turn 1: user asks -> toolCall -> OLD sibling reply (will rewind & continue to ACTUAL source reply)
+      { tool: "read", id: "r-t1", args: { path: "README.md" } },
+      { text: "OLDER_SIBLING_REPLY" },
+      // After navigateTree back to toolResult + continue(): ACTUAL reply (will later be edited via appendContextEdit)
+      { text: "RAW_UNSANITIZED_REPLY" },
+      // Turn 2: retraction user turn
+      { text: "Retraction noted." },
+      // Turn 3: graft carrying Turn 1 + Turn 2 verbatim onto root (after late context_edit on Turn 1 reply)
+      { tool: "acm_graft", id: "g-t3", args: { to: "root", headline: "Carry u1 and u2", payload: [], forceRoot: true } },
+      { text: "Carried onto root." },
+      // Turn 4: graft keeping u2 (retraction) and dropping u1 -> verify A2 (sanitized), INC1 (not sibling), INC2 (u2 is next_user_turn)
+      { tool: "acm_graft", id: "g-t4", args: { to: "root", headline: "Drop u1 keep u2", payload: [], forceRoot: true } },
+      { text: "Dropped u1 cleanly." },
+      // Turn 5 (SC3): mid-turn graft carrying current_user, then post-graft same-turn completion reply
+      { tool: "acm_graft", id: "g-t5", args: { to: "root", headline: "Mid-turn reset", payload: [{ ref: "current_user" }, { text: "Continue migration." }], forceRoot: true } },
+      { text: "VERIFIED_AFTER_GRAFT_DONE" },
+      // Turn 6 (SC3): next turn grafts away Turn 5 -> verify Turn 5's assistant_reply_end is VERIFIED_AFTER_GRAFT_DONE
+      { tool: "acm_graft", id: "g-t6", args: { to: "root", headline: "Start next task", payload: [{ ref: "current_user" }, { text: "New task." }], forceRoot: true } },
+      { text: "Switched to new task." },
+    ];
+
+    const host = await createRealPiHost({
+      queue,
+      ambientJev: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const out: Record<string, unknown> = {};
+        for (const [k, q] of Object.entries(qs)) {
+          if (q.type === "choice") {
+            const ks = Object.keys(q.criteria ?? {});
+            const chosen = ks.includes("completed") ? "completed" : ks[0]!;
+            out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.94 : 0.03])), confidence: 0.94 };
+          } else if (q.type === "noul") {
+            out[k] = { type: "noul", noul: k === "payload_covers_dropped" ? 0.95 : 0.05 };
+          }
+        }
+        return out;
+      },
+    });
+
+    try {
+      // Turn 1 -> sibling reply, then /tree rewind to toolResult & continue() -> actual reply
+      await host.session.prompt("Investigate build proxy config.");
+      const branch1 = host.sm.getBranch();
+      const u1Entry = branch1.find((e) => e.type === "message" && e.message.role === "user")!;
+      const tr1Entry = branch1.find((e) => e.type === "message" && e.message.role === "toolResult")!;
+      await host.session.navigateTree(tr1Entry.id, { summarize: false });
+      await host.session.agent.continue();
+      const actualReplyEntry = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+
+      // Turn 2: retraction user turn, then late context_edit on actualReplyEntry (after Turn 2)
+      await host.session.prompt("Retract proxy investigation; check manifest instead.");
+      const u2Entry = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      host.sm.appendContextEdit(actualReplyEntry.id, { content: [{ type: "text", text: "SANITIZED_SOURCE_REPLY" }] });
+
+      const idx1 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      const u1Ref = `L${idx1.lineById.get(u1Entry.id)!}`;
+      const u2Ref = `L${idx1.lineById.get(u2Entry.id)!}`;
+
+      // Turn 3: graft carrying u1 and u2 verbatim onto root
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ ref: u1Ref }, { ref: u2Ref }, { text: "Carried." }];
+      (queue[0] as { args: Record<string, unknown> }).args.forceRoot = true;
+      await host.session.prompt("Carry both turns.");
+
+      // Turn 4: graft retaining u2 and dropping u1 -> inspect preflight state for A2 + INC1 + INC2
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ ref: u2Ref }, { ref: "current_user" }, { text: "Manifest only." }];
+      (queue[0] as { args: Record<string, unknown> }).args.forceRoot = true;
+      const beforeT4 = host.llm.systemOneRequests.length;
+      await host.session.prompt("Now inspect manifest.");
+      const t4Req = host.llm.systemOneRequests.slice(beforeT4).find((r) => Boolean((r.questions as Record<string, unknown>)?.dropped_has_open_obligation));
+      expect(t4Req).toBeTruthy();
+      const t4Dropped = (t4Req!.state as Record<string, unknown>).dropped_user_turns as Record<string, Record<string, string>>;
+      expect(t4Dropped[u1Ref]?.assistant_reply_end).toBe("SANITIZED_SOURCE_REPLY");
+      expect(t4Dropped[u1Ref]?.assistant_reply_end).not.toContain("OLDER_SIBLING_REPLY");
+      expect(t4Dropped[u1Ref]?.assistant_reply_end).not.toContain("RAW_UNSANITIZED_REPLY");
+      expect(t4Dropped[u1Ref]?.next_user_turn).toContain(`${u2Ref}:`);
+
+      // Turn 5 (SC3): mid-turn graft carrying current_user, followed by same-turn completion reply
+      await host.session.prompt("Run migration after resetting context.");
+      const u5Entry = [...host.sm.getEntries()].reverse().find(
+        (e) => e.type === "message" && e.message.role === "user" && JSON.stringify(e.message.content).includes("Run migration"),
+      )!;
+      const u5Ref = `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch()).lineById.get(u5Entry.id)!}`;
+
+      // Turn 6 (SC3): drop u5 -> verify u5's post-graft same-turn reply is sent in assistant_reply_end
+      const beforeT6 = host.llm.systemOneRequests.length;
+      await host.session.prompt("Start unrelated new task.");
+      const t6Req = host.llm.systemOneRequests.slice(beforeT6).find((r) => Boolean((r.questions as Record<string, unknown>)?.dropped_has_open_obligation));
+      expect(t6Req).toBeTruthy();
+      const t6Dropped = (t6Req!.state as Record<string, unknown>).dropped_user_turns as Record<string, Record<string, string>>;
+      expect(t6Dropped[u5Ref]?.assistant_reply_end).toBe("VERIFIED_AFTER_GRAFT_DONE");
+    } finally {
+      await host.dispose();
+    }
+  });
 });
