@@ -301,6 +301,7 @@ export type AcmMetricEvent =
       postBarrierCount?: number;
       postBarrierOkCount?: number;
       postBarrierErrorCount?: number;
+      postBarrierTokens?: number;
       postBarrierEntryIds?: string[];
       departedEntryCount?: number;
       departedUserTurns?: number;

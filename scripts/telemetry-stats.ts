@@ -89,6 +89,7 @@ export interface GraftRecallRecord {
   actualSavings: number | null;
   actualReductionRatio: number | null;
   postGraftErrorRatio: number | null;
+  postGraftAdjustedErrorRatio: number | null;
   departedTokens: number | null;
   departedEntryCount: number | null;
   departedUserTurns: number | null;
@@ -96,6 +97,7 @@ export interface GraftRecallRecord {
   commitMs: number | null;
   postBarrierCount: number;
   postBarrierErrorCount: number;
+  postBarrierTokens: number | null;
   archiveSearchCalls: number;
   archiveSearchHitCalls: number;
   archiveSearchHits: number;
@@ -189,6 +191,7 @@ export interface AcmTelemetrySummary {
       actualReductionRatio: NumericSummary | null;
       departedTokens: NumericSummary | null;
       payloadTokens: NumericSummary | null;
+      postBarrierTokens: NumericSummary | null;
       commitMs: NumericSummary | null;
     };
     byTargetKind: GraftBucketStats[];
@@ -245,6 +248,10 @@ export interface AcmTelemetrySummary {
     postGraftCount: number;
     postGraftAbsErrorRatio: NumericSummary | null;
     postGraftSignedErrorRatioAvg: number | null;
+    postGraftAdjustedCount: number;
+    postGraftAdjustedAbsErrorRatio: NumericSummary | null;
+    postGraftAdjustedSignedErrorRatioAvg: number | null;
+    postGraftUnadjustedPostBarrierCount: number;
   };
   archiveHints: {
     evalTotal: number;
@@ -812,6 +819,21 @@ export function summarizeAcmTelemetry(
         preTokens !== null && preTokens > 0 && actualSavings !== null ? actualSavings / preTokens : null;
       const postGraftErrorRatio =
         typeof cal?.postGraftErrorRatio === "number" ? cal.postGraftErrorRatio : null;
+      const postBarrierCount = slot.outcome.postBarrierCount ?? 0;
+      const postBarrierTokens =
+        typeof slot.outcome.postBarrierTokens === "number"
+          ? slot.outcome.postBarrierTokens
+          : postBarrierCount === 0
+            ? 0
+            : null;
+      const postGraftBaseEst =
+        typeof cal?.postGraftEstimatedTokens === "number"
+          ? cal.postGraftEstimatedTokens
+          : estimatedResultTokens;
+      const postGraftAdjustedErrorRatio =
+        actualPostTokens !== null && actualPostTokens > 0 && postGraftBaseEst !== null && postBarrierTokens !== null
+          ? (actualPostTokens - (postGraftBaseEst + postBarrierTokens)) / actualPostTokens
+          : null;
 
       const commitMs = slot.attempt ? elapsedBetween(slot.attempt, slot.outcome) : null;
       const firstRecallAfterMs = firstRecallEvent ? elapsedBetween(slot.outcome, firstRecallEvent) : null;
@@ -840,6 +862,7 @@ export function summarizeAcmTelemetry(
         actualSavings,
         actualReductionRatio,
         postGraftErrorRatio,
+        postGraftAdjustedErrorRatio,
         departedTokens: typeof slot.outcome.departedTokens === "number" ? slot.outcome.departedTokens : null,
         departedEntryCount:
           typeof slot.outcome.departedEntryCount === "number" ? slot.outcome.departedEntryCount : null,
@@ -847,8 +870,9 @@ export function summarizeAcmTelemetry(
           typeof slot.outcome.departedUserTurns === "number" ? slot.outcome.departedUserTurns : null,
         payloadTokens: typeof slot.attempt?.payloadTokens === "number" ? slot.attempt.payloadTokens : null,
         commitMs,
-        postBarrierCount: slot.outcome.postBarrierCount ?? 0,
+        postBarrierCount,
         postBarrierErrorCount: slot.outcome.postBarrierErrorCount ?? 0,
+        postBarrierTokens,
         archiveSearchCalls,
         archiveSearchHitCalls,
         archiveSearchHits,
@@ -940,6 +964,22 @@ export function summarizeAcmTelemetry(
   const postGraftRatios = postGraftCalibs
     .map((c) => c.postGraftErrorRatio)
     .filter((n): n is number => typeof n === "number" && Number.isFinite(n));
+  const graftRecordBySummaryId = new Map<string, GraftRecallRecord>();
+  for (const r of graftRecords) {
+    if (r.summaryEntryId && !graftRecordBySummaryId.has(r.summaryEntryId)) {
+      graftRecordBySummaryId.set(r.summaryEntryId, r);
+    }
+  }
+  const postGraftAdjustedRatios: number[] = [];
+  let postGraftUnadjustedPostBarrierCount = 0;
+  for (const c of postGraftCalibs) {
+    const rec = c.postGraftSummaryEntryId ? graftRecordBySummaryId.get(c.postGraftSummaryEntryId) : undefined;
+    if (rec && rec.postGraftAdjustedErrorRatio !== null && Number.isFinite(rec.postGraftAdjustedErrorRatio)) {
+      postGraftAdjustedRatios.push(rec.postGraftAdjustedErrorRatio);
+    } else if (rec && rec.postBarrierCount > 0 && rec.postBarrierTokens === null) {
+      postGraftUnadjustedPostBarrierCount++;
+    }
+  }
 
   // [5] Archive hints
   const hintEvals = events.filter(
@@ -1048,6 +1088,11 @@ export function summarizeAcmTelemetry(
         payloadTokens: summarizeNumbers(
           graftRecords.map((r) => r.payloadTokens).filter((n): n is number => n !== null),
         ),
+        postBarrierTokens: summarizeNumbers(
+          graftRecords
+            .map((r) => r.postBarrierTokens)
+            .filter((n): n is number => n !== null && n > 0),
+        ),
         commitMs: summarizeNumbers(
           graftRecords.map((r) => r.commitMs).filter((n): n is number => n !== null),
         ),
@@ -1117,6 +1162,13 @@ export function summarizeAcmTelemetry(
         postGraftRatios.length > 0
           ? postGraftRatios.reduce((a, b) => a + b, 0) / postGraftRatios.length
           : null,
+      postGraftAdjustedCount: postGraftAdjustedRatios.length,
+      postGraftAdjustedAbsErrorRatio: summarizeNumbers(postGraftAdjustedRatios.map((r) => Math.abs(r))),
+      postGraftAdjustedSignedErrorRatioAvg:
+        postGraftAdjustedRatios.length > 0
+          ? postGraftAdjustedRatios.reduce((a, b) => a + b, 0) / postGraftAdjustedRatios.length
+          : null,
+      postGraftUnadjustedPostBarrierCount,
     },
     archiveHints: {
       evalTotal: hintEvals.length,
@@ -1258,10 +1310,11 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
         `    Volume delta (actual n=${v.actualPostTokens.count}): post avg=${fmtTok(v.actualPostTokens.avg)} (p50=${fmtTok(v.actualPostTokens.p50)}) | saved avg=${fmtTok(v.actualSavings.avg)} (${fmtSignedChangePct(v.actualReductionRatio.avg)}, p50=${fmtSignedChangePct(v.actualReductionRatio.p50)})`,
       );
     }
-    if (v.departedTokens || v.payloadTokens || v.commitMs) {
+    if (v.departedTokens || v.payloadTokens || v.postBarrierTokens || v.commitMs) {
       const parts: string[] = [];
       if (v.departedTokens) parts.push(`departed avg=${fmtTok(v.departedTokens.avg)}`);
       if (v.payloadTokens) parts.push(`payload avg=${fmtTok(v.payloadTokens.avg)} (p50=${fmtTok(v.payloadTokens.p50)})`);
+      if (v.postBarrierTokens) parts.push(`postBarrier avg=${fmtTok(v.postBarrierTokens.avg)} (p50=${fmtTok(v.postBarrierTokens.p50)})`);
       if (v.commitMs) {
         parts.push(
           `commit(staged->turn_end) p50=${fmtMs(v.commitMs.p50)}, p95=${fmtMs(v.commitMs.p95)}, max=${fmtMs(v.commitMs.max)}`,
@@ -1354,10 +1407,27 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
     }
     if (cal.postGraftAbsErrorRatio) {
       out.push(
-        `    Post-graft |err| (n=${cal.postGraftCount}): p50=${fmtPct(cal.postGraftAbsErrorRatio.p50)}, p95=${fmtPct(cal.postGraftAbsErrorRatio.p95)}, max=${fmtPct(cal.postGraftAbsErrorRatio.max)}` +
+        `    Post-graft |err| (raw, barrier-est vs next-turn actual, n=${cal.postGraftCount}): p50=${fmtPct(cal.postGraftAbsErrorRatio.p50)}, p95=${fmtPct(cal.postGraftAbsErrorRatio.p95)}, max=${fmtPct(cal.postGraftAbsErrorRatio.max)}` +
           (cal.postGraftSignedErrorRatioAvg !== null
             ? ` (signed avg=${fmtPct(cal.postGraftSignedErrorRatioAvg)})`
             : ""),
+      );
+    }
+    if (cal.postGraftAdjustedAbsErrorRatio) {
+      const legacySuffix =
+        cal.postGraftUnadjustedPostBarrierCount > 0
+          ? ` | legacy w/ unmeasured post-barrier=${cal.postGraftUnadjustedPostBarrierCount}`
+          : "";
+      out.push(
+        `    Post-graft |err| (incl. post-barrier est, n=${cal.postGraftAdjustedCount}): p50=${fmtPct(cal.postGraftAdjustedAbsErrorRatio.p50)}, p95=${fmtPct(cal.postGraftAdjustedAbsErrorRatio.p95)}, max=${fmtPct(cal.postGraftAdjustedAbsErrorRatio.max)}` +
+          (cal.postGraftAdjustedSignedErrorRatioAvg !== null
+            ? ` (signed avg=${fmtPct(cal.postGraftAdjustedSignedErrorRatioAvg)})`
+            : "") +
+          legacySuffix,
+      );
+    } else if (cal.postGraftUnadjustedPostBarrierCount > 0) {
+      out.push(
+        `    Post-graft note: ${cal.postGraftUnadjustedPostBarrierCount}/${cal.postGraftCount} grafts had unmeasured legacy post-barrier output (raw delta includes post-barrier work).`,
       );
     }
   }

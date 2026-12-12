@@ -184,6 +184,7 @@ interface PostBarrierAppendStats {
   count: number;
   okCount: number;
   errorCount: number;
+  tokens: number;
   entryIds: string[];
 }
 
@@ -457,7 +458,7 @@ function appendPostBarrierEntries(
   activeBranch: readonly SessionEntry[],
   event: { toolResults: readonly unknown[]; toolResultEntryIds?: unknown },
 ): PostBarrierAppendStats {
-  const stats: PostBarrierAppendStats = { count: 0, okCount: 0, errorCount: 0, entryIds: [] };
+  const stats: PostBarrierAppendStats = { count: 0, okCount: 0, errorCount: 0, tokens: 0, entryIds: [] };
   if (typeof sm.appendCustomMessageEntry !== "function") return stats;
 
   const hostResultEntryIdByCallId = new Map<string, string>();
@@ -542,6 +543,16 @@ function appendPostBarrierEntries(
     stats.count++;
     if (postOk) stats.okCount++;
     else stats.errorCount++;
+    stats.tokens += estimateEntryTokens({
+      type: "custom_message",
+      id: typeof entryId === "string" && entryId ? entryId : "pb",
+      parentId: null,
+      timestamp: "",
+      customType: "acm:post_barrier",
+      content,
+      display: false,
+      details: postDetails,
+    } as SessionEntry);
     if (typeof entryId === "string" && entryId) stats.entryIds.push(entryId);
   }
   return stats;
@@ -2259,6 +2270,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 postBarrierCount: postBarrierStats.count,
                 postBarrierOkCount: postBarrierStats.okCount,
                 postBarrierErrorCount: postBarrierStats.errorCount,
+                ...(postBarrierStats.count > 0 ? { postBarrierTokens: postBarrierStats.tokens } : {}),
                 ...(postBarrierStats.entryIds.length > 0 ? { postBarrierEntryIds: postBarrierStats.entryIds } : {}),
                 ...departedStats,
               },

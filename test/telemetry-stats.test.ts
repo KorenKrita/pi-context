@@ -583,4 +583,117 @@ describe("scripts/telemetry-stats", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("splits raw vs post-barrier-adjusted post-graft calibration error and flags legacy unmeasured post-barrier records", () => {
+    const records: AcmMetricRecord[] = [
+      makeRecord(
+        {
+          event: "acm_graft_attempt",
+          stage: "staged",
+          ok: true,
+          rawTo: "root",
+          targetKind: "root",
+          resolvedTarget: "root",
+          preserveVm: false,
+          preTokens: 200_000,
+          estimatedResultTokens: 30_000,
+          estimatedSavings: 170_000,
+          payloadTokens: 1_000,
+        },
+        { sessionId: "sess-pb-cal", ts: "2026-12-12T01:00:00.000Z", monoMs: 100, toolCallId: "tc-1" },
+      ),
+      makeRecord(
+        {
+          event: "acm_graft_outcome",
+          outcome: "committed",
+          rawTo: "root",
+          resolvedTarget: "root",
+          preserveVm: false,
+          estimatedResultTokens: 30_000,
+          committedSummaryEntryId: "sum-measured",
+          committedSummaryLine: 101,
+          postBarrierCount: 1,
+          postBarrierOkCount: 1,
+          postBarrierErrorCount: 0,
+          postBarrierTokens: 4_800,
+        },
+        { sessionId: "sess-pb-cal", ts: "2026-12-12T01:00:01.000Z", monoMs: 1100, toolCallId: "tc-1" },
+      ),
+      makeRecord(
+        {
+          event: "turn_calibration_check",
+          turnOutcome: "completed",
+          actualInputTokens: 35_000,
+          actualOutputTokens: 200,
+          actualTotalTokens: 35_200,
+          postGraftSummaryEntryId: "sum-measured",
+          postGraftEstimatedTokens: 30_000,
+          postGraftErrorTokens: 5_000,
+          postGraftErrorRatio: 5_000 / 35_000,
+          acmToolsCalled: [],
+        },
+        { sessionId: "sess-pb-cal", ts: "2026-12-12T01:00:05.000Z", monoMs: 5000, boundaryId: "sum-measured" },
+      ),
+      makeRecord(
+        {
+          event: "acm_graft_attempt",
+          stage: "staged",
+          ok: true,
+          rawTo: "root",
+          targetKind: "root",
+          resolvedTarget: "root",
+          preserveVm: false,
+          preTokens: 200_000,
+          estimatedResultTokens: 30_000,
+          estimatedSavings: 170_000,
+          payloadTokens: 900,
+        },
+        { sessionId: "sess-pb-cal", ts: "2026-12-12T02:00:00.000Z", monoMs: 10000, toolCallId: "tc-2" },
+      ),
+      makeRecord(
+        {
+          event: "acm_graft_outcome",
+          outcome: "committed",
+          rawTo: "root",
+          resolvedTarget: "root",
+          preserveVm: false,
+          estimatedResultTokens: 30_000,
+          committedSummaryEntryId: "sum-legacy",
+          committedSummaryLine: 201,
+          postBarrierCount: 1,
+          postBarrierOkCount: 1,
+          postBarrierErrorCount: 0,
+        },
+        { sessionId: "sess-pb-cal", ts: "2026-12-12T02:00:01.000Z", monoMs: 11000, toolCallId: "tc-2" },
+      ),
+      makeRecord(
+        {
+          event: "turn_calibration_check",
+          turnOutcome: "completed",
+          actualInputTokens: 40_000,
+          actualOutputTokens: 200,
+          actualTotalTokens: 40_200,
+          postGraftSummaryEntryId: "sum-legacy",
+          postGraftEstimatedTokens: 30_000,
+          postGraftErrorTokens: 10_000,
+          postGraftErrorRatio: 10_000 / 40_000,
+          acmToolsCalled: [],
+        },
+        { sessionId: "sess-pb-cal", ts: "2026-12-12T02:00:05.000Z", monoMs: 15000, boundaryId: "sum-legacy" },
+      ),
+    ];
+
+    const summary = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
+    expect(summary.grafts.volumeAndLatency.postBarrierTokens?.avg).toBe(4_800);
+    expect(summary.calibration.postGraftCount).toBe(2);
+    expect(summary.calibration.postGraftAdjustedCount).toBe(1);
+    expect(summary.calibration.postGraftUnadjustedPostBarrierCount).toBe(1);
+    expect(Math.abs(summary.calibration.postGraftAdjustedAbsErrorRatio!.p50 - 200 / 35_000)).toBeLessThan(1e-5);
+
+    const rendered = formatAcmTelemetryReport(summary);
+    expect(rendered).toContain("postBarrier avg=4.80k");
+    expect(rendered).toContain("Post-graft |err| (raw, barrier-est vs next-turn actual, n=2)");
+    expect(rendered).toContain("Post-graft |err| (incl. post-barrier est, n=1)");
+    expect(rendered).toContain("legacy w/ unmeasured post-barrier=1");
+  });
 });
