@@ -1,4 +1,5 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { buildProjectedContent, type AcmGraftDetails } from "./graft.js";
 import {
   buildSessionIndex,
   cleanText,
@@ -1243,7 +1244,7 @@ function evaluateTargetAnchorProjection(
     } else if (e.type === "branch_summary") {
       collectCarriedUserIdsInGraft(targetIndex, e, retainedUserIds);
     }
-    if (!isContentBearingEntry(e) || isExcludedBashExecution(e)) continue;
+    if (!isContentBearingEntry(e) || isExcludedBashExecution(e) || isUnreplayedAssistant(e)) continue;
     targetVisibleEntries.push(e);
   }
 
@@ -1259,9 +1260,16 @@ function evaluateTargetAnchorProjection(
         prefixCached = false;
         break;
       }
-      if (e.type === "branch_summary" && estimateEntryTokens(e, targetIndex) !== m.visibleItems[i]!.tok) {
-        prefixCached = false;
-        break;
+      if (e.type === "branch_summary") {
+        const d = e.details as Partial<AcmGraftDetails> | undefined;
+        if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+          const targetProjected = JSON.stringify(buildProjectedContent(d as AcmGraftDetails, targetIndex));
+          const currentProjected = JSON.stringify(buildProjectedContent(d as AcmGraftDetails, m.index));
+          if (targetProjected !== currentProjected) {
+            prefixCached = false;
+            break;
+          }
+        }
       }
     }
   }

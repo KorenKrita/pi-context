@@ -1161,7 +1161,7 @@ function appendProjectedBlocks(
   }
 }
 
-function buildProjectedContent(
+export function buildProjectedContent(
   details: AcmGraftDetails,
   index: SessionIndex,
   missingRefs?: ProjectionMissingRef[],

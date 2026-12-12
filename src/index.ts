@@ -242,6 +242,7 @@ interface SessionMetricState {
   lastCommittedGraft: LastCommittedGraftSnapshot | null;
   lastProjectionAnomalyKey: string | null;
   runSystemPromptOptions: { hiddenTools?: unknown } | null;
+  pendingInputSource: string | null;
   runRealUserTriggered: boolean;
   runLeafIdBeforeUser: string | null;
 }
@@ -776,6 +777,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           lastCommittedGraft: null,
           lastProjectionAnomalyKey: null,
           runSystemPromptOptions: null,
+          pendingInputSource: null,
           runRealUserTriggered: false,
           runLeafIdBeforeUser: null,
         };
@@ -1585,6 +1587,16 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       state.turnTools = [];
     });
 
+    pi.on("input", (event, ctx) => {
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm) return { action: "continue" as const };
+      const ev = event as { source?: unknown; streamingBehavior?: unknown };
+      if (ev.streamingBehavior === undefined) {
+        getMetricState(sm as object).pendingInputSource = typeof ev.source === "string" ? ev.source : null;
+      }
+      return { action: "continue" as const };
+    });
+
     pi.on("before_agent_start", async (event, ctx) => {
       let sysResult: { systemPrompt: string } | undefined;
       let guidanceAction: "injected_section" | "appended_forced" | "already_present" = "already_present";
@@ -1605,6 +1617,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       if (!sm) return sysResult;
       const smKey = sm as object;
       const state = getMetricState(smKey);
+      const inputSource = state.pendingInputSource;
+      state.pendingInputSource = null;
       state.runId = createRunId();
       state.turnSeq = 0;
       state.llmCallSeq = 0;
@@ -1624,7 +1638,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const leafIdBeforeUser = sm.getLeafId();
       const rawPrompt = typeof ev.prompt === "string" ? ev.prompt : "";
       const isRealHumanUserTrigger =
-        ev.messageType === "user" && !isSyntheticUserPrompt(rawPrompt) && normalizePromptKey(rawPrompt).length > 0;
+        ev.messageType === "user" &&
+        inputSource !== "extension" &&
+        !isSyntheticUserPrompt(rawPrompt) &&
+        normalizePromptKey(rawPrompt).length > 0;
       state.runRealUserTriggered = isRealHumanUserTrigger;
       state.runLeafIdBeforeUser = leafIdBeforeUser;
       const persisted = isSessionPersisted(sm);
@@ -2519,7 +2536,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               }
               const graftCarriedUserRefs: Array<{ ref: string; preview: string }> = [];
               for (const uid of carriedUserIds) {
-                if (graftCarriedUserRefs.length >= 6) break;
                 const entry = targetView.byId.get(uid);
                 const line = targetView.lineById.get(uid);
                 if (!entry || line === undefined) continue;
@@ -2674,6 +2690,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         state.turnTools = [];
         state.lastProjectionAnomalyKey = null;
         state.runSystemPromptOptions = null;
+        state.pendingInputSource = null;
         state.runRealUserTriggered = false;
         state.runLeafIdBeforeUser = null;
         if (cleanupEvent === "session_start" || cleanupEvent === "session_tree") {
@@ -2749,7 +2766,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const idx = buildSessionIndex(entries, sm.getSessionId());
       const newPathIds = ev.newLeafId ? new Set(getPathToEntry(idx.byId, ev.newLeafId).map((e) => e.id)) : new Set<string>();
       const departedOldLeaf = Boolean(ev.oldLeafId && ev.oldLeafId !== ev.newLeafId && !newPathIds.has(ev.oldLeafId));
-      if (!ev.oldLeafId || departedOldLeaf) {
+      if (departedOldLeaf) {
         ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
       }
       if (!disableTelemetry && departedOldLeaf && ev.oldLeafId) {

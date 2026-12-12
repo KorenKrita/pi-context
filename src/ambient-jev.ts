@@ -158,7 +158,6 @@ interface PersistedAmbientPayload {
 }
 
 const MAX_JEV_TOKENS = 27_000;
-const MAX_OPEN_ITEMS = 6;
 const MAX_PERSISTED_TURN_TAGS = 256;
 const MAX_PERSISTED_DEPARTED = 128;
 const SIDECAR_DEBOUNCE_MS = 250;
@@ -331,9 +330,20 @@ export function computeEntriesEditFingerprint(
   return parts.join(",");
 }
 
-function isTurnTagValidForIndex(rec: TurnTagRecord, index: SessionIndex): boolean {
+function isTurnTagValidForIndex(
+  rec: TurnTagRecord,
+  index: SessionIndex,
+  directEffectiveIds?: ReadonlySet<string>,
+  requireDirectFullSource = false,
+): boolean {
   if (index.hiddenIds.has(rec.entryId)) return false;
   if (!Array.isArray(rec.sourceEntryIds) || rec.sourceEntryIds.length === 0) return false;
+  if (directEffectiveIds) {
+    const isDirect = directEffectiveIds.has(rec.entryId);
+    if (isDirect || requireDirectFullSource) {
+      if (!rec.sourceEntryIds.every((id) => directEffectiveIds.has(id))) return false;
+    }
+  }
   return computeEntriesEditFingerprint(index, rec.sourceEntryIds) === rec.editFingerprint;
 }
 
@@ -423,7 +433,11 @@ function extractLatestSettledHumanTurn(
   for (let i = target.idx + 1; i < effective.length; i++) {
     const e = effective[i]!;
     if (index.hiddenIds.has(e.id)) continue;
-    if ((e.type === "message" && e.message.role === "user") || e.type === "branch_summary") {
+    if (
+      (e.type === "message" && e.message.role === "user") ||
+      e.type === "branch_summary" ||
+      e.type === "custom_message"
+    ) {
       nextTurnBoundaryIdx = i;
       break;
     }
@@ -738,14 +752,21 @@ export class AmbientJevCoordinator {
       }
     }
 
-    // Collect per-(entryId, kind) resolved keys from valid tagged turns on effectiveBranch
+    const directEffectiveIds = new Set<string>();
+    for (const e of effective) {
+      if (!index.hiddenIds.has(e.id)) directEffectiveIds.add(e.id);
+    }
+
+    // Collect per-(entryId, kind) resolved keys only from turns whose full source slice is live on effectiveBranch
     const resolvedKeys = new Set<string>();
     const validTagByUserId = new Map<string, TurnTagRecord>();
     for (const uid of visibleUserIds) {
       const rec = st.turnTags.get(uid);
-      if (!rec || !isTurnTagValidForIndex(rec, index)) continue;
+      if (!rec || !isTurnTagValidForIndex(rec, index, directEffectiveIds)) continue;
       validTagByUserId.set(uid, rec);
-      for (const k of rec.resolvedItemKeys ?? []) resolvedKeys.add(k);
+      if (isTurnTagValidForIndex(rec, index, directEffectiveIds, true)) {
+        for (const k of rec.resolvedItemKeys ?? []) resolvedKeys.add(k);
+      }
     }
 
     const items: OpenLedgerItem[] = [];
@@ -784,9 +805,13 @@ export class AmbientJevCoordinator {
     boundaryId: string,
   ): ViewportAmbientContext {
     const st = this.getState(smKey, sessionId, persisted);
+    const directEffectiveIds = new Set<string>();
+    for (const e of sliceEffectiveBranch(activeBranch)) {
+      if (!index.hiddenIds.has(e.id)) directEffectiveIds.add(e.id);
+    }
     const turnTags = new Map<string, TurnTagSummary>();
     for (const [entryId, rec] of st.turnTags.entries()) {
-      if (!isTurnTagValidForIndex(rec, index)) continue;
+      if (!isTurnTagValidForIndex(rec, index, directEffectiveIds, true)) continue;
       turnTags.set(entryId, rec);
     }
     const openItems = this.computeActiveOpenItems(smKey, sessionId, persisted, index, activeBranch);
@@ -869,7 +894,7 @@ export class AmbientJevCoordinator {
       params.persisted,
       index,
       turn.priorBranchSlice,
-    ).slice(-MAX_OPEN_ITEMS);
+    );
 
     this.enqueueBackground(st, async (signal, capturedEpoch) => {
       const startedAt = performance.now();
@@ -1124,11 +1149,16 @@ export class AmbientJevCoordinator {
       ).map((i) => i.entryId),
     );
 
+    const directEffectiveIds = new Set<string>();
+    for (const e of sliceEffectiveBranch(params.activeBranch)) {
+      if (!params.index.hiddenIds.has(e.id)) directEffectiveIds.add(e.id);
+    }
+
     // Check dropped user turns that are either flagged open OR untagged/invalidated (never skip untagged turns!).
     const candidateDropped = humanDropped.filter((d) => {
       if (activeOpenIds.has(d.entryId)) return true;
       const tag = st.turnTags.get(d.entryId);
-      if (!tag || !isTurnTagValidForIndex(tag, params.index)) return true;
+      if (!tag || !isTurnTagValidForIndex(tag, params.index, directEffectiveIds, true)) return true;
       return false;
     });
 
@@ -1167,6 +1197,10 @@ export class AmbientJevCoordinator {
 
     // Build compact wire state — intentionally omit graft_headline (which describes the departed branch,
     // not upcoming carried work) so continues_anchor_thread evaluates carried payload cleanly.
+    // Resolve carried verbatim refs against the target branch's actual projection so target-hidden refs
+    // are never treated as covering dropped obligations.
+    const targetRawPath = params.prepared.targetId ? getPathToEntry(params.index.byId, params.prepared.targetId) : [];
+    const targetIndex = createBranchIndexView(params.index, targetRawPath);
     const synthParts: string[] = [];
     const carriedVerbatim: JsonObject = {};
     let carriedCount = 0;
@@ -1174,19 +1208,19 @@ export class AmbientJevCoordinator {
       if (blk.kind === "synthesis") {
         synthParts.push(blk.text);
       } else if (blk.kind === "verbatim" && carriedCount < 6) {
-        const lineStr = resolveDurableRefLine(blk.ref, params.index);
-        const entry = lineStr ? params.index.byId.get(blk.ref.entryId) : undefined;
-        if (lineStr && entry && !params.index.hiddenIds.has(entry.id)) {
-          carriedVerbatim[lineStr] = clipText(extractNodeText(entry, params.index.replacements), 300);
+        const lineStr = resolveDurableRefLine(blk.ref, targetIndex);
+        const entry = lineStr ? targetIndex.byId.get(blk.ref.entryId) : undefined;
+        if (lineStr && entry && !targetIndex.hiddenIds.has(entry.id)) {
+          carriedVerbatim[lineStr] = clipText(extractNodeText(entry, targetIndex.replacements), 300);
           carriedCount++;
         }
       } else if (blk.kind === "verbatim_range" && carriedCount < 6) {
         for (const r of blk.refs) {
           if (carriedCount >= 6) break;
-          const lineStr = resolveDurableRefLine(r, params.index);
-          const entry = lineStr ? params.index.byId.get(r.entryId) : undefined;
-          if (lineStr && entry && !params.index.hiddenIds.has(entry.id) && entryRole(entry) === "user") {
-            carriedVerbatim[lineStr] = clipText(extractNodeText(entry, params.index.replacements), 300);
+          const lineStr = resolveDurableRefLine(r, targetIndex);
+          const entry = lineStr ? targetIndex.byId.get(r.entryId) : undefined;
+          if (lineStr && entry && !targetIndex.hiddenIds.has(entry.id) && entryRole(entry) === "user") {
+            carriedVerbatim[lineStr] = clipText(extractNodeText(entry, targetIndex.replacements), 300);
             carriedCount++;
           }
         }
@@ -1450,7 +1484,7 @@ export class AmbientJevCoordinator {
     }
     const effective = sliceEffectiveBranch(path);
     const exclusiveIds = new Set(path.slice(startIdx).map((e) => e.id));
-    const userAsks: string[] = [];
+    const userAskEntries: Array<{ ref: string; text: string }> = [];
     const errors: string[] = [];
     let lastConclusion = "";
 
@@ -1461,7 +1495,11 @@ export class AmbientJevCoordinator {
       if (role === "user") {
         const txt = extractNodeText(e, branchView.replacements);
         if (txt.trim() && !isSyntheticUserPrompt(txt)) {
-          userAsks.push(clipText(txt, 240));
+          const uLine = index.lineById.get(e.id);
+          userAskEntries.push({
+            ref: uLine !== undefined ? formatLine(uLine) : e.id,
+            text: clipText(txt, 240),
+          });
         }
       } else if (role === "assistant") {
         const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
@@ -1477,7 +1515,10 @@ export class AmbientJevCoordinator {
       }
     }
 
-    if (userAsks.length === 0 && !lastConclusion && errors.length === 0) return;
+    if (userAskEntries.length === 0 && !lastConclusion && errors.length === 0) return;
+    const sampledUserAsks = userAskEntries.slice(-3);
+    const sampledAskRefSet = new Set(sampledUserAsks.map((a) => a.ref));
+    const userAsks = sampledUserAsks.map((a) => a.text);
     const tipLine = index.lineById.get(params.departedTipId);
     const tipRef = tipLine !== undefined ? formatLine(tipLine) : params.departedTipId;
 
@@ -1501,9 +1542,13 @@ export class AmbientJevCoordinator {
         return;
       }
 
+      const allCarried = (params.graftCarriedUserRefs ?? []).filter((item) => item.ref && item.preview);
+      const matchingCarried = allCarried.filter((item) => sampledAskRefSet.has(item.ref));
+      const otherCarried = allCarried.filter((item) => !sampledAskRefSet.has(item.ref));
+      const pickedCarried = [...matchingCarried, ...otherCarried].slice(0, 6);
       const carriedUserMap: JsonObject = {};
-      for (const item of (params.graftCarriedUserRefs ?? []).slice(0, 6)) {
-        if (item.ref && item.preview) carriedUserMap[item.ref] = clipText(item.preview, 180);
+      for (const item of pickedCarried) {
+        carriedUserMap[item.ref] = clipText(item.preview, 240);
       }
       const hasCarriedUserRefs = Object.keys(carriedUserMap).length > 0;
       const viaGraft = Boolean(
@@ -1511,7 +1556,7 @@ export class AmbientJevCoordinator {
       );
       const state: JsonObject = {
         ...(params.headline ? { headline: clipText(params.headline, 160) } : {}),
-        ...(userAsks.length > 0 ? { user_asks: userAsks.slice(-3) } : {}),
+        ...(userAsks.length > 0 ? { user_asks: userAsks } : {}),
         ...(lastConclusion ? { last_conclusion: clipHeadTail(lastConclusion, 140, 220) } : {}),
         ...(errors.length > 0 ? { errors } : {}),
         ...(params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0

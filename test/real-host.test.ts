@@ -903,4 +903,266 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+
+  test("R2 A2/A3/A4 (real host): nested milestone equal-length edit flips cached->prefix changed, >6th oldest open item resolves, and target-hidden ref is omitted from carried_verbatim_refs", async () => {
+    const waitFor = async (pred: () => boolean, ms = 1500) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    const extractView = (req: Record<string, unknown>): string => {
+      const msgs = (req.messages ?? []) as Array<{ content?: unknown }>;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const c = msgs[i]?.content;
+        const txt = typeof c === "string" ? c : Array.isArray(c) ? c.map((p: any) => p?.text ?? "").join("\n") : "";
+        const m = txt.match(/<acm_view>[\s\S]*?<\/acm_view>/);
+        if (m) return m[0];
+      }
+      return "";
+    };
+
+    const bigLog = "NESTED_CACHE_TRACE_".repeat(12000);
+    const bulkFactory: ExtensionFactory = (pi) => {
+      pi.registerTool({
+        name: "r2_bulk",
+        label: "R2 Bulk",
+        description: "Return bulk trace",
+        parameters: Type.Object({ tag: Type.String() }),
+        async execute(_id, params: { tag: string }) {
+          return { content: [{ type: "text", text: `${params.tag}:${bigLog}` }], details: {} };
+        },
+      });
+    };
+
+    const queue: ScriptedReply[] = [
+      // 7 open-item turns (Turn 1..7)
+      ...Array.from({ length: 7 }, (_, i) => ({ text: `Noted open #${i}.` }) as ScriptedReply),
+      // Turn 8 (A3): explicitly resolves the oldest item (#0)
+      { text: "Oldest item #0 is now completed." },
+      // Turn 9 (A4): graft to edited sibling branch hiding u1 carrying { ref: u1 } -> must omit u1 from carried_verbatim_refs
+      { tool: "acm_graft", id: "r2-a4", args: { to: "PLACEHOLDER", headline: "A4 check", payload: [{ ref: "PLACEHOLDER" }, { text: "Switch." }] } },
+      { text: "A4 blocked." },
+      // Turn 10 (A2): build milestone carrying u1, then big read, then equal-length edit on u1
+      { tool: "acm_graft", id: "r2-m1", args: { to: "root", headline: "Nested M1", payload: [{ ref: "PLACEHOLDER" }, { text: "M1." }], forceRoot: true } },
+      { text: "M1 done." },
+      { tool: "r2_bulk", id: "r2-b1", args: { tag: "B1" }, usage: { prompt_tokens: 10_000, completion_tokens: 30, total_tokens: 10_030 } },
+      { text: "B1 done.", usage: { prompt_tokens: 55_000, completion_tokens: 30, total_tokens: 55_030 } },
+      { text: "Observed A2 view." },
+    ];
+
+    let oldestRef = "";
+    const host = await createRealPiHost({
+      queue,
+      extraFactories: [bulkFactory],
+      ambientJev: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const st = (body.state ?? {}) as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const [k, q] of Object.entries(qs)) {
+          if (q.type === "choice") {
+            const ks = Object.keys(q.criteria ?? {});
+            const chosen = ks.includes("completed") ? "completed" : ks[0]!;
+            out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.94 : 0.03])), confidence: 0.94 };
+          } else if (q.type === "noul") {
+            let p = 0.05;
+            if (k === "defers_future_topic" && String(st.turn_user_ask ?? "").includes("Defer item")) p = 0.96;
+            if (k === `resolve_${oldestRef}_deferred` && String(st.turn_user_ask ?? "").includes("Complete oldest")) p = 0.95;
+            if (k === "dropped_has_open_obligation") p = 0.95;
+            if (k === "payload_covers_dropped") {
+              const carried = (st.carried_verbatim_refs ?? {}) as Record<string, unknown>;
+              p = oldestRef && Boolean(carried[oldestRef]) ? 0.95 : 0.05;
+            }
+            out[k] = { type: "noul", noul: p };
+          }
+        }
+        return out;
+      },
+    });
+
+    try {
+      for (let i = 0; i < 7; i++) {
+        const prevTagged = host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length;
+        await host.session.prompt(`Defer item #${i} in STAGING env.`);
+        await waitFor(() => host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length > prevTagged);
+      }
+      const branch7 = host.sm.getBranch();
+      const firstUser = branch7.find((e) => e.type === "message" && e.message.role === "user")!;
+      const idx7 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), branch7);
+      oldestRef = `L${idx7.lineById.get(firstUser.id)!}`;
+      const u2Leaf = branch7.filter((e) => e.type === "message" && e.message.role === "assistant")[1]!.id;
+
+      // A3: resolve oldest (7th) item in Turn 8 -> verify resolve_<oldestRef>_deferred was asked and persisted
+      const prevTagged8 = host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length;
+      await host.session.prompt("Complete oldest item #0 now.");
+      await waitFor(() => host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length > prevTagged8);
+      const t8SysReq = [...host.llm.systemOneRequests].reverse().find((r) => Boolean((r.questions as Record<string, unknown>)?.turn_outcome));
+      expect(Boolean((t8SysReq?.questions as Record<string, unknown>)?.[`resolve_${oldestRef}_deferred`])).toBe(true);
+      const t8Leaf = host.sm.getLeafId()!;
+
+      // A4: create sibling target hiding firstUser; grafting { ref: oldestRef } must NOT put oldestRef into carried_verbatim_refs
+      await host.session.navigateTree(u2Leaf, { summarize: false });
+      const editedSiblingId = host.sm.appendContextEdit(firstUser.id, null);
+      await host.session.navigateTree(t8Leaf, { summarize: false });
+      const idxSib = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      const editedSiblingRef = `L${idxSib.lineById.get(editedSiblingId)!}`;
+      (queue[0] as { args: Record<string, unknown> }).args.to = editedSiblingRef;
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ ref: oldestRef }, { text: "Switch." }];
+      const beforeA4 = host.llm.systemOneRequests.length;
+      await host.session.prompt("Graft to hidden sibling.");
+      const a4Req = host.llm.systemOneRequests.slice(beforeA4).find((r) => Boolean((r.questions as Record<string, unknown>)?.dropped_has_open_obligation));
+      expect(a4Req).toBeTruthy();
+      expect(((a4Req?.state as Record<string, unknown>)?.carried_verbatim_refs as Record<string, unknown> | undefined)?.[oldestRef]).toBeUndefined();
+
+      // A2: build milestone carrying firstUser, do big read, then apply equal-length edit STAGING -> PRIMARY on firstUser
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ ref: oldestRef }, { text: "M1." }];
+      await host.session.prompt("Build milestone M1.");
+      await host.session.prompt("Run bulk trace B1.");
+      host.sm.appendContextEdit(firstUser.id, { content: "Defer item #0 in PRIMARY env." });
+      const reqBeforeA2 = host.llm.requests.length;
+      await host.session.prompt("Check anchor cache after equal-length nested edit.");
+      const a2View = extractView(host.llm.requests[reqBeforeA2]!);
+      expect(a2View).toContain("prefix changed");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R2 A6/A7/A9/INC2 (real host): queued custom followUp boundary, extension sendUserMessage exclusion, /tree rollback invalidates resolution, and 7-turn range prioritizes sampled user_asks", async () => {
+    const waitFor = async (pred: () => boolean, ms = 1500) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const bigLog = "R2_ROLLBACK_TRACE_".repeat(1200);
+    let queuedCustomFired = false;
+    const helperFactory: ExtensionFactory = (pi) => {
+      pi.registerTool({
+        name: "r2_step",
+        label: "R2 Step",
+        description: "Run step tool",
+        parameters: Type.Object({ tag: Type.String() }),
+        async execute(_id, params: { tag: string }) {
+          if (params.tag === "QUEUE_CUSTOM" && !queuedCustomFired) {
+            queuedCustomFired = true;
+            pi.sendMessage({ customType: "ext_tick", content: "Queued reminder", display: false }, { triggerTurn: true, deliverAs: "followUp" });
+          }
+          return { content: [{ type: "text", text: `${params.tag}:${bigLog}` }], details: {} };
+        },
+      });
+    };
+
+    const queue: ScriptedReply[] = [
+      // Turn 1 (A6): tool queues custom followUp mid-run -> human answer precedes custom_message + callback reply
+      { tool: "r2_step", id: "s-a6", args: { tag: "QUEUE_CUSTOM" } },
+      { text: "HUMAN_ANSWER_BEFORE_CALLBACK" },
+      { text: "QUEUED_EXTENSION_ONLY_REPLY" },
+      // Extension sendUserMessage turn (INC2) -> must trigger 0 turn_tag calls
+      { text: "Automated workflow reply." },
+      // Turn 2 (A7 setup): defer topic
+      { text: "Deferred noted." },
+      // Turn 3 (A7): tool step + final resolving reply -> later /tree rewind to toolResult drops final reply
+      { tool: "r2_step", id: "s-a7", args: { tag: "RESOLVE" }, usage: { prompt_tokens: 20_000, completion_tokens: 30, total_tokens: 20_030 } },
+      { text: "Deferred item completed.", usage: { prompt_tokens: 55_000, completion_tokens: 30, total_tokens: 55_030 } },
+      // Turn 4 (A7 check after /tree rewind to toolResult): graft omitting deferred item -> must NOT fast_pass
+      { tool: "acm_graft", id: "g-a7", args: { to: "root", headline: "After rewind", payload: "Short notes.", forceRoot: true }, usage: { prompt_tokens: 55_000, completion_tokens: 30, total_tokens: 55_030 } },
+      { text: "Blocked after rewind." },
+      // Turns 5..11 (A9): 7 user turns, then range graft covering all 7 -> Call Site C must include the 7th ask in graft_carried_user_refs
+      ...Array.from({ length: 7 }, (_, i) => ({ text: `Range turn ${i} done.` }) as ScriptedReply),
+      { tool: "acm_graft", id: "g-a9", args: { to: "root", headline: "Seven range", payload: [{ range: ["PLACEHOLDER", "PLACEHOLDER"] }], forceRoot: true } },
+      { text: "Seven range committed." },
+    ];
+
+    const host = await createRealPiHost({
+      queue,
+      extraFactories: [helperFactory],
+      ambientJev: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const st = (body.state ?? {}) as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const [k, q] of Object.entries(qs)) {
+          if (q.type === "choice") {
+            const ks = Object.keys(q.criteria ?? {});
+            const chosen = ks.includes("completed") ? "completed" : ks[0]!;
+            out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.94 : 0.03])), confidence: 0.94 };
+          } else if (q.type === "noul") {
+            let p = 0.05;
+            if (k === "defers_future_topic" && String(st.turn_user_ask ?? "").includes("Defer audit item")) p = 0.96;
+            if (k.startsWith("resolve_") && String(st.turn_assistant_reply ?? "").includes("Deferred item completed")) p = 0.95;
+            if (k === "dropped_has_open_obligation") p = 0.95;
+            if (k === "payload_covers_dropped") {
+              const hasCarried = Boolean(st.carried_verbatim_refs && Object.keys(st.carried_verbatim_refs as Record<string, unknown>).length > 0);
+              p = hasCarried ? 0.95 : 0.05;
+            }
+            out[k] = { type: "noul", noul: p };
+          }
+        }
+        return out;
+      },
+    });
+
+    try {
+      // A6: queued custom followUp must not overwrite human answer
+      await host.session.prompt("Human asks whether tests passed.");
+      await waitFor(() => host.metrics.some((m) => m.event === "ambient_jev_eval" && m.trigger === "turn_tag" && m.outcome === "tagged"));
+      const a6Req = host.llm.systemOneRequests.find((r) => Boolean((r.questions as Record<string, unknown>)?.turn_outcome));
+      expect(String((a6Req?.state as Record<string, unknown>)?.turn_assistant_reply)).toContain("HUMAN_ANSWER_BEFORE_CALLBACK");
+      expect(String((a6Req?.state as Record<string, unknown>)?.turn_assistant_reply)).not.toContain("QUEUED_EXTENSION_ONLY_REPLY");
+
+      // INC2: extension sendUserMessage (source="extension") must trigger 0 turn_tag calls
+      const tagsBeforeExt = host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.turn_outcome)).length;
+      await host.session.sendUserMessage("Automated workflow follow-up message.");
+      await new Promise((r) => setTimeout(r, 60));
+      const tagsAfterExt = host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.turn_outcome)).length;
+      expect(tagsAfterExt).toBe(tagsBeforeExt);
+
+      // A7: defer -> resolve with tool + reply -> /tree rewind to toolResult -> resolution invalidated, graft blocked
+      const tagsBeforeDefer = host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length;
+      await host.session.prompt("Defer audit item to handoff.");
+      await waitFor(() => host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length > tagsBeforeDefer);
+      const deferUser = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const deferRef = `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch()).lineById.get(deferUser.id)!}`;
+
+      const tagsBeforeRes = host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length;
+      await host.session.prompt("Finish audit item now.");
+      await waitFor(() => host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length > tagsBeforeRes);
+      const resolveToolResult = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "toolResult")!;
+      await host.session.navigateTree(resolveToolResult.id, { summarize: false });
+
+      const beforeA7 = host.metrics.length;
+      await host.session.prompt("Try grafting after rewind.");
+      const preA7 = host.metrics.slice(beforeA7).find((m) => m.event === "graft_preflight");
+      expect(preA7?.outcome).toBe("blocked_dropped_open");
+      expect(preA7?.candidateDroppedRefs).toContain(deferRef);
+
+      // A9: 7-turn range carry must include the 7th user ask in Call Site C's 6-item graft_carried_user_refs
+      const rangeUserIds: string[] = [];
+      for (let i = 0; i < 7; i++) {
+        await host.session.prompt(i === 6 ? "Seventh turn deferred item for range." : `Range setup turn #${i}.`);
+        const lastU = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+        rangeUserIds.push(lastU.id);
+      }
+      const idxA9 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      const firstRangeRef = `L${idxA9.lineById.get(rangeUserIds[0]!)!}`;
+      const seventhRangeRef = `L${idxA9.lineById.get(rangeUserIds[6]!)!}`;
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ range: [firstRangeRef, seventhRangeRef] }];
+      const beforeA9Sys = host.llm.systemOneRequests.length;
+      await host.session.prompt("Commit seven-turn range graft.");
+      await waitFor(() =>
+        host.llm.systemOneRequests.slice(beforeA9Sys).some((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status)),
+      );
+      const a9Dep = host.llm.systemOneRequests.slice(beforeA9Sys).find((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status));
+      const carriedA9 = (a9Dep?.state as Record<string, unknown>)?.graft_carried_user_refs as Record<string, string> | undefined;
+      expect(Object.keys(carriedA9 ?? {}).length).toBeLessThanOrEqual(6);
+      expect(carriedA9?.[seventhRangeRef]).toContain("Seventh turn deferred item for range.");
+    } finally {
+      await host.dispose();
+    }
+  });
 });
