@@ -195,20 +195,66 @@ function clipHeadTail(raw: string, headChars: number, tailChars: number): string
   return `${cleaned.slice(0, headChars)} … ${cleaned.slice(-tailChars)}`;
 }
 
+/**
+ * Returns true when `summary` is a mid-turn continuation graft of `userEntryId` (even if
+ * `summary` omitted `{ ref: "current_user" }` and wrote synthesis-only), meaning its departed
+ * source path has no newer user message after `userEntryId` / its carrying summary.
+ */
+function isSameTurnContinuationSummary(
+  summary: SessionEntry,
+  userEntryId: string,
+  rootIndex: SessionIndex,
+  seenSummaries = new Set<string>(),
+): boolean {
+  if (summary.type !== "branch_summary" || seenSummaries.has(summary.id)) return false;
+  seenSummaries.add(summary.id);
+  const fromId = (summary as { fromId?: unknown }).fromId;
+  if (typeof fromId !== "string" || !fromId || fromId === "root") return false;
+  const sourcePath = getPathToEntry(rootIndex.byId, fromId);
+  if (sourcePath.length === 0) return false;
+  const sourceView = createBranchIndexView(rootIndex, sourcePath);
+  const sourceEffective = sliceEffectiveBranch(sourcePath);
+
+  for (let i = sourceEffective.length - 1; i >= 0; i--) {
+    const e = sourceEffective[i]!;
+    if (e.type === "message" && e.message.role === "user") {
+      return e.id === userEntryId && !sourceView.hiddenIds.has(e.id) && !rootIndex.hiddenIds.has(e.id);
+    }
+    if (e.type === "branch_summary" && !sourceView.hiddenIds.has(e.id) && !rootIndex.hiddenIds.has(e.id)) {
+      const tailUid = findActiveUserIdAtTail([e], sourceView, rootIndex);
+      if (tailUid === userEntryId) return true;
+      return isSameTurnContinuationSummary(e, userEntryId, rootIndex, seenSummaries);
+    }
+  }
+  return false;
+}
+
 function scanTurnReply(
   path: readonly SessionEntry[],
   startIdx: number,
   viewIndex: SessionIndex,
   activeIndex: SessionIndex,
+  continuationUserId?: string,
 ): string {
   let reply = "";
   let turnReplied = false;
   for (let i = startIdx; i < path.length; i++) {
     const e = path[i]!;
     // Check turn boundaries BEFORE visibility filtering so a hidden user turn never bleeds its reply into the prior turn.
-    // Skip pre-reply custom_message (e.g. host nextTurn auxiliary context), but stop on custom_message after the turn's
-    // final reply so an independent follow-up extension run cannot overwrite the human turn's answer.
-    if ((e.type === "message" && e.message.role === "user") || e.type === "branch_summary") {
+    // Skip pre-reply custom_message (e.g. host nextTurn auxiliary context / acm:post_barrier), but stop on custom_message
+    // after the turn's final reply so an independent follow-up extension run cannot overwrite the human turn's answer.
+    if (e.type === "message" && e.message.role === "user") {
+      break;
+    }
+    if (e.type === "branch_summary") {
+      if (
+        continuationUserId &&
+        !viewIndex.hiddenIds.has(e.id) &&
+        !activeIndex.hiddenIds.has(e.id) &&
+        isSameTurnContinuationSummary(e, continuationUserId, activeIndex)
+      ) {
+        continue;
+      }
       break;
     }
     if (e.type === "custom_message") {
@@ -286,7 +332,7 @@ function extractDroppedTurnReply(
           const sourceView = createBranchIndexView(index, sourcePath);
           const sourceEffective = sliceEffectiveBranch(sourcePath);
           if (findActiveUserIdAtTail(sourceEffective, sourceView, index) === entryId) {
-            const postGraftReply = scanTurnReply(path, i + 1, viewIndex, index);
+            const postGraftReply = scanTurnReply(path, i + 1, viewIndex, index, entryId);
             if (postGraftReply) return postGraftReply;
           }
           const found = searchPath(sourceEffective, sourceView);
@@ -297,7 +343,7 @@ function extractDroppedTurnReply(
 
     const pos = path.findIndex((e) => e.id === entryId);
     if (pos >= 0) {
-      return scanTurnReply(path, pos + 1, viewIndex, index);
+      return scanTurnReply(path, pos + 1, viewIndex, index, entryId);
     }
     return "";
   };
@@ -456,8 +502,13 @@ function isTurnTagValidForIndex(
   if (!Array.isArray(rec.sourceEntryIds) || rec.sourceEntryIds.length === 0) return false;
   if (directEffectiveIds) {
     const isDirect = directEffectiveIds.has(rec.entryId);
-    if (isDirect || requireDirectFullSource) {
+    if (isDirect) {
       if (!rec.sourceEntryIds.every((id) => directEffectiveIds.has(id))) return false;
+    } else if (requireDirectFullSource) {
+      // Graft-carried turn: rec.entryId lives via a carrying branch_summary rather than directly on effectiveBranch.
+      // Valid as full-source live only when every non-entryId source node (summary + turn replies) is live on this branch.
+      const liveSources = rec.sourceEntryIds.filter((id) => id !== rec.entryId);
+      if (liveSources.length === 0 || !liveSources.every((id) => directEffectiveIds.has(id))) return false;
     }
   }
   return computeEntriesEditFingerprint(index, rec.sourceEntryIds) === rec.editFingerprint;
@@ -513,15 +564,31 @@ function extractLatestSettledHumanTurn(
   const effective = sliceEffectiveBranch(activeBranch);
   if (effective.length === 0) return null;
 
-  // Locate human user turns (non-hidden, non-synthetic) along effective branch
-  const userPositions: Array<{ idx: number; entry: SessionEntry; text: string }> = [];
+  // Locate human user turns (direct messages OR active user turns carried verbatim by a branch_summary)
+  const userPositions: Array<{ idx: number; entry: SessionEntry; text: string; isGrafted: boolean; summaryId?: string }> = [];
   for (let i = 0; i < effective.length; i++) {
     const e = effective[i]!;
     if (index.hiddenIds.has(e.id)) continue;
-    if (e.type !== "message" || e.message.role !== "user") continue;
-    const rawText = extractNodeText(e, index.replacements);
-    if (!rawText.trim() || isSyntheticUserPrompt(rawText)) continue;
-    userPositions.push({ idx: i, entry: e, text: rawText });
+    if (e.type === "message" && e.message.role === "user") {
+      const rawText = extractNodeText(e, index.replacements);
+      if (!rawText.trim() || isSyntheticUserPrompt(rawText)) continue;
+      userPositions.push({ idx: i, entry: e, text: rawText, isGrafted: false });
+      continue;
+    }
+    if (e.type === "branch_summary") {
+      const prev = userPositions[userPositions.length - 1];
+      if (prev && isSameTurnContinuationSummary(e, prev.entry.id, index)) {
+        // Mid-turn continuation of the same human turn; do not split into a second turn.
+        continue;
+      }
+      const carriedUid = findActiveUserIdAtTail([e], index, index);
+      if (!carriedUid || index.hiddenIds.has(carriedUid)) continue;
+      const uEntry = index.byId.get(carriedUid);
+      if (!uEntry || uEntry.type !== "message" || uEntry.message.role !== "user") continue;
+      const rawText = extractNodeText(uEntry, index.replacements);
+      if (!rawText.trim() || isSyntheticUserPrompt(rawText)) continue;
+      userPositions.push({ idx: i, entry: uEntry, text: rawText, isGrafted: true, summaryId: e.id });
+    }
   }
   if (userPositions.length === 0) return null;
 
@@ -529,10 +596,42 @@ function extractLatestSettledHumanTurn(
   if (targetPosIdx < 0) return null;
 
   const target = userPositions[targetPosIdx]!;
+  let nextTurnBoundaryIdx = effective.length;
+  let seenFinalReply = false;
+  for (let i = target.idx + 1; i < effective.length; i++) {
+    const e = effective[i]!;
+    // Check user boundary BEFORE hiddenIds so a hidden user turn cannot bleed its reply into the prior turn.
+    if (e.type === "message" && e.message.role === "user") {
+      nextTurnBoundaryIdx = i;
+      break;
+    }
+    if (index.hiddenIds.has(e.id)) continue;
+    if (e.type === "branch_summary") {
+      if (isSameTurnContinuationSummary(e, target.entry.id, index)) continue;
+      nextTurnBoundaryIdx = i;
+      break;
+    }
+    if (e.type === "custom_message") {
+      // Allow pre-reply custom_message (e.g. acm:post_barrier or host auxiliary context), stop after final reply.
+      if (seenFinalReply) {
+        nextTurnBoundaryIdx = i;
+        break;
+      }
+      continue;
+    }
+    if (!isExcludedBashExecution(e) && entryRole(e) === "assistant") {
+      const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
+      if (stopReason !== "error" && stopReason !== "aborted" && stopReason !== "toolUse") {
+        seenFinalReply = true;
+      }
+    }
+  }
+
   if (afterEntryId !== undefined && afterEntryId !== null) {
     const afterRawIdx = activeBranch.findIndex((e) => e.id === afterEntryId);
     if (afterRawIdx >= 0) {
-      const targetRawIdx = activeBranch.findIndex((e) => e.id === target.entry.id);
+      const anchorId = target.isGrafted ? target.summaryId! : target.entry.id;
+      const targetRawIdx = activeBranch.findIndex((e) => e.id === anchorId);
       if (targetRawIdx <= afterRawIdx) return null;
     } else {
       let lastSummaryIdx = -1;
@@ -542,22 +641,10 @@ function extractLatestSettledHumanTurn(
           break;
         }
       }
-      if (target.idx <= lastSummaryIdx) return null;
+      if (nextTurnBoundaryIdx <= lastSummaryIdx) return null;
     }
   }
-  let nextTurnBoundaryIdx = effective.length;
-  for (let i = target.idx + 1; i < effective.length; i++) {
-    const e = effective[i]!;
-    if (index.hiddenIds.has(e.id)) continue;
-    if (
-      (e.type === "message" && e.message.role === "user") ||
-      e.type === "branch_summary" ||
-      e.type === "custom_message"
-    ) {
-      nextTurnBoundaryIdx = i;
-      break;
-    }
-  }
+
   const turnEntries = effective.slice(target.idx, nextTurnBoundaryIdx);
 
   // Require at least one non-aborted/non-error assistant text reply in this turn
@@ -565,7 +652,7 @@ function extractLatestSettledHumanTurn(
   let writes = 0;
   let commits = 0;
   let errors = 0;
-  const turnEntryIds: string[] = [];
+  const turnEntryIds: string[] = target.isGrafted ? [target.entry.id] : [];
 
   for (const e of turnEntries) {
     turnEntryIds.push(e.id);
@@ -1639,36 +1726,95 @@ export class AmbientJevCoordinator {
     }
     const effective = sliceEffectiveBranch(path);
     const exclusiveIds = new Set(path.slice(startIdx).map((e) => e.id));
-    const userAskEntries: Array<{ ref: string; text: string }> = [];
-    const errors: string[] = [];
-    let lastConclusion = "";
+    const carriedUserRefSet = new Set(
+      (params.graftCarriedUserRefs ?? []).map((item) => item.ref).filter((r): r is string => Boolean(r)),
+    );
 
-    for (const e of effective) {
+    // First pass: find the last settled assistant conclusion (non-toolUse) so recovered pre-conclusion errors
+    // and next-turn opening prompts carried forward by the graft do not distort the departed branch status.
+    let lastSettledAssistantIdx = -1;
+    let lastSettledConclusion = "";
+    let fallbackConclusion = "";
+    for (let i = 0; i < effective.length; i++) {
+      const e = effective[i]!;
       if (!exclusiveIds.has(e.id) || branchView.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
       if (!isContentBearingEntry(e) || e.type === "branch_summary") continue;
-      const role = entryRole(e);
-      if (role === "user") {
-        const txt = extractNodeText(e, branchView.replacements);
-        if (txt.trim() && !isSyntheticUserPrompt(txt)) {
-          const uLine = index.lineById.get(e.id);
-          userAskEntries.push({
-            ref: uLine !== undefined ? formatLine(uLine) : e.id,
-            text: clipText(txt, 240),
-          });
-        }
-      } else if (role === "assistant") {
+      if (entryRole(e) === "assistant") {
         const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
         if (stopReason !== "error" && stopReason !== "aborted") {
           const txt = extractAssistantText(e, branchView.replacements).trim();
-          if (txt) lastConclusion = txt;
-        }
-      } else if (role === "toolResult") {
-        if ((e as { message?: { isError?: unknown } }).message?.isError === true && errors.length < 3) {
-          const txt = clipText(extractNodeText(e, branchView.replacements), 160);
-          if (txt) errors.push(txt);
+          if (txt) {
+            fallbackConclusion = txt;
+            if (stopReason !== "toolUse") {
+              lastSettledAssistantIdx = i;
+              lastSettledConclusion = txt;
+            }
+          }
         }
       }
     }
+
+    // If a new user prompt arrived after the last settled reply purely to initiate this graft (and was carried
+    // forward into the new branch), cut off that trailing handoff turn from the departed branch's asks & errors.
+    let cutoffIdx = effective.length;
+    if (lastSettledAssistantIdx >= 0 && carriedUserRefSet.size > 0) {
+      for (let i = lastSettledAssistantIdx + 1; i < effective.length; i++) {
+        const e = effective[i]!;
+        if (!exclusiveIds.has(e.id) || branchView.hiddenIds.has(e.id)) continue;
+        if (e.type === "message" && e.message.role === "user") {
+          const uLine = index.lineById.get(e.id);
+          const uRef = uLine !== undefined ? formatLine(uLine) : e.id;
+          if (carriedUserRefSet.has(uRef)) {
+            cutoffIdx = i;
+            break;
+          }
+        }
+      }
+    }
+
+    const userAskEntries: Array<{ ref: string; text: string }> = [];
+    const seenAskRefs = new Set<string>();
+    const addUserAsk = (uid: string, entry: SessionEntry) => {
+      const uLine = index.lineById.get(uid);
+      const ref = uLine !== undefined ? formatLine(uLine) : uid;
+      if (seenAskRefs.has(ref)) return;
+      const txt = extractNodeText(entry, branchView.replacements);
+      if (!txt.trim() || isSyntheticUserPrompt(txt)) return;
+      seenAskRefs.add(ref);
+      userAskEntries.push({ ref, text: clipText(txt, 240) });
+    };
+
+    const rawErrors: string[] = [];
+    const lastConclusion = lastSettledConclusion || fallbackConclusion;
+
+    for (let i = 0; i < cutoffIdx; i++) {
+      const e = effective[i]!;
+      if (!exclusiveIds.has(e.id) || branchView.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
+      if (e.type === "branch_summary") {
+        // Recover the departed branch's own grafted-in user ask so Jev pairs last_conclusion with the task it solved.
+        const carriedUid = findActiveUserIdAtTail([e], branchView, index);
+        if (carriedUid && !branchView.hiddenIds.has(carriedUid)) {
+          const uEntry = index.byId.get(carriedUid);
+          if (uEntry && uEntry.type === "message" && uEntry.message.role === "user") {
+            addUserAsk(carriedUid, uEntry);
+          }
+        }
+        continue;
+      }
+      if (!isContentBearingEntry(e)) continue;
+      const role = entryRole(e);
+      if (role === "user") {
+        addUserAsk(e.id, e);
+      } else if (role === "toolResult") {
+        // Only surface unrecovered trailing errors (after last settled conclusion, or when no conclusion was reached).
+        if (lastSettledAssistantIdx >= 0 && i <= lastSettledAssistantIdx) continue;
+        if ((e as { message?: { isError?: unknown } }).message?.isError === true) {
+          const txt = clipText(extractNodeText(e, branchView.replacements), 160);
+          if (txt) rawErrors.push(txt);
+        }
+      }
+    }
+    const errors = rawErrors.slice(-3);
 
     if (userAskEntries.length === 0 && !lastConclusion && errors.length === 0) return;
     const sampledUserAsks = userAskEntries.slice(-3);

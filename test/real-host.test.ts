@@ -1210,7 +1210,16 @@ describe("pi-context real Pi host integration regressions", () => {
             const chosen = ks.includes("completed") ? "completed" : ks[0]!;
             out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.94 : 0.03])), confidence: 0.94 };
           } else if (q.type === "noul") {
-            out[k] = { type: "noul", noul: k === "payload_covers_dropped" ? 0.95 : 0.05 };
+            const turnAsk = String((body.state as Record<string, unknown>)?.turn_user_ask ?? "");
+            // Mark grafted Turn 5 as holding an open ask so Turn 6 dropping u5 exercises preflight reply extraction (SC3)
+            // now that Call Site A properly tags grafted turns (otherwise a completed non-open tag would 0ms fast_pass).
+            const prob =
+              k === "payload_covers_dropped"
+                ? 0.95
+                : k === "leaves_unaddressed_ask" && turnAsk.includes("Run migration")
+                  ? 0.91
+                  : 0.05;
+            out[k] = { type: "noul", noul: prob };
           }
         }
         return out;

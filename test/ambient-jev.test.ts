@@ -839,4 +839,318 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     expect(u0.id).toBeTruthy();
   });
 
+  test("9. Call Site B preflight resolves final turn reply across same-turn synthesis_only mid-turn graft without bleeding across next user turn", async () => {
+    const h = createHarness({ ambientJev: { cacheDir: null } });
+    const sm = createFakeSession("sess-midturn-cont");
+    sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
+    sm.append({ type: "message", message: { role: "user", content: "约束：只做只读审查" } } as any);
+    const a0 = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "收到，只读审查。" }] } } as any);
+
+    // Turn 1 (E14-like): user prompt u1, first graft s1 carries u1 verbatim onto a0,
+    // then mid-turn synthesis_only graft s2 onto s1 omits verbatim ref, followed by final reply a1.
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "完整细读这 21 个单测文件并输出最终回归清单" } } as any);
+    const g1Batch = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g1", name: "acm_graft", arguments: {} }] },
+    } as any);
+    const idx1 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const u1Line = idx1.lineById.get(u1.id)!;
+    const s1 = sm.branchWithSummary(a0.id, "Shed prior audit before 21-spec audit", {
+      kind: "acm_graft",
+      headline: "Start 21-spec audit",
+      blocks: [
+        { kind: "synthesis", text: "Starting 21-spec read-only audit." },
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: u1.id, line: u1Line } },
+      ],
+    });
+    sm.append({
+      type: "custom_message",
+      customType: "acm:post_barrier",
+      content: "[Post-barrier acm.graft output]\n21 files counted",
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-g2", name: "acm_graft", arguments: {} }] },
+    } as any);
+    // Mid-turn synthesis_only continuation anchored on s1 (omits verbatim ref to u1)
+    sm.branchWithSummary(s1, "Read 9/21 specs; continuing remaining 12/21", {
+      kind: "acm_graft",
+      headline: "Read 9/21 specs",
+      blocks: [{ kind: "synthesis", text: "Completed 9/21 specs; continuing remaining 12/21." }],
+    });
+    sm.append({
+      type: "custom_message",
+      customType: "acm:post_barrier",
+      content: "[Post-barrier acm.graft output]\nreading remaining specs",
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "已完成全部 21 个单测文件通读，5 条高价值回归清单已交付。" }] },
+    } as any);
+
+    // Next user turn (E15-like) requests grafting back to a0
+    sm.append({ type: "message", message: { role: "user", content: "最后把剩余中间件文件也通读一遍" } } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const a0Ref = `L${idx.lineById.get(a0.id)!}`;
+    const u1Ref = `L${idx.lineById.get(u1.id)!}`;
+
+    let capturedState: any = null;
+    const ctx: any = {
+      sessionManager: sm,
+      model: { contextWindow: 400_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, req: any) => {
+          capturedState = req.state;
+          return {
+            stopReason: "stop",
+            answers: {
+              dropped_has_open_obligation: { type: "bool", probability: 0.20 },
+              payload_covers_dropped: { type: "bool", probability: 0.85 },
+            },
+          };
+        },
+      },
+    };
+
+    const args = { to: a0Ref, headline: "Shed completed 21-spec audit", payload: [{ ref: "current_user" }, { text: "Starting middleware audit." }] };
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-e15", name: "acm_graft", arguments: args }] },
+    } as any);
+    const res = await h.tools.get("acm_graft")!.execute("tc-e15", args, undefined, undefined, ctx);
+    expect(res.isError).toBeFalsy();
+    expect(capturedState?.dropped_user_turns?.[u1Ref]?.assistant_reply_end).toContain("已完成全部 21 个单测文件通读");
+    expect(g1Batch.id).toBeTruthy();
+  });
+
+  test("10. Call Site A tags grafted human turns (across post-barrier custom_message), enables 0ms fast_pass on next graft, surfaces constraints, and invalidates on context_edit", async () => {
+    const h = createHarness({ ambientJev: { cacheDir: null } });
+    const sm = createFakeSession("sess-grafted-turn-tag");
+    sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
+    sm.append({ type: "message", message: { role: "user", content: "先看下项目结构" } } as any);
+    const a0 = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "结构已看清。" }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "上一轮重型排查" } } as any);
+    const prevLeaf = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "排查完成。" }] } } as any);
+
+    let turnTagCalls = 0;
+    let preflightCalls = 0;
+    let tagAsConstraint = false;
+    const makeCtx = (): any => ({
+      sessionManager: sm,
+      model: { contextWindow: 400_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, req: any) => {
+          if (req.questions.turn_outcome) {
+            turnTagCalls++;
+            return {
+              stopReason: "stop",
+              answers: {
+                pivots_from_prev_turn: { type: "bool", probability: 0.2 },
+                turn_outcome: { type: "choice", choice: "completed", probabilities: { completed: 0.94 } },
+                defers_future_topic: { type: "bool", probability: 0.05 },
+                leaves_unaddressed_ask: { type: "bool", probability: 0.05 },
+                sets_standing_constraint: { type: "bool", probability: tagAsConstraint ? 0.91 : 0.05 },
+              },
+            };
+          }
+          if (req.questions.dropped_has_open_obligation) {
+            preflightCalls++;
+            return {
+              stopReason: "stop",
+              answers: {
+                dropped_has_open_obligation: { type: "bool", probability: 0.1 },
+                payload_covers_dropped: { type: "bool", probability: 0.9 },
+              },
+            };
+          }
+          return { stopReason: "stop", answers: {} };
+        },
+      },
+    });
+
+    // Simulate real Pi host lifecycle: before_agent_start fires with leaf at prevLeaf, then uGrafted appends,
+    // then turn grafts back to a0 carrying uGrafted + post_barrier custom_message + final reply.
+    const ctx = makeCtx();
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "做一下中间件审计，后面别改 public 类型", systemPrompt: "", systemPromptOptions: {} },
+      ctx,
+    );
+    const uGrafted = sm.append({ type: "message", message: { role: "user", content: "做一下中间件审计，后面别改 public 类型" } } as any);
+    const idxBefore = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const uGraftedLine = idxBefore.lineById.get(uGrafted.id)!;
+    sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-g", name: "acm_graft", arguments: {} }] },
+    } as any);
+    sm.branchWithSummary(a0.id, "Shed prior heavy audit", {
+      kind: "acm_graft",
+      headline: "Start middleware audit",
+      blocks: [
+        { kind: "synthesis", text: "Prior work done." },
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: uGrafted.id, line: uGraftedLine } },
+      ],
+    });
+    sm.append({
+      type: "custom_message",
+      customType: "acm:post_barrier",
+      content: "[Post-barrier acm.graft output]\nmiddleware files listed",
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "中间件审计全部完成，未发现旁路。" }] },
+    } as any);
+
+    // Turn settles -> Call Site A MUST tag uGrafted despite it being carried inside branch_summary!
+    await h.emit("agent_settled", { aborted: false }, ctx);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(turnTagCalls).toBe(1);
+
+    // Next turn grafts back to a0 -> since uGrafted was tagged settled (non-open) and its live sources are on branch,
+    // preflight MUST hit 0ms fast_pass without invoking Jev!
+    sm.append({ type: "message", message: { role: "user", content: "现在看下 create-vite" } } as any);
+    const idxAfter = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const a0Ref = `L${idxAfter.lineById.get(a0.id)!}`;
+    const args = { to: a0Ref, headline: "Shed middleware audit", payload: [{ ref: "current_user" }, { text: "Reading create-vite." }] };
+    const bCall = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-next", name: "acm_graft", arguments: args }] },
+    } as any);
+    const graftRes = await h.tools.get("acm_graft")!.execute("tc-next", args, undefined, undefined, ctx);
+    expect(graftRes.isError).toBeFalsy();
+    expect(preflightCalls).toBe(0);
+
+    // Cleanup staged graft and test constraint surfacing + redaction invalidation on a grafted turn
+    sm.entries.pop();
+    sm.leafId = bCall.parentId;
+    await h.emit("agent_settled", { aborted: true }, ctx);
+
+    tagAsConstraint = true;
+    // Edit uGrafted text via context_edit replacement -> invalidates prior clean tag fingerprint and forces re-tag
+    sm.append({
+      type: "context_edit",
+      targetId: uGrafted.id,
+      replacement: "做一下中间件审计，绝对不要修改 public 类型",
+    } as any);
+    // Re-tag via coordinator to verify constraint surfacing and context_edit(null) redaction on a grafted turn
+    const coord = new AmbientJevCoordinator({ cacheDir: null });
+    coord.scheduleTurnTagging({
+      smKey: sm as object,
+      sm,
+      ctx,
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      skipCurrentOpenTurn: true,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const idxReplaced = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const openBeforeHide = coord.computeActiveOpenItems(sm as object, sm.getSessionId(), false, idxReplaced, sm.getBranch());
+    expect(openBeforeHide.some((i) => i.entryId === uGrafted.id && i.kind === "constraint")).toBe(true);
+
+    // Hide uGrafted via context_edit(null) -> open item must vanish immediately
+    sm.append({ type: "context_edit", targetId: uGrafted.id, replacement: null } as any);
+    const idxHidden = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const openAfterHide = coord.computeActiveOpenItems(sm as object, sm.getSessionId(), false, idxHidden, sm.getBranch());
+    expect(openAfterHide.some((i) => i.entryId === uGrafted.id)).toBe(false);
+    expect(prevLeaf.id).toBeTruthy();
+  });
+
+  test("11. Call Site C departed-branch indexing ignores recovered pre-conclusion errors and carried next-turn user prompts while retaining unrecovered dead-end errors", async () => {
+    const coord = new AmbientJevCoordinator({ cacheDir: null });
+    const sm = createFakeSession("sess-departed-clean");
+    sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
+    sm.append({ type: "message", message: { role: "user", content: "锚点" } } as any);
+    const anchor = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "好的" }] } } as any);
+
+    // Case A: Completed grafted turn with an early recovered tool error + trailing next-turn user prompt carried forward by graft + preflight rejection error
+    const uDone = sm.append({ type: "message", message: { role: "user", content: "实现 transformStats 并跑通单测" } } as any);
+    const idx0 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const uDoneLine = idx0.lineById.get(uDone.id)!;
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-init", name: "acm_graft", arguments: {} }] } } as any);
+    sm.branchWithSummary(anchor.id, "Start transformStats", {
+      kind: "acm_graft",
+      headline: "Start transformStats",
+      blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: uDone.id, line: uDoneLine } }],
+    });
+    // Early tool error later recovered
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-err1", name: "codemode", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-err1", toolName: "codemode", isError: true, content: [{ type: "text", text: "ERR_MODULE_NOT_FOUND before build" }] } } as any);
+    // Final settled conclusion after fixing the error
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "transformStats 已全部实现并通过全部单测与 lint。" }] } } as any);
+    // Next turn arrives, triggers preflight rejection error, then succeeds on graft carrying uNext
+    const uNext = sm.append({ type: "message", message: { role: "user", content: "顺手帮我看下 optimizer/scan.ts" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-rej", name: "acm_graft", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-rej", toolName: "acm_graft", isError: true, content: [{ type: "text", text: "acm_graft refused (DROPPED_OPEN_USER_THREAD)" }] } } as any);
+    const tipA = sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-ok", name: "acm_graft", arguments: {} }] } } as any);
+
+    const idxA = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const uNextRef = `L${idxA.lineById.get(uNext.id)!}`;
+
+    let capturedA: any = null;
+    const makeCtx = (onState: (s: any) => void): any => ({
+      sessionManager: sm,
+      model: { contextWindow: 200_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, req: any) => {
+          onState(req.state);
+          return {
+            stopReason: "stop",
+            answers: {
+              branch_status: { type: "choice", choice: "completed", probabilities: { completed: 0.92 } },
+              has_uncarried_open_ask: { type: "bool", probability: 0.05 },
+              has_unfinished_ask: { type: "bool", probability: 0.05 },
+            },
+          };
+        },
+      },
+    });
+
+    coord.scheduleDepartedBranchIndexing({
+      smKey: sm as object,
+      sm,
+      ctx: makeCtx((s) => { capturedA = s; }),
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      allEntries: sm.getEntries(),
+      departedTipId: tipA.id,
+      forkAncestorId: anchor.id,
+      headline: "Completed transformStats",
+      graftCarriedSummary: "Starting optimizer scan",
+      graftCarriedUserRefs: [{ ref: uNextRef, preview: "顺手帮我看下 optimizer/scan.ts" }],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(capturedA).toBeTruthy();
+    expect(capturedA.errors).toBeUndefined();
+    expect(capturedA.user_asks).toEqual(["实现 transformStats 并跑通单测"]);
+    expect(capturedA.last_conclusion).toContain("已全部实现并通过全部单测");
+
+    // Case B: Unrecovered dead-end branch with no settled reply MUST still forward its errors
+    sm.leafId = anchor.id;
+    sm.append({ type: "message", message: { role: "user", content: "试试方案 X" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-dead", name: "codemode", arguments: {} }] } } as any);
+    const tipB = sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-dead", toolName: "codemode", isError: true, content: [{ type: "text", text: "FATAL_BUILD_FAILURE" }] } } as any);
+
+    let capturedB: any = null;
+    coord.scheduleDepartedBranchIndexing({
+      smKey: sm as object,
+      sm,
+      ctx: makeCtx((s) => { capturedB = s; }),
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      allEntries: sm.getEntries(),
+      departedTipId: tipB.id,
+      forkAncestorId: anchor.id,
+      headline: "Abandoned approach X",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(capturedB?.errors?.[0]).toContain("FATAL_BUILD_FAILURE");
+  });
+
 });
