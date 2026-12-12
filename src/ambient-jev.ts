@@ -169,13 +169,13 @@ const SIDECAR_DEBOUNCE_MS = 250;
 const PIVOT_THRESHOLD = 0.70;
 const OUTCOME_THRESHOLD = 0.65;
 const DEFER_THRESHOLD = 0.68;
-const UNADDRESSED_THRESHOLD = 0.72;
+const UNADDRESSED_THRESHOLD = 0.78;
 const CONSTRAINT_THRESHOLD = 0.75;
 const RESOLVE_OPEN_THRESHOLD = 0.68;
 const RESOLVE_CONSTRAINT_THRESHOLD = 0.65;
-const DROPPED_OPEN_THRESHOLD = 0.70;
+const DROPPED_OPEN_THRESHOLD = 0.80;
 const PAYLOAD_COVERS_FAIL_THRESHOLD = 0.40;
-const MISSED_ITEM_THRESHOLD = 0.70;
+const MISSED_ITEM_THRESHOLD = 0.78;
 const CONTINUES_ANCHOR_THRESHOLD = 0.75;
 const BRANCH_STATUS_THRESHOLD = 0.55;
 const BRANCH_OPEN_ASK_THRESHOLD = 0.70;
@@ -186,11 +186,7 @@ function clipText(raw: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
-function clipTail(raw: string, maxChars: number): string {
-  const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  return `…${cleaned.slice(-Math.max(1, maxChars - 1))}`;
-}
+
 
 function clipHeadTail(raw: string, headChars: number, tailChars: number): string {
   const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
@@ -359,9 +355,12 @@ function scanTurnReply(
   viewIndex: SessionIndex,
   activeIndex: SessionIndex,
   continuationUserId?: string,
+  seenDepartedSummaries = new Set<string>(),
 ): string {
   let reply = "";
   let turnEnded = false;
+  const anchorEntry = startIdx > 0 ? path[startIdx - 1] : undefined;
+  const anchorId = anchorEntry?.type === "branch_summary" ? anchorEntry.id : undefined;
   for (let i = startIdx; i < path.length; i++) {
     const e = path[i]!;
     // Check turn boundaries BEFORE visibility filtering so a hidden user turn or hidden terminal reply
@@ -377,6 +376,38 @@ function scanTurnReply(
         isSameTurnContinuationSummary(e, continuationUserId, activeIndex)
       ) {
         continue;
+      }
+      // When a later graft re-anchored on this turn's anchor (e.g. L209 -> L291), this turn's settled
+      // reply lives on that subsequent summary's departed fromId lineage immediately after anchorId.
+      if (
+        !reply &&
+        anchorId &&
+        !seenDepartedSummaries.has(e.id) &&
+        !viewIndex.hiddenIds.has(e.id) &&
+        !activeIndex.hiddenIds.has(e.id)
+      ) {
+        const fromId = (e as { fromId?: unknown }).fromId;
+        if (typeof fromId === "string" && fromId && fromId !== "root") {
+          seenDepartedSummaries.add(e.id);
+          const fromPath = getPathToEntry(activeIndex.byId, fromId);
+          const fromAnchorIdx = fromPath.findIndex((x) => x.id === anchorId);
+          if (fromAnchorIdx >= 0) {
+            const fromView = createBranchIndexView(activeIndex, fromPath);
+            const fromEffective = sliceEffectiveBranch(fromPath);
+            const effAnchorIdx = fromEffective.findIndex((x) => x.id === anchorId);
+            if (effAnchorIdx >= 0) {
+              const departedReply = scanTurnReply(
+                fromEffective,
+                effAnchorIdx + 1,
+                fromView,
+                activeIndex,
+                continuationUserId,
+                seenDepartedSummaries,
+              );
+              if (departedReply) reply = departedReply;
+            }
+          }
+        }
       }
       break;
     }
@@ -824,7 +855,26 @@ function extractLatestSettledHumanTurn(
       const t = extractAssistantText(e, index.replacements).trim();
       if (t) replyText = t;
     } else if (role === "toolResult") {
-      if ((e as { message?: { isError?: unknown } }).message?.isError === true) errors++;
+      const msg = (
+        e as {
+          message?: {
+            toolName?: unknown;
+            isError?: unknown;
+            details?: { postBarrier?: { tool?: unknown; hasContent?: unknown } };
+          };
+        }
+      ).message;
+      if (msg?.isError === true) {
+        errors++;
+      } else {
+        const isPureGraftBarrier =
+          msg?.toolName === "acm_graft" ||
+          isGraftStagedToolResult(e, index.replacements) ||
+          (msg?.details?.postBarrier?.tool === "acm_graft" && msg?.details?.postBarrier?.hasContent === false);
+        if (!isPureGraftBarrier) {
+          errors = 0;
+        }
+      }
     }
     const eff = extractNodeEffects(e);
     if (eff) {
@@ -840,7 +890,7 @@ function extractLatestSettledHumanTurn(
   if (line === undefined) return null;
 
   const prevUser = targetPosIdx > 0 ? userPositions[targetPosIdx - 1] : undefined;
-  const effectsSummary = `${writes} writes, ${commits} commits, ${errors} errors`;
+  const effectsSummary = `${writes} writes, ${commits} commits, ${errors} unresolved errors`;
   const editFingerprint = computeEntriesEditFingerprint(index, turnEntryIds);
 
   return {
@@ -1318,7 +1368,7 @@ export class AmbientJevCoordinator {
       const state: JsonObject = {
         ...(turn.prevUserAsk ? { prev_user_ask: clipText(turn.prevUserAsk, 400) } : {}),
         turn_user_ask: clipText(turn.userAsk, 1200),
-        turn_assistant_reply: clipHeadTail(turn.assistantReply, 300, 600),
+        turn_assistant_reply: clipHeadTail(turn.assistantReply, 1500, 1500),
         turn_effects: turn.effectsSummary,
         ...(priorOpenItems.length > 0 ? { open_items: openItemsMap } : {}),
       };
@@ -1365,10 +1415,12 @@ export class AmbientJevCoordinator {
         },
         sets_standing_constraint: {
           type: "bool",
-          instructions: "Does `turn_user_ask` set an ongoing rule or boundary meant to hold across subsequent turns?",
+          instructions:
+            "Does `turn_user_ask` introduce a NEW multi-turn rule or standing boundary meant to constrain future turns beyond this single turn?",
           criteria: {
-            true: "User states a multi-turn rule, prohibition, or mode limit (e.g., read-only, do not commit/push, scope/style rule)",
-            false: "User only gives a single-turn task or question with no multi-turn standing constraint",
+            true: "User establishes a new ongoing cross-turn rule, prohibition, or scope boundary (e.g., 'from now on do not touch X', 'never commit/push') that is not already listed in `open_items`",
+            false:
+              "User only gives task instructions for this turn (e.g., 'read every file completely', 'report only without editing this turn') or briefly reminds of an existing rule already in `open_items`",
           },
         },
       };
@@ -1376,10 +1428,10 @@ export class AmbientJevCoordinator {
       for (const [key] of openItemByKey.entries()) {
         questions[`resolve_${key}`] = {
           type: "bool",
-          instructions: `Did this turn (\`turn_user_ask\`, \`turn_assistant_reply\`, \`turn_effects\`) resolve, complete, lift, or supersede open item \`${key}\`?`,
+          instructions: `Based on \`turn_user_ask\` and \`turn_assistant_reply\`, is the remaining open/deferred work or restriction tracked by \`open_items.${key}\` now closed, completed, confirmed done, or lifted?`,
           criteria: {
-            true: `Open item \`${key}\` was addressed, completed, explicitly cancelled, or superseded by user authorization that lifts or replaces it`,
-            false: `Open item \`${key}\` remains unaddressed, deferred, or still restricting later turns`,
+            true: `This turn finished the remaining part of \`open_items.${key}\`, the user confirmed it is settled/clear/cancelled, or the user explicitly lifted/replaced the restriction in \`open_items.${key}\``,
+            false: `This turn is unrelated to \`open_items.${key}\`, only made partial progress leaving work still pending, or the standing rule in \`open_items.${key}\` still applies`,
           },
         };
       }
@@ -1547,11 +1599,22 @@ export class AmbientJevCoordinator {
     }
 
     // Check dropped user turns that are either flagged open OR untagged/invalidated (never skip untagged turns!).
+    // For graft-carried turns whose replies already moved off effectiveBranch via an earlier anchored graft,
+    // trust an unedited, cleanly-settled tag (completed/chat_or_ack with zero open kinds) so chained grafts
+    // do not keep re-auditing already-finished history.
     const candidateDropped = humanDropped.filter((d) => {
       if (activeOpenIds.has(d.entryId)) return true;
       const tag = st.turnTags.get(d.entryId);
-      if (!tag || !isTurnTagValidForIndex(tag, params.index, directEffectiveIds, true)) return true;
-      return false;
+      if (!tag) return true;
+      if (isTurnTagValidForIndex(tag, params.index, directEffectiveIds, true)) return false;
+      if (
+        !directEffectiveIds.has(d.entryId) &&
+        extractOpenKinds(tag).length === 0 &&
+        isTurnTagValidForIndex(tag, params.index)
+      ) {
+        return false;
+      }
+      return true;
     });
 
     const checkSameThread =
@@ -1662,7 +1725,7 @@ export class AmbientJevCoordinator {
       const nextUser = timelineUsers.find((u) => u.line > d.line);
       droppedMap[d.ref] = {
         user: clipText(userText, 360),
-        assistant_reply_end: replyText ? clipTail(replyText, 320) : "(no assistant reply yet)",
+        assistant_reply_end: replyText ? clipHeadTail(replyText, 400, 600) : "(no assistant reply yet)",
         ...(nextUser ? { next_user_turn: `${nextUser.ref}: ${clipText(nextUser.text, 180)}` } : {}),
       };
     }
@@ -2180,7 +2243,7 @@ export class AmbientJevCoordinator {
       const state: JsonObject = {
         ...(params.headline ? { headline: clipText(params.headline, 160) } : {}),
         ...(userAsks.length > 0 ? { user_asks: userAsks } : {}),
-        ...(lastConclusion ? { last_conclusion: clipHeadTail(lastConclusion, 140, 220) } : {}),
+        ...(lastConclusion ? { last_conclusion: clipHeadTail(lastConclusion, 800, 1000) } : {}),
         ...(errors.length > 0 ? { errors } : {}),
         ...(params.graftCarriedSummary && params.graftCarriedSummary.trim().length > 0
           ? { graft_carried_summary: clipText(params.graftCarriedSummary, 400) }
@@ -2191,11 +2254,15 @@ export class AmbientJevCoordinator {
       const questions: Record<string, ClassifierQuestion> = {
         branch_status: {
           type: "choice",
-          instructions: "What is the ending state of this departed branch?",
+          instructions:
+            "What is the ending state of THIS departed branch's own work (`user_asks` vs `last_conclusion`)? Ignore any separate next-turn task mentioned in `headline`, `graft_carried_summary`, or `graft_carried_user_refs`.",
           criteria: {
-            completed: "Task or discussion reached a clear conclusion or committed deliverable",
-            paused_unfinished: "Viable partial work or an explicitly paused thread remains open",
-            dead_end_failed: "Branch ended in unresolved errors, a disproven hypothesis, or an abandoned approach",
+            completed:
+              "The branch's own task(s) reached a clear answer, analysis, or verified deliverable in `last_conclusion` (earlier turns in `user_asks` that were already completed in their own turns do not make the branch unfinished; ignore new tasks starting on the next branch)",
+            paused_unfinished:
+              "The branch's latest task in `user_asks` is only partially done or awaiting user confirmation, OR an earlier ask in `user_asks` is explicitly still left pending/unresolved",
+            dead_end_failed:
+              "Branch ended in unresolved `errors`, a disproven hypothesis, or an abandoned approach without fulfilling its task",
           },
         },
         ...(viaGraft

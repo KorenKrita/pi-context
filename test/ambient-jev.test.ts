@@ -726,7 +726,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     }
   });
 
-  test("8. Call Site B preflight enriches dropped_user_turns with reply/next_user_turn, resolves carried-node replies on origin branch, and avoids blind multi-item fallback below 0.70", async () => {
+  test("8. Call Site B preflight enriches dropped_user_turns with reply/next_user_turn, resolves carried-node replies on origin branch, and avoids blind multi-item fallback below threshold", async () => {
     const h = createHarness({ ambientJev: { cacheDir: null } });
     const sm = createFakeSession("sess-preflight-enrich");
     sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
@@ -808,8 +808,8 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
       return res;
     };
 
-    // Case A: Multi-item aggregate OR bias (open=0.80, cov=0.25) but EVERY per-item missed_* < 0.70 (including borderline 0.69) -> MUST allow (no blind fallback)
-    missedScores = { [`missed_${u1Ref}`]: 0.42, [`missed_${u2Ref}`]: 0.69 };
+    // Case A: Multi-item aggregate OR bias (open=0.80, cov=0.25) but EVERY per-item missed_* < 0.78 (including borderline 0.77) -> MUST allow (no blind fallback)
+    missedScores = { [`missed_${u1Ref}`]: 0.42, [`missed_${u2Ref}`]: 0.77 };
     const rAllow = await runAttempt("tc-allow", a0Ref);
     expect(rAllow.isError).toBeFalsy();
 
@@ -827,8 +827,8 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     expect(dropped[u2Ref].assistant_reply_end).toContain("清单已梳理完毕");
     expect(dropped[u2Ref].next_user_turn).toContain("现在继续核查生产构建隔离");
 
-    // Case B: One item crosses MISSED_ITEM_THRESHOLD (0.76 >= 0.70) -> blocks and cites ONLY that item
-    missedScores = { [`missed_${u1Ref}`]: 0.30, [`missed_${u2Ref}`]: 0.76 };
+    // Case B: One item crosses MISSED_ITEM_THRESHOLD (0.82 >= 0.78) -> blocks and cites ONLY that item
+    missedScores = { [`missed_${u1Ref}`]: 0.30, [`missed_${u2Ref}`]: 0.82 };
     const rBlock = await runAttempt("tc-block", a0Ref);
     expect(rBlock.isError).toBe(true);
     expect(rBlock.details.code).toBe("DROPPED_OPEN_USER_THREAD");
@@ -1153,6 +1153,163 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     });
     await new Promise((r) => setTimeout(r, 40));
     expect(capturedB?.errors?.[0]).toContain("FATAL_BUILD_FAILURE");
+  });
+
+  test("12. Call Site A clears recovered tool errors & widens reply budget; Call Site B recovers chained-graft replies, trusts settled carried tags, and enforces 0.80 preflight threshold", async () => {
+    const sm = createFakeSession("sess-jev-hardening");
+    sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
+    const u0 = sm.append({ type: "message", message: { role: "user", content: "你好" } } as any);
+    const a0 = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "你好呀" }] } } as any);
+
+    // Turn 1: transient tool error recovered by subsequent non-graft tool success, with a 2,400-char reply
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "请完整实现 CSS HMR 诊断并跑通四项检查" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-err", name: "codemode", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-err", toolName: "codemode", isError: true, content: [{ type: "text", text: "EDIT_NO_MATCH" }] } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-ok", name: "codemode", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-ok", toolName: "codemode", isError: false, content: [{ type: "text", text: "all 4 checks green" }] } } as any);
+    const longMiddle = "MIDDLE_MARKER_SECTION_2 " + "detail ".repeat(220);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: `HEAD_START ${longMiddle} TAIL_END_ALL_GREEN` }],
+      },
+    } as any);
+
+    const coord = new AmbientJevCoordinator({ enabled: true, cacheDir: null });
+    let capturedTagState: any = null;
+    const makeCtx = (classifyImpl: (req: any) => any): any => ({
+      sessionManager: sm,
+      model: { contextWindow: 400_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, req: any) => ({ stopReason: "stop", answers: classifyImpl(req) }),
+      },
+    });
+
+    // Tag Turn 1 via Call Site A: recovered error must clear to 0 unresolved errors, and 2.4k reply stays unclipped
+    coord.scheduleTurnTagging({
+      smKey: sm as object,
+      sm,
+      ctx: makeCtx((req) => {
+        capturedTagState = req.state;
+        return {
+          pivots_from_prev_turn: { type: "bool", probability: 0.2 },
+          turn_outcome: { type: "choice", choice: "completed", probabilities: { completed: 0.95, partial_ongoing: 0.03, dead_end: 0.01, chat_or_ack: 0.01 } },
+          defers_future_topic: { type: "bool", probability: 0.05 },
+          leaves_unaddressed_ask: { type: "bool", probability: 0.1 },
+          sets_standing_constraint: { type: "bool", probability: 0.1 },
+        };
+      }),
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+    });
+    await coord.waitForIdle(sm as object);
+
+    expect(capturedTagState.turn_effects).toContain("0 unresolved errors");
+    expect(capturedTagState.turn_assistant_reply).toContain("MIDDLE_MARKER_SECTION_2");
+    expect(capturedTagState.turn_assistant_reply).toContain("TAIL_END_ALL_GREEN");
+
+    // Chained grafts: s1 carries u1 onto a0; then Turn 2 (u2) runs on s1, produces reply r2, and s2 re-anchors on s1 (departing r2)!
+    const idx1 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const u1Line = idx1.lineById.get(u1.id)!;
+    const s1Id = sm.branchWithSummary(a0.id, "Carried u1", {
+      kind: "acm_graft",
+      headline: "Turn 1 carried",
+      blocks: [
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: u1.id, line: u1Line } },
+        { kind: "synthesis", text: "Completed CSS HMR diagnostics." },
+      ],
+    });
+    const u2 = sm.append({ type: "message", message: { role: "user", content: "审查 8 个核心文件并修掉问题" } } as any);
+    const idx2 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const u2Line = idx2.lineById.get(u2.id)!;
+    const s2Id = sm.branchWithSummary(s1Id, "Carried u2", {
+      kind: "acm_graft",
+      headline: "Start u2",
+      blocks: [
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: u2.id, line: u2Line } },
+        { kind: "synthesis", text: "Starting 8-file audit." },
+      ],
+    });
+    sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "SETTLED_REPLY_FOR_U2_AUDIT" }] },
+    } as any);
+    // Turn 3 re-anchors onto s2 (departing SETTLED_REPLY_FOR_U2_AUDIT onto s3.fromId!)
+    const u3 = sm.append({ type: "message", message: { role: "user", content: "继续审查 SSR 单测" } } as any);
+    const idx3 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const u3Line = idx3.lineById.get(u3.id)!;
+    sm.branchWithSummary(s2Id, "Carried u3", {
+      kind: "acm_graft",
+      headline: "Start u3 after u2 completed",
+      blocks: [
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: u3.id, line: u3Line } },
+        { kind: "synthesis", text: "Completed u2 audit; starting u3." },
+      ],
+    });
+
+    // Now preflight a graft back to a0:
+    // - u1 is graft-carried and already cleanly tagged completed -> MUST be skipped from candidates!
+    // - u2 is untagged and its reply lives on s3.fromId -> MUST recover SETTLED_REPLY_FOR_U2_AUDIT (not "(no assistant reply yet)")!
+    // - Borderline 0.77 (< 0.80) MUST allow; 0.85 (>= 0.80) MUST block!
+    const idxNow = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const a0Ref = `L${idxNow.lineById.get(a0.id)!}`;
+    const u1Ref = `L${idxNow.lineById.get(u1.id)!}`;
+    const u2Ref = `L${idxNow.lineById.get(u2.id)!}`;
+    const prep = prepareGraft(idxNow, sm.getBranch(), a0Ref, "Trim to a0", [{ ref: "current_user" }, { text: "Proceeding with SSR audit." }]);
+    expect(prep.ok).toBe(true);
+    if (!prep.ok) throw new Error(prep.message);
+
+    let preflightState: any = null;
+    const resBorderline = await coord.evaluateGraftPreflight({
+      smKey: sm as object,
+      ctx: makeCtx((req) => {
+        preflightState = req.state;
+        return {
+          dropped_has_open_obligation: { type: "bool", probability: 0.77 },
+          payload_covers_dropped: { type: "bool", probability: 0.15 },
+        };
+      }),
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      index: idxNow,
+      activeBranch: sm.getBranch(),
+      prepared: prep.prepared,
+      targetKind: "ancestor",
+      forceRoot: false,
+      pastRedline: false,
+      eligibleAnchors: [],
+      disableTelemetry: false,
+    });
+    expect(resBorderline.allowed).toBe(true);
+    expect(preflightState.dropped_user_turns[u1Ref]).toBeUndefined();
+    expect(preflightState.dropped_user_turns[u2Ref]?.assistant_reply_end).toContain("SETTLED_REPLY_FOR_U2_AUDIT");
+
+    const resHardBlock = await coord.evaluateGraftPreflight({
+      smKey: sm as object,
+      ctx: makeCtx(() => ({
+        dropped_has_open_obligation: { type: "bool", probability: 0.85 },
+        payload_covers_dropped: { type: "bool", probability: 0.15 },
+      })),
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      index: idxNow,
+      activeBranch: sm.getBranch(),
+      prepared: prep.prepared,
+      targetKind: "ancestor",
+      forceRoot: false,
+      pastRedline: false,
+      eligibleAnchors: [],
+      disableTelemetry: false,
+    });
+    expect(resHardBlock.allowed).toBe(false);
+    expect(resHardBlock.code).toBe("DROPPED_OPEN_USER_THREAD");
+
+    expect(u0.id).toBeTruthy();
   });
 
 });
