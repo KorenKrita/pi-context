@@ -4,6 +4,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   buildSessionIndex,
   cleanText,
+  collectCarriedUserIdsInGraft,
   createBranchIndexView,
   entryRole,
   estimateContentBlocksTokens,
@@ -326,38 +327,7 @@ export function resolveCarriedUserRef(index: SessionIndex, graftEntry: SessionEn
 }
 
 /** Collects all distinct non-hidden verbatim user entry IDs carried by a graft (recursing into nested grafts). */
-export function collectCarriedUserIdsInGraft(
-  index: SessionIndex,
-  graftEntry: SessionEntry,
-  out: Set<string>,
-  visited = new Set<string>(),
-): void {
-  if (visited.has(graftEntry.id) || index.hiddenIds.has(graftEntry.id)) return;
-  visited.add(graftEntry.id);
-  if (graftEntry.type !== "branch_summary") return;
-  const details = (graftEntry as { details?: unknown }).details as Partial<AcmGraftDetails> | undefined;
-  if (!details || details.kind !== "acm_graft" || !Array.isArray(details.blocks)) return;
-
-  const inspectRef = (ref: DurableRef) => {
-    if (!resolveDurableRefLine(ref, index)) return;
-    const target = index.byId.get(ref.entryId);
-    if (!target) return;
-    if (target.type === "message" && target.message.role === "user") {
-      out.add(target.id);
-    } else if (target.type === "branch_summary") {
-      collectCarriedUserIdsInGraft(index, target, out, visited);
-    }
-  };
-
-  for (const block of details.blocks) {
-    if (!block || typeof block !== "object") continue;
-    if (block.kind === "verbatim" && block.ref) {
-      inspectRef(block.ref);
-    } else if (block.kind === "verbatim_range" && Array.isArray(block.refs)) {
-      for (const r of block.refs) inspectRef(r);
-    }
-  }
-}
+export { collectCarriedUserIdsInGraft };
 
 function findLatestVisibleUserEntry(
   index: SessionIndex,
@@ -413,29 +383,32 @@ export function collectDroppedUserEntries(
 ): Array<{ entry: SessionEntry; entryId: string; line: number; ref: string }> {
   const effectiveActive = sliceEffectiveBranch(activeBranch);
 
-  // Build set of user entry IDs that remain visible via target ancestry (direct or carried in surviving grafts).
+  // Build set of user entry IDs that remain visible under the target branch's actual projection
+  // (direct ancestry, surviving grafts, and new verbatim blocks resolved against targetIndex).
+  const targetRawPath = targetId ? getPathToEntry(index.byId, targetId) : [];
+  const targetIndex = createBranchIndexView(index, targetRawPath);
   const retainedUserIds = new Set<string>();
-  if (targetId) {
-    const targetPath = sliceEffectiveBranch(getPathToEntry(index.byId, targetId));
+  if (targetRawPath.length > 0) {
+    const targetPath = sliceEffectiveBranch(targetRawPath);
     for (const e of targetPath) {
-      if (index.hiddenIds.has(e.id)) continue;
+      if (targetIndex.hiddenIds.has(e.id)) continue;
       if (e.type === "message" && e.message.role === "user") {
         retainedUserIds.add(e.id);
       } else if (e.type === "branch_summary") {
-        collectCarriedUserIdsInGraft(index, e, retainedUserIds);
+        collectCarriedUserIdsInGraft(targetIndex, e, retainedUserIds);
       }
     }
   }
 
-  // Add user entry IDs carried verbatim by the new graft's blocks.
+  // Add user entry IDs carried verbatim by the new graft's blocks under targetIndex visibility.
   const inspectRef = (ref: DurableRef) => {
-    if (!resolveDurableRefLine(ref, index)) return;
-    const target = index.byId.get(ref.entryId);
-    if (!target || index.hiddenIds.has(target.id)) return;
+    if (!resolveDurableRefLine(ref, targetIndex)) return;
+    const target = targetIndex.byId.get(ref.entryId);
+    if (!target || targetIndex.hiddenIds.has(target.id)) return;
     if (target.type === "message" && target.message.role === "user") {
       retainedUserIds.add(target.id);
     } else if (target.type === "branch_summary") {
-      collectCarriedUserIdsInGraft(index, target, retainedUserIds);
+      collectCarriedUserIdsInGraft(targetIndex, target, retainedUserIds);
     }
   };
   for (const block of blocks) {

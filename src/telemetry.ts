@@ -2,6 +2,8 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   buildSessionIndex,
   cleanText,
+  collectCarriedUserIdsInGraft,
+  createBranchIndexView,
   entryRole,
   estimateEntryTokens,
   estimateTextTokens,
@@ -230,6 +232,7 @@ export interface SafeAnchorRecommendation {
   line: number;
   targetTokens: number;
   shedTokens: number;
+  prefixCached: boolean;
   reason: string;
   preview: string;
   dropsOpenRefs: string[];
@@ -293,6 +296,7 @@ interface BranchSegment {
   preview: string;
   replyPreview: string;
   turnCount: number;
+  userLines: number[];
   isUserTurn: boolean;
   isBoundary: boolean;
 }
@@ -517,6 +521,7 @@ function compactSegments(
     a.writes += b.writes;
     a.commits += b.commits;
     a.turnCount += b.turnCount;
+    a.userLines = [...a.userLines, ...b.userLines];
     a.replyPreview = "";
     a.preview = `${a.basePreview.slice(0, 26)} (+${a.turnCount - 1} turns)`;
     head.splice(bestIdx + 1, 1);
@@ -683,8 +688,12 @@ function formatSegmentLine(seg: ScaledSegment): string {
   if (seg.commits > 0) bits.push(`${seg.commits} commit`);
   const range = seg.startLine === seg.endLine ? `L${seg.startLine}` : `L${seg.startLine}..L${seg.endLine}`;
   const reply = !seg.isBoundary && seg.turnCount === 1 && seg.replyPreview ? ` -> "${seg.replyPreview}"` : "";
+  const foldedUsers =
+    seg.turnCount > 1 && seg.userLines.length > 0
+      ? ` [user: ${seg.userLines.map((l) => `L${l}`).join(", ")}]`
+      : "";
   const label = seg.preview ? `  "${seg.preview}"${reply}` : "";
-  return `  ${range}  ${fmtK(seg.scaledTokens)} (${bits.join(" · ")})${label}`;
+  return `  ${range}  ${fmtK(seg.scaledTokens)} (${bits.join(" · ")})${label}${foldedUsers}`;
 }
 
 interface EffectiveSystemState {
@@ -947,6 +956,7 @@ function collectBranchMetrics(
         preview,
         replyPreview: "",
         turnCount: 1,
+        userLines: role === "user" ? [line] : [],
         isUserTurn: role === "user",
         isBoundary: isBoundaryEntry,
       };
@@ -1215,33 +1225,88 @@ function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[
   ];
 }
 
-function estimateTargetTokensAtEntry(
+function evaluateTargetAnchorProjection(
   m: BranchMetrics,
   targetEntryId: string,
   cumTokensByEndEntryId: ReadonlyMap<string, number>,
-): number {
-  const segTok = cumTokensByEndEntryId.get(targetEntryId);
-  if (segTok !== undefined) return segTok;
-  const targetPath = new Set(getPathToEntry(m.index.byId, targetEntryId).map((e) => e.id));
-  let rawSum = 0;
-  for (const item of m.visibleItems) {
-    if (targetPath.has(item.id)) rawSum += item.tok;
+): { targetTokens: number; prefixCached: boolean; retainedUserIds: Set<string> } {
+  const targetRawPath = getPathToEntry(m.index.byId, targetEntryId);
+  const targetIndex = createBranchIndexView(m.index, targetRawPath);
+  const targetEffective = sliceEffectiveBranch(targetRawPath);
+
+  const targetVisibleEntries: SessionEntry[] = [];
+  const retainedUserIds = new Set<string>();
+  for (const e of targetEffective) {
+    if (targetIndex.hiddenIds.has(e.id)) continue;
+    if (e.type === "message" && e.message.role === "user") {
+      retainedUserIds.add(e.id);
+    } else if (e.type === "branch_summary") {
+      collectCarriedUserIdsInGraft(targetIndex, e, retainedUserIds);
+    }
+    if (!isContentBearingEntry(e) || isExcludedBashExecution(e)) continue;
+    targetVisibleEntries.push(e);
   }
-  return Math.max(m.overheadTokens, m.overheadTokens + Math.round(rawSum * m.liveScale));
+
+  let prefixCached = m.visibleItems.length >= targetVisibleEntries.length;
+  if (prefixCached) {
+    for (let i = 0; i < targetVisibleEntries.length; i++) {
+      const e = targetVisibleEntries[i]!;
+      if (m.visibleItems[i]!.id !== e.id) {
+        prefixCached = false;
+        break;
+      }
+      if (targetIndex.replacements.get(e.id) !== m.index.replacements.get(e.id)) {
+        prefixCached = false;
+        break;
+      }
+      if (e.type === "branch_summary" && estimateEntryTokens(e, targetIndex) !== m.visibleItems[i]!.tok) {
+        prefixCached = false;
+        break;
+      }
+    }
+  }
+
+  if (prefixCached) {
+    const segTok = cumTokensByEndEntryId.get(targetEntryId);
+    if (segTok !== undefined) {
+      return { targetTokens: segTok, prefixCached: true, retainedUserIds };
+    }
+    let rawSum = 0;
+    for (let i = 0; i < targetVisibleEntries.length; i++) {
+      rawSum += m.visibleItems[i]!.tok;
+    }
+    return {
+      targetTokens: Math.max(m.overheadTokens, m.overheadTokens + Math.round(rawSum * m.liveScale)),
+      prefixCached: true,
+      retainedUserIds,
+    };
+  }
+
+  let targetRawTokens = 0;
+  for (const e of targetVisibleEntries) {
+    targetRawTokens += estimateEntryTokens(e, targetIndex);
+  }
+  return {
+    targetTokens: Math.max(m.overheadTokens, m.overheadTokens + Math.round(targetRawTokens * m.liveScale)),
+    prefixCached: false,
+    retainedUserIds,
+  };
 }
 
-function computeDroppedOpenRefsForTarget(
-  m: BranchMetrics,
-  targetEntryId: string,
+function computeDroppedOpenRefsFromRetained(
+  retainedUserIds: ReadonlySet<string>,
   openItems: readonly OpenLedgerItem[],
   excludeEntryId?: string,
 ): string[] {
   if (openItems.length === 0) return [];
-  const pathIds = new Set(getPathToEntry(m.index.byId, targetEntryId).map((e) => e.id));
   const dropped: string[] = [];
+  const seenRefs = new Set<string>();
   for (const item of openItems) {
     if (excludeEntryId && item.entryId === excludeEntryId) continue;
-    if (!pathIds.has(item.entryId)) dropped.push(item.ref);
+    if (!retainedUserIds.has(item.entryId) && !seenRefs.has(item.ref)) {
+      seenRefs.add(item.ref);
+      dropped.push(item.ref);
+    }
   }
   return dropped;
 }
@@ -1285,10 +1350,11 @@ function selectSafeAnchorsFromMetrics(
   // Slot 1: before_current_turn (keeps prior lineage, sheds trailing work)
   const bct = resolveBeforeCurrentTurnTarget(m.index, branch);
   if (bct.targetId && bct.targetDisplay !== "root" && isSafeGraftTarget(m.index.byId, bct.targetId).safe) {
-    const targetTokens = estimateTargetTokensAtEntry(m, bct.targetId, cumTokensByEndEntryId);
+    const proj = evaluateTargetAnchorProjection(m, bct.targetId, cumTokensByEndEntryId);
+    const targetTokens = proj.targetTokens;
     const shedTokens = Math.max(0, m.totalTokens - targetTokens);
     const midTurnHeavy = isMidTurn && (lastSeg.scaledTokens >= 25_000 || m.currentTurnSteps.length >= 6);
-    if (targetTokens <= maxTargetTokens && (shedTokens >= minShedTokens || midTurnHeavy)) {
+    if (targetTokens <= maxTargetTokens && (shedTokens >= minShedTokens || (midTurnHeavy && targetTokens < m.totalTokens))) {
       const targetLine = m.index.lineById.get(bct.targetId) ?? 0;
       const targetEntry = m.index.byId.get(bct.targetId);
       const isSummary = targetEntry?.type === "branch_summary";
@@ -1301,9 +1367,10 @@ function selectSafeAnchorsFromMetrics(
         line: targetLine,
         targetTokens,
         shedTokens,
+        prefixCached: proj.prefixCached,
         reason: isSummary ? "before_current_turn (keeps prior summary)" : "before_current_turn (keeps prior turns)",
         preview: segForBct?.preview ?? "",
-        dropsOpenRefs: computeDroppedOpenRefsForTarget(m, bct.targetId, openItems, currentTurnBaseId),
+        dropsOpenRefs: computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId),
         score: 100,
       });
       usedEntryIds.add(bct.targetId);
@@ -1319,10 +1386,11 @@ function selectSafeAnchorsFromMetrics(
     const entryId = seg.endEntryId;
     if (usedEntryIds.has(entryId)) continue;
     if (!isSafeGraftTarget(m.index.byId, entryId).safe) continue;
-    const targetTokens = cumTokens[i]!;
+    const proj = evaluateTargetAnchorProjection(m, entryId, cumTokensByEndEntryId);
+    const targetTokens = proj.targetTokens;
     const shedTokens = Math.max(0, m.totalTokens - targetTokens);
     if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
-    const dropsOpenRefs = computeDroppedOpenRefsForTarget(m, entryId, openItems, currentTurnBaseId);
+    const dropsOpenRefs = computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId);
     if (dropsOpenRefs.length > 0) continue;
 
     const segTag = turnTags?.get(seg.baseEntryId);
@@ -1349,6 +1417,7 @@ function selectSafeAnchorsFromMetrics(
       line: seg.endLine,
       targetTokens,
       shedTokens,
+      prefixCached: proj.prefixCached,
       reason,
       preview: seg.preview,
       dropsOpenRefs,
@@ -1377,11 +1446,12 @@ function selectSafeAnchorsFromMetrics(
     if (!entry || entry.type !== "branch_summary") continue;
     if (usedEntryIds.has(seg.endEntryId)) continue;
     if (!isSafeGraftTarget(m.index.byId, seg.endEntryId).safe) continue;
-    const targetTokens = cumTokens[i]!;
+    const proj = evaluateTargetAnchorProjection(m, seg.endEntryId, cumTokensByEndEntryId);
+    const targetTokens = proj.targetTokens;
     const shedTokens = Math.max(0, m.totalTokens - targetTokens);
     if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
     if (slot2 && shedTokens < slot2.shedTokens + 40_000) continue;
-    const dropsOpenRefs = computeDroppedOpenRefsForTarget(m, seg.endEntryId, openItems, currentTurnBaseId);
+    const dropsOpenRefs = computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId);
     anchors.push({
       slot: "milestone_summary",
       ref: formatLine(seg.endLine),
@@ -1389,6 +1459,7 @@ function selectSafeAnchorsFromMetrics(
       line: seg.endLine,
       targetTokens,
       shedTokens,
+      prefixCached: proj.prefixCached,
       reason: "prior summary milestone",
       preview: seg.preview,
       dropsOpenRefs,
@@ -1438,7 +1509,7 @@ function formatOpenItemsLines(openItems?: readonly OpenLedgerItem[]): string[] {
   if (!openItems || openItems.length === 0) return [];
   return [
     `open/deferred:`,
-    ...openItems.slice(0, 6).map((item) => `  ${item.ref} [${item.kind}] "${previewText(item.preview, 72)}"`),
+    ...openItems.slice(-6).map((item) => `  ${item.ref} [${item.kind}] "${previewText(item.preview, 72)}"`),
   ];
 }
 
@@ -1449,11 +1520,13 @@ function formatSafeAnchorsLines(
   pastRedline: boolean,
 ): string[] {
   if (anchors.length === 0) return [];
-  const lines: string[] = [`safe anchors (prefix KV-cached):`];
+  const header = anchors.every((a) => a.prefixCached) ? `safe anchors (prefix KV-cached):` : `safe anchors:`;
+  const lines: string[] = [header];
   for (const a of anchors) {
+    const cacheTag = a.prefixCached ? "cached" : "prefix changed";
     const warn = a.dropsOpenRefs.length > 0 ? ` · drops open ${a.dropsOpenRefs.join(", ")}` : "";
     lines.push(
-      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (sheds ~${fmtK(a.shedTokens)} · cached${warn})`,
+      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (sheds ~${fmtK(a.shedTokens)} · ${cacheTag}${warn})`,
     );
   }
   const rootShed = Math.max(0, totalTokens - overheadTokens);

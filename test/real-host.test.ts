@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -12,11 +12,11 @@ import {
   SettingsManager,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { createAcmExtension } from "../src/index.js";
+import { buildSessionIndex, createAcmExtension } from "../src/index.js";
 import type { AcmMetricRecord } from "../src/metrics.js";
 
 type ScriptedReply =
-  | { text: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }
+  | { text: string; delayMs?: number; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }
   | {
       tool: string;
       id?: string;
@@ -24,18 +24,37 @@ type ScriptedReply =
       usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
     };
 
-async function startLoopbackLlm(queue: ScriptedReply[]): Promise<{
+type SystemOneHandler = (body: Record<string, unknown>) => Record<string, unknown> | { status: number; body: unknown };
+
+async function startLoopbackLlm(
+  queue: ScriptedReply[],
+  onSystemOne?: SystemOneHandler,
+): Promise<{
   endpoint: string;
   requests: Array<Record<string, unknown>>;
+  systemOneRequests: Array<Record<string, unknown>>;
   close: () => Promise<void>;
 }> {
   const requests: Array<Record<string, unknown>> = [];
+  const systemOneRequests: Array<Record<string, unknown>> = [];
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
       if (req.url === "/systemone") {
+        systemOneRequests.push(body);
+        if (onSystemOne) {
+          const custom = onSystemOne(body);
+          if ("status" in custom && typeof custom.status === "number") {
+            res.writeHead(custom.status, { "content-type": "application/json" });
+            res.end(JSON.stringify(custom.body));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ answers: custom }));
+          return;
+        }
         const questions = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
         const answers: Record<string, unknown> = {};
         for (const [k, q] of Object.entries(questions)) {
@@ -63,34 +82,43 @@ async function startLoopbackLlm(queue: ScriptedReply[]): Promise<{
         res.end("unexpected request");
         return;
       }
-      const delta =
-        "text" in next
-          ? { role: "assistant", content: next.text }
-          : {
-              role: "assistant",
-              tool_calls: [
-                {
-                  index: 0,
-                  id: next.id ?? "call_1",
-                  type: "function",
-                  function: { name: next.tool, arguments: JSON.stringify(next.args ?? {}) },
-                },
-              ],
-            };
-      const finish = "text" in next ? "stop" : "tool_calls";
-      const pkt = (d: Record<string, unknown>, fr: string | null, usage?: Record<string, number>) =>
-        `data: ${JSON.stringify({
-          id: "chatcmpl-real-host",
-          model: body.model,
-          object: "chat.completion.chunk",
-          created: 1,
-          choices: [{ index: 0, delta: d, finish_reason: fr }],
-          ...(usage ? { usage } : {}),
-        })}\n\n`;
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(pkt(delta, null));
-      res.write(pkt({}, finish, next.usage));
-      res.end("data: [DONE]\n\n");
+      const sendReply = () => {
+        if (res.writableEnded || req.destroyed) return;
+        const delta =
+          "text" in next
+            ? { role: "assistant", content: next.text }
+            : {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: next.id ?? "call_1",
+                    type: "function",
+                    function: { name: next.tool, arguments: JSON.stringify(next.args ?? {}) },
+                  },
+                ],
+              };
+        const finish = "text" in next ? "stop" : "tool_calls";
+        const pkt = (d: Record<string, unknown>, fr: string | null, usage?: Record<string, number>) =>
+          `data: ${JSON.stringify({
+            id: "chatcmpl-real-host",
+            model: body.model,
+            object: "chat.completion.chunk",
+            created: 1,
+            choices: [{ index: 0, delta: d, finish_reason: fr }],
+            ...(usage ? { usage } : {}),
+          })}\n\n`;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(pkt(delta, null));
+        res.write(pkt({}, finish, next.usage));
+        res.end("data: [DONE]\n\n");
+      };
+      if ("delayMs" in next && next.delayMs && next.delayMs > 0) {
+        const timer = setTimeout(sendReply, next.delayMs);
+        req.on("close", () => clearTimeout(timer));
+      } else {
+        sendReply();
+      }
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
@@ -99,6 +127,7 @@ async function startLoopbackLlm(queue: ScriptedReply[]): Promise<{
   return {
     endpoint: `http://127.0.0.1:${addr.port}/v1`,
     requests,
+    systemOneRequests,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -111,6 +140,11 @@ interface HostHarnessOptions {
     provider?: string;
     model?: string;
   };
+  ambientJev?: {
+    enabled?: boolean;
+    cacheDir?: string | null;
+  };
+  onSystemOne?: SystemOneHandler;
   sessionManager?: SessionManager;
   allowWarnings?: boolean;
 }
@@ -120,6 +154,7 @@ async function createRealPiHost(opts: HostHarnessOptions) {
   const cwd = join(root, "work");
   const agentDir = join(root, "agent");
   const sessionsDir = join(root, "sessions");
+  const ambientDir = join(root, "ambient");
   writeFileSync(join(root, ".keep"), "");
   const fs = await import("node:fs");
   fs.mkdirSync(cwd, { recursive: true });
@@ -127,7 +162,7 @@ async function createRealPiHost(opts: HostHarnessOptions) {
   fs.mkdirSync(sessionsDir, { recursive: true });
   writeFileSync(join(cwd, "note.txt"), "Real Pi host integration note.\n");
 
-  const llm = await startLoopbackLlm(opts.queue);
+  const llm = await startLoopbackLlm(opts.queue, opts.onSystemOne);
   writeFileSync(
     join(agentDir, "models.json"),
     JSON.stringify({
@@ -152,7 +187,7 @@ async function createRealPiHost(opts: HostHarnessOptions) {
     refreshOnCreate: false,
   });
   modelRuntime.setRuntimeApiKey("lab", "loopback");
-  if (opts.archiveHints?.enabled) {
+  if (opts.archiveHints?.enabled || opts.ambientJev?.enabled) {
     modelRuntime.registerProvider("typesafe", {
       baseUrl: llm.endpoint.replace(/\/v1$/, ""),
       apiKey: "loopback-fixture",
@@ -172,6 +207,12 @@ async function createRealPiHost(opts: HostHarnessOptions) {
 
   const acmFactory = createAcmExtension({
     archiveHints: opts.archiveHints ?? { enabled: false },
+    ambientJev: opts.ambientJev
+      ? {
+          ...opts.ambientJev,
+          cacheDir: opts.ambientJev.cacheDir === undefined ? ambientDir : opts.ambientJev.cacheDir,
+        }
+      : { enabled: false, cacheDir: null },
     metrics: { enabled: true, sink: (r) => metrics.push(r) },
   });
 
@@ -508,6 +549,356 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.session.prompt("Resume cache key selection from notes.");
       const r2Delivery = host.metrics.slice(beforeR2).find((m) => m.event === "archive_hints_delivery");
       expect(r2Delivery?.status).toBe("delivered");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("A1/INC1/INC2 (real host): folded view preserves interior user L<n>, summary-carried open asks are recognized, and post-anchor context_edit updates target projection & cache label", async () => {
+    const waitForMetric = async (pred: () => boolean, ms = 1500) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    const extractView = (req: Record<string, unknown>): string => {
+      const msgs = (req.messages ?? []) as Array<{ content?: unknown }>;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const c = msgs[i]?.content;
+        const txt =
+          typeof c === "string"
+            ? c
+            : Array.isArray(c)
+              ? c.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("\n")
+              : "";
+        const m = txt.match(/<acm_view>[\s\S]*?<\/acm_view>/);
+        if (m) return m[0];
+      }
+      return "";
+    };
+
+    const bigLog = "CACHE_TRACE_ROW_PAYLOAD_".repeat(1600);
+    const bulkToolFactory: ExtensionFactory = (pi) => {
+      pi.registerTool({
+        name: "read_trace",
+        label: "Read Trace",
+        description: "Return large deterministic trace log",
+        parameters: Type.Object({ tag: Type.String() }),
+        async execute(_id, params: { tag: string }) {
+          const payload = params.tag === "POST" ? bigLog.repeat(5) : bigLog;
+          return { content: [{ type: "text", text: `${params.tag}:${payload}` }], details: {} };
+        },
+      });
+    };
+
+    const queue: ScriptedReply[] = [
+      // Turn 1: big tool read + reply (deferred obligation)
+      { tool: "read_trace", id: "rt-1", args: { tag: "T1" }, usage: { prompt_tokens: 4_000, completion_tokens: 40, total_tokens: 4_040 } },
+      { text: "Logged turn 1.", usage: { prompt_tokens: 18_000, completion_tokens: 40, total_tokens: 18_040 } },
+      // Turn 2: graft to root carrying u1 verbatim into a milestone summary
+      { tool: "acm_graft", id: "g-m1", args: { to: "root", headline: "Milestone", payload: [{ ref: "L5" }, { text: "Milestone carrying deferred item." }], forceRoot: true } },
+      { text: "Milestone committed." },
+      // Turns 3..9: 7 follow-up turns with tool reads so earlier turns fold in expanded <acm_view>
+      ...Array.from({ length: 7 }, (_, i) => [
+        { tool: "read_trace", id: `rt-f-${i}`, args: { tag: `F${i}` }, usage: { prompt_tokens: 10_000 + i * 7_000, completion_tokens: 30, total_tokens: 10_030 + i * 7_000 } } as ScriptedReply,
+        { text: `Done ${i}.`, usage: { prompt_tokens: 17_000 + i * 7_000, completion_tokens: 30, total_tokens: 17_030 + i * 7_000 } } as ScriptedReply,
+      ]).flat(),
+      // Turn 10: triggers folded <acm_view>
+      { text: "Observed folded view." },
+      // After navigating back to Turn 1's reply (before milestone): run a follow-up + edit T1 toolResult
+      { tool: "read_trace", id: "rt-post", args: { tag: "POST" }, usage: { prompt_tokens: 18_000, completion_tokens: 30, total_tokens: 18_030 } },
+      { text: "Post trace done.", usage: { prompt_tokens: 55_000, completion_tokens: 30, total_tokens: 55_030 } },
+      // Turn after context_edit shortening T1 toolResult
+      { text: "Observed edited view." },
+    ];
+
+    const host = await createRealPiHost({
+      queue,
+      extraFactories: [bulkToolFactory],
+      ambientJev: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const out: Record<string, unknown> = {};
+        for (const [k, q] of Object.entries(qs)) {
+          if (q.type === "noul") {
+            out[k] = { type: "noul", noul: k === "defers_future_topic" && String((body.state as any)?.turn_user_ask ?? "").includes("Defer rollback") ? 0.96 : 0.05 };
+          } else if (q.type === "choice") {
+            const ks = Object.keys(q.criteria ?? {});
+            const chosen = ks.includes("completed") ? "completed" : ks[0]!;
+            out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.95 : 0.02])), confidence: 0.95 };
+          }
+        }
+        return out;
+      },
+    });
+
+    try {
+      await host.session.prompt("Defer rollback checklist until handoff.");
+      await waitForMetric(() => host.metrics.some((m) => m.event === "ambient_jev_eval" && m.trigger === "turn_tag" && m.outcome === "tagged"));
+      const t1Leaf = host.sm.getLeafId()!;
+      const t1Branch = host.sm.getBranch();
+      const u1Entry = t1Branch.find((e) => e.type === "message" && e.message.role === "user")!;
+      const t1ToolResult = t1Branch.find((e) => e.type === "message" && e.message.role === "toolResult")!;
+      const idx1 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), t1Branch);
+      const u1Ref = `L${idx1.lineById.get(u1Entry.id)!}`;
+      // Fix graft ref in queued reply to exact u1Ref
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ ref: u1Ref }, { text: "Milestone carrying deferred item." }];
+
+      await host.session.prompt("Create milestone summary.");
+      const milestoneEntry = host.sm.getBranch().find((e) => e.type === "branch_summary")!;
+      const idxM = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      const milestoneRef = `L${idxM.lineById.get(milestoneEntry.id)!}`;
+
+      const interiorRefs: string[] = [];
+      for (let i = 0; i < 7; i++) {
+        await host.session.prompt(`Follow-up batch ${i}`);
+        const lastUser = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+        const idxNow = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+        interiorRefs.push(`L${idxNow.lineById.get(lastUser.id)!}`);
+      }
+
+      const reqBeforeFold = host.llm.requests.length;
+      await host.session.prompt("Inspect folded view and anchors.");
+      const foldView = extractView(host.llm.requests[reqBeforeFold]!);
+      // A1: every folded interior user message L<n> is listed individually
+      for (const ref of interiorRefs) {
+        expect(foldView).toContain(ref);
+      }
+      // INC1: milestone summary carries u1 verbatim -> must not flag "drops open u1Ref"
+      expect(foldView).toContain(milestoneRef);
+      expect(foldView).not.toContain(`drops open ${u1Ref}`);
+
+      // INC2: navigate back to Turn 1's reply, run another big read, then shorten T1 toolResult via real appendContextEdit
+      await host.session.navigateTree(t1Leaf, { summarize: false });
+      await host.session.prompt("Run post-anchor trace.");
+      host.sm.appendContextEdit(t1ToolResult.id, { content: [{ type: "text", text: "SHORT_EDITED_TRACE" }] });
+      const reqBeforeEditView = host.llm.requests.length;
+      await host.session.prompt("Pick anchor after edit.");
+      const editView = extractView(host.llm.requests[reqBeforeEditView]!);
+      expect(editView).toContain("prefix changed");
+      expect(editView).not.toContain("safe anchors (prefix KV-cached):");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("A4/A5/A6/INC4/INC7 (real host): real stopReason=stop & sidecar, per-kind obligation resolution, mixed-sample anchor recommendation, live host redline bypass, and target-hidden user entry", async () => {
+    const waitForMetric = async (pred: () => boolean, ms = 1500) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const bigLog = "HOST_USAGE_READ_BLOCK_".repeat(1200);
+    const bulkToolFactory: ExtensionFactory = (pi) => {
+      pi.registerTool({
+        name: "read_bulk",
+        label: "Read Bulk",
+        description: "Return large block",
+        parameters: Type.Object({ tag: Type.String() }),
+        async execute(_id, params: { tag: string }) {
+          return { content: [{ type: "text", text: `${params.tag}:${bigLog}` }], details: {} };
+        },
+      });
+    };
+
+    const queue: ScriptedReply[] = [
+      // Turn 1: sets BOTH deferred topic AND standing read-only constraint
+      { tool: "read_bulk", id: "b1", args: { tag: "B1" }, usage: { prompt_tokens: 6_000, completion_tokens: 40, total_tokens: 6_040 } },
+      { text: "Noted both deferred checklist and read-only rule.", usage: { prompt_tokens: 20_000, completion_tokens: 40, total_tokens: 20_040 } },
+      // Turn 2: resolves ONLY the deferred checklist, leaving read-only constraint active
+      { text: "Checklist completed; read-only rule still stands.", usage: { prompt_tokens: 25_000, completion_tokens: 40, total_tokens: 25_040 } },
+      // Turn 3 (A4 + INC7): benign user turn + large read + graft omitting read-only constraint -> must be blocked, listing only u1 and recommending Turn 2 anchor
+      { tool: "read_bulk", id: "b2", args: { tag: "B2" }, usage: { prompt_tokens: 28_000, completion_tokens: 40, total_tokens: 28_040 } },
+      { tool: "acm_graft", id: "g-drop", args: { to: "root", headline: "Done checklist", payload: "Checklist is done.", forceRoot: true }, usage: { prompt_tokens: 55_000, completion_tokens: 40, total_tokens: 55_040 } },
+      { text: "Graft was blocked as expected.", usage: { prompt_tokens: 56_000, completion_tokens: 40, total_tokens: 56_040 } },
+      // Turn 4 (A5): host usage crosses 84% redline -> graft must bypass preflight with 0 classifier calls and commit
+      { tool: "acm_graft", id: "g-red", args: { to: "root", headline: "Redline emergency", payload: "Emergency handoff." }, usage: { prompt_tokens: 88_000, completion_tokens: 40, total_tokens: 88_040 } },
+      { text: "Redline graft committed.", usage: { prompt_tokens: 5_000, completion_tokens: 40, total_tokens: 5_040 } },
+      // Turn 5 (INC4): after navigating back before redline and creating a target branch hiding u1, graft to that edited target carrying { ref: u1 } -> still blocked!
+      { tool: "acm_graft", id: "g-inc4", args: { to: "PLACEHOLDER", headline: "To edited target", payload: [{ ref: "PLACEHOLDER" }, { text: "Switch branch." }] }, usage: { prompt_tokens: 56_000, completion_tokens: 40, total_tokens: 56_040 } },
+      { text: "Blocked edited-target graft." },
+    ];
+
+    let u1Ref = "";
+    const host = await createRealPiHost({
+      queue,
+      extraFactories: [bulkToolFactory],
+      ambientJev: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const st = (body.state ?? {}) as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const [k, q] of Object.entries(qs)) {
+          if (q.type === "choice") {
+            const ks = Object.keys(q.criteria ?? {});
+            const chosen = ks.includes("completed") ? "completed" : ks[0]!;
+            out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.94 : 0.03])), confidence: 0.94 };
+          } else if (q.type === "noul") {
+            let p = 0.05;
+            if (k === "defers_future_topic" && String(st.turn_user_ask ?? "").includes("Defer checklist")) p = 0.96;
+            if (k === "sets_standing_constraint" && String(st.turn_user_ask ?? "").includes("read-only")) p = 0.95;
+            if (k.startsWith("resolve_") && k.endsWith("_deferred")) p = 0.92;
+            if (k.startsWith("resolve_") && k.endsWith("_constraint")) p = 0.08;
+            if (k === "dropped_has_open_obligation") p = 0.95;
+            if (k === "payload_covers_dropped") p = 0.05;
+            if (k === `missed_${u1Ref}`) p = 0.96;
+            out[k] = { type: "noul", noul: p };
+          }
+        }
+        return out;
+      },
+    });
+
+    try {
+      await host.session.prompt("Defer checklist to handoff. Standing rule: stay read-only until approved.");
+      await waitForMetric(() => host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length >= 1);
+      const u1Entry = host.sm.getBranch().find((e) => e.type === "message" && e.message.role === "user")!;
+      u1Ref = `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch()).lineById.get(u1Entry.id)!}`;
+
+      await host.session.prompt("Finish the checklist now.");
+      await waitForMetric(() => host.metrics.filter((m) => m.event === "ambient_jev_eval" && m.outcome === "tagged").length >= 2);
+      const t2Leaf = host.sm.getLeafId()!;
+      const t2Ref = `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch()).lineById.get(t2Leaf)!}`;
+
+      // A6: persisted sidecar JSON written via real stopReason="stop"
+      await new Promise((r) => setTimeout(r, 320));
+      const sidecarFile = join(host.root, "ambient", `${host.sm.getSessionId()}.json`);
+      expect(existsSync(sidecarFile)).toBe(true);
+      const sidecar = JSON.parse(readFileSync(sidecarFile, "utf8")) as { turnTags: Array<{ resolvedItemKeys?: string[] }> };
+      expect(sidecar.turnTags.some((t) => (t.resolvedItemKeys ?? []).includes(`${u1Entry.id}:deferred`))).toBe(true);
+
+      // A4 + INC7: Turn 3 omits standing constraint -> blocked, reports ONLY u1Ref (not Turn 3), and recommends t2Ref
+      const beforeT3 = host.metrics.length;
+      await host.session.prompt("Proceed with cache review.");
+      const t3Leaf = host.sm.getLeafId()!;
+      const preT3 = host.metrics.slice(beforeT3).find((m) => m.event === "graft_preflight");
+      expect(preT3?.outcome).toBe("blocked_dropped_open");
+      expect(preT3?.candidateDroppedRefs).toEqual([u1Ref]);
+      expect(preT3?.recommendedAnchorRef).toBe(t2Ref);
+
+      // A5: live host usage >= 84% bypasses preflight with 0 classifier calls and commits
+      const sysOneBeforeRed = host.llm.systemOneRequests.length;
+      const beforeT4 = host.metrics.length;
+      await host.session.prompt("Urgent redline graft.");
+      const preT4 = host.metrics.slice(beforeT4).find((m) => m.event === "graft_preflight");
+      expect(preT4?.outcome).toBe("bypassed_redline");
+      // Only Call Site C (departed-branch) may run after commit; preflight itself made 0 calls
+      const preflightSysCalls = host.llm.systemOneRequests
+        .slice(sysOneBeforeRed)
+        .filter((r) => Boolean((r.questions as Record<string, unknown>)?.dropped_has_open_obligation));
+      expect(preflightSysCalls).toHaveLength(0);
+      expect(host.sm.getBranch().some((e) => e.type === "branch_summary")).toBe(true);
+
+      // INC4: create a sibling target branch that hides u1 via real appendContextEdit(null), then graft to it carrying { ref: u1Ref }
+      await host.session.navigateTree(t2Leaf, { summarize: false });
+      const editedTargetId = host.sm.appendContextEdit(u1Entry.id, null);
+      await host.session.navigateTree(t3Leaf, { summarize: false });
+      const idxInc4 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      const editedTargetRef = `L${idxInc4.lineById.get(editedTargetId)!}`;
+      (queue[0] as { args: Record<string, unknown> }).args.to = editedTargetRef;
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ ref: u1Ref }, { text: "Switch branch." }];
+
+      const beforeT5 = host.metrics.length;
+      await host.session.prompt("Switch to edited target.");
+      const preT5 = host.metrics.slice(beforeT5).find((m) => m.event === "graft_preflight");
+      expect(preT5?.outcome).toBe("blocked_dropped_open");
+      expect(preT5?.candidateDroppedRefs).toContain(u1Ref);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("INC9/INC11/INC13 (real host): custom run after aborted user turn skips tagging, assistant context_edit invalidates cached tag, and Call Site C receives carried user refs independently", async () => {
+    const waitForMetric = async (pred: () => boolean, ms = 1500) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const longSynth = "Detailed synthesis paragraph ".repeat(30);
+    const queue: ScriptedReply[] = [
+      // Turn 1: delayed reply that will be aborted
+      { text: "Never finishes.", delayMs: 800 },
+      // Custom-message run right after abort (INC9)
+      { text: "Custom reminder acknowledged." },
+      // Turn 2: clean real user turn (INC11 setup)
+      { text: "All done on policy." },
+      // Turn 3 (INC11): after editing ONLY Turn 2's assistant reply, graft must call preflight (not fast_pass)
+      { tool: "acm_graft", id: "g-inc11", args: { to: "root", headline: "Drop edited", payload: "Brief notes.", forceRoot: true } },
+      { text: "Handled preflight." },
+      // Turn 4 (INC13): graft with >600-char synthesis + trailing verbatim { ref: u2Ref }
+      { tool: "acm_graft", id: "g-inc13", args: { to: "root", headline: "Long carry", payload: [{ text: longSynth }, { ref: "PLACEHOLDER" }], forceRoot: true } },
+      { text: "Committed long carry." },
+    ];
+
+    const host = await createRealPiHost({
+      queue,
+      ambientJev: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const st = (body.state ?? {}) as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const [k, q] of Object.entries(qs)) {
+          if (q.type === "choice") {
+            const ks = Object.keys(q.criteria ?? {});
+            const chosen = ks.includes("completed") ? "completed" : ks[0]!;
+            out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.92 : 0.04])), confidence: 0.92 };
+          } else if (q.type === "noul") {
+            const hasCarried = Boolean(st.carried_verbatim_refs && Object.keys(st.carried_verbatim_refs as Record<string, unknown>).length > 0);
+            let p = 0.05;
+            if (k === "dropped_has_open_obligation") p = 0.95;
+            if (k === "payload_covers_dropped") p = hasCarried ? 0.95 : 0.05;
+            out[k] = { type: "noul", noul: p };
+          }
+        }
+        return out;
+      },
+    });
+
+    try {
+      // INC9: abort real user turn, then run a custom-message turn via real sendCustomMessage({ triggerTurn: true })
+      const pAbort = host.session.prompt("Abort this real user turn.");
+      await new Promise((r) => setTimeout(r, 40));
+      await host.session.abort();
+      await pAbort.catch(() => undefined);
+
+      await host.session.sendCustomMessage(
+        { customType: "ext_reminder", content: "Extension reminder tick", display: false },
+        { triggerTurn: true },
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      const tagCallsAfterCustom = host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.turn_outcome));
+      expect(tagCallsAfterCustom).toHaveLength(0);
+
+      // INC11: normal user turn tagged clean, then edit ONLY assistant reply -> preflight must invalidate cached tag
+      await host.session.prompt("Verify cache invalidation policy.");
+      await waitForMetric(() => host.metrics.some((m) => m.event === "ambient_jev_eval" && m.trigger === "turn_tag" && m.outcome === "tagged"));
+      const branch2 = host.sm.getBranch();
+      const u2Entry = [...branch2].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const a2Entry = [...branch2].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+      host.sm.appendContextEdit(a2Entry.id, { content: [{ type: "text", text: "Actually still pending follow-up." }] });
+
+      const beforeInc11 = host.metrics.length;
+      await host.session.prompt("Try dropping edited turn.");
+      const preInc11 = host.metrics.slice(beforeInc11).find((m) => m.event === "graft_preflight");
+      expect(preInc11?.outcome).toBe("blocked_dropped_open");
+
+      // INC13: long synthesis + trailing verbatim ref passes graft_carried_user_refs separately to Call Site C
+      const u2Ref = `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch()).lineById.get(u2Entry.id)!}`;
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ text: longSynth }, { ref: u2Ref }];
+      await host.session.prompt("Commit long synthesis graft with ref.");
+      await waitForMetric(() => host.metrics.some((m) => m.event === "ambient_jev_eval" && m.trigger === "departed_branch" && m.outcome === "indexed"));
+
+      const departedReq = host.llm.systemOneRequests.find((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status));
+      expect(departedReq).toBeTruthy();
+      const carriedRefs = (departedReq?.state as Record<string, unknown>)?.graft_carried_user_refs as Record<string, string> | undefined;
+      expect(carriedRefs?.[u2Ref]).toContain("Verify cache invalidation policy.");
     } finally {
       await host.dispose();
     }

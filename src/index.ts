@@ -5,12 +5,17 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { Type, type Static } from "typebox";
 import {
   buildSessionIndex,
+  collectCarriedUserIdsInGraft,
+  createBranchIndexView,
   estimateEntryTokens,
+  extractNodeText,
   findContainingAssistantBatch,
   findNearestSafeEntry,
+  formatLine,
   getPathToEntry,
   isContentBearingEntry,
   makeDurableRef,
+  resolveDurableRefLine,
   type SessionIndex,
 } from "./coords.js";
 import {
@@ -237,6 +242,8 @@ interface SessionMetricState {
   lastCommittedGraft: LastCommittedGraftSnapshot | null;
   lastProjectionAnomalyKey: string | null;
   runSystemPromptOptions: { hiddenTools?: unknown } | null;
+  runRealUserTriggered: boolean;
+  runLeafIdBeforeUser: string | null;
 }
 
 const GraftBlockSchema = Type.Union([
@@ -245,7 +252,7 @@ const GraftBlockSchema = Type.Union([
       ref: Type.String({
         minLength: 2,
         description:
-          'Verbatim source node coordinate "L<n>" or "current_user" (resolves across mid-turn grafts; carries exact wording and images).',
+          'Verbatim source node coordinate "L<n>" or "current_user" (carries only the single latest user message and its images across mid-turn grafts; cite earlier user asks explicitly by "L<n>" or preserve them with a safe anchor).',
       }),
     },
     { additionalProperties: false },
@@ -769,6 +776,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           lastCommittedGraft: null,
           lastProjectionAnomalyKey: null,
           runSystemPromptOptions: null,
+          runRealUserTriggered: false,
+          runLeafIdBeforeUser: null,
         };
         metricStates.set(smKey, state);
       }
@@ -1407,12 +1416,19 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 true,
               )
             : { anchors: [], totalTokens: 0, overheadTokens: 0, pastRedline: false };
-        const pastRedline =
-          anchorEval.pastRedline ||
-          (winInfo.contextWindow !== undefined &&
-            winInfo.contextWindow > 0 &&
-            preTokens !== undefined &&
-            preTokens >= Math.floor(winInfo.contextWindow * telemetryCfg.redlineRatio));
+        const redlineThreshold =
+          winInfo.contextWindow !== undefined && winInfo.contextWindow > 0
+            ? Math.floor(winInfo.contextWindow * telemetryCfg.redlineRatio)
+            : null;
+        const liveHostTokens =
+          typeof winInfo.hostUsageTokens === "number" &&
+          Number.isFinite(winInfo.hostUsageTokens) &&
+          winInfo.hostUsageTokens >= 0
+            ? winInfo.hostUsageTokens
+            : null;
+        const effectivePreflightTokens =
+          liveHostTokens !== null ? liveHostTokens : Math.max(anchorEval.totalTokens, preTokens ?? 0);
+        const pastRedline = redlineThreshold !== null && effectivePreflightTokens >= redlineThreshold;
 
         const preflight = await ambientJev.evaluateGraftPreflight({
           smKey: sm as object,
@@ -1607,6 +1623,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
       const leafIdBeforeUser = sm.getLeafId();
       const rawPrompt = typeof ev.prompt === "string" ? ev.prompt : "";
+      const isRealHumanUserTrigger =
+        ev.messageType === "user" && !isSyntheticUserPrompt(rawPrompt) && normalizePromptKey(rawPrompt).length > 0;
+      state.runRealUserTriggered = isRealHumanUserTrigger;
+      state.runLeafIdBeforeUser = leafIdBeforeUser;
       const persisted = isSessionPersisted(sm);
       void ambientJev.hydrateIfPersisted(smKey, sm.getSessionId(), persisted);
 
@@ -2476,6 +2496,37 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             const persisted = isSessionPersisted(sm);
             ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
             if (!disableTelemetry && preCommitLeafId) {
+              const targetRawPath = pending.prepared.targetId
+                ? getPathToEntry(preCommitIndex.byId, pending.prepared.targetId)
+                : [];
+              const targetView = createBranchIndexView(preCommitIndex, targetRawPath);
+              const carriedUserIds = new Set<string>();
+              const inspectCarriedRef = (ref: { entryId: string; sessionId: string; line: number }) => {
+                if (!resolveDurableRefLine(ref, targetView)) return;
+                const entry = targetView.byId.get(ref.entryId);
+                if (!entry || targetView.hiddenIds.has(entry.id)) return;
+                if (entry.type === "message" && entry.message.role === "user") {
+                  carriedUserIds.add(entry.id);
+                } else if (entry.type === "branch_summary") {
+                  collectCarriedUserIdsInGraft(targetView, entry, carriedUserIds);
+                }
+              };
+              for (const blk of pending.prepared.blocks) {
+                if (blk.kind === "verbatim") inspectCarriedRef(blk.ref);
+                else if (blk.kind === "verbatim_range") {
+                  for (const r of blk.refs) inspectCarriedRef(r);
+                }
+              }
+              const graftCarriedUserRefs: Array<{ ref: string; preview: string }> = [];
+              for (const uid of carriedUserIds) {
+                if (graftCarriedUserRefs.length >= 6) break;
+                const entry = targetView.byId.get(uid);
+                const line = targetView.lineById.get(uid);
+                if (!entry || line === undefined) continue;
+                const txt = extractNodeText(entry, targetView.replacements).trim();
+                if (!txt || isSyntheticUserPrompt(txt)) continue;
+                graftCarriedUserRefs.push({ ref: formatLine(line), preview: txt });
+              }
               ambientJev.scheduleDepartedBranchIndexing({
                 smKey: sm as object,
                 sm,
@@ -2487,6 +2538,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 forkAncestorId: pending.prepared.targetId,
                 headline: pending.prepared.headline,
                 graftCarriedSummary: plainSummary,
+                ...(graftCarriedUserRefs.length > 0 ? { graftCarriedUserRefs } : {}),
               });
             }
           }
@@ -2622,6 +2674,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         state.turnTools = [];
         state.lastProjectionAnomalyKey = null;
         state.runSystemPromptOptions = null;
+        state.runRealUserTriggered = false;
+        state.runLeafIdBeforeUser = null;
         if (cleanupEvent === "session_start" || cleanupEvent === "session_tree") {
           state.lastViewport = null;
           state.lastCommittedGraft = null;
@@ -2635,11 +2689,14 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       flushAbandonedStaging("agent_end", ctx, sm);
     });
     pi.on("agent_settled", (event, ctx) => {
-      clearPendingState("agent_settled", ctx);
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      const prevState = sm ? metricStates.get(sm as object) : undefined;
+      const wasRealUserTriggered = prevState?.runRealUserTriggered === true;
+      const afterEntryId = prevState?.runLeafIdBeforeUser ?? null;
+      clearPendingState("agent_settled", ctx);
       if (!sm || disableTelemetry) return;
       const aborted = Boolean((event as { aborted?: unknown } | undefined)?.aborted);
-      if (aborted) return;
+      if (aborted || !wasRealUserTriggered) return;
       ambientJev.scheduleTurnTagging({
         smKey: sm as object,
         sm,
@@ -2649,6 +2706,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         allEntries: sm.getEntries(),
         activeBranch: sm.getBranch(),
         skipCurrentOpenTurn: false,
+        afterEntryId,
       });
     });
     pi.on("session_start", (event, ctx) => {
@@ -2687,12 +2745,15 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       if (!sm) return;
       const ev = event as { oldLeafId?: string | null; newLeafId?: string | null; fromExtension?: boolean };
       const persisted = isSessionPersisted(sm);
-      ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
-      if (!disableTelemetry && ev.oldLeafId && ev.oldLeafId !== ev.newLeafId) {
-        const entries = sm.getEntries();
-        const idx = buildSessionIndex(entries, sm.getSessionId());
-        const newPathIds = ev.newLeafId ? new Set(getPathToEntry(idx.byId, ev.newLeafId).map((e) => e.id)) : new Set<string>();
-        if (!newPathIds.has(ev.oldLeafId)) {
+      const entries = sm.getEntries();
+      const idx = buildSessionIndex(entries, sm.getSessionId());
+      const newPathIds = ev.newLeafId ? new Set(getPathToEntry(idx.byId, ev.newLeafId).map((e) => e.id)) : new Set<string>();
+      const departedOldLeaf = Boolean(ev.oldLeafId && ev.oldLeafId !== ev.newLeafId && !newPathIds.has(ev.oldLeafId));
+      if (!ev.oldLeafId || departedOldLeaf) {
+        ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
+      }
+      if (!disableTelemetry && departedOldLeaf && ev.oldLeafId) {
+        {
           // Find fork ancestor shared with newLeafId (if any) so indexing focuses on exclusive departed work.
           const oldPath = getPathToEntry(idx.byId, ev.oldLeafId);
           let forkAncestorId: string | null = null;

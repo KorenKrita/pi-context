@@ -284,7 +284,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
           calls.push(req);
           if (calls.length === 1) {
             return {
-              stopReason: "complete",
+              stopReason: "stop",
               answers: {
                 turn_outcome: { type: "choice", choice: "partial_ongoing", probabilities: { partial_ongoing: 0.72 } },
                 defers_future_topic: { type: "bool", probability: 0.96 },
@@ -293,17 +293,19 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
               },
             };
           }
-          // Turn 2 resolves L3_deferred
-          const resolveKey = Object.keys(req.questions).find((k) => k.startsWith("resolve_"))!;
+          // Turn 2 resolves ONLY L3_deferred, keeping L3_constraint active (A4 per-kind obligation tracking)
+          const deferKey = Object.keys(req.questions).find((k) => k.endsWith("_deferred"))!;
+          const constraintKey = Object.keys(req.questions).find((k) => k.endsWith("_constraint"))!;
           return {
-            stopReason: "complete",
+            stopReason: "stop",
             answers: {
               pivots_from_prev_turn: { type: "bool", probability: 0.1 },
               turn_outcome: { type: "choice", choice: "completed", probabilities: { completed: 0.91 } },
               defers_future_topic: { type: "bool", probability: 0.05 },
               leaves_unaddressed_ask: { type: "bool", probability: 0.05 },
               sets_standing_constraint: { type: "bool", probability: 0.05 },
-              [resolveKey]: { type: "bool", probability: 0.88 },
+              [deferKey]: { type: "bool", probability: 0.88 },
+              [constraintKey]: { type: "bool", probability: 0.1 },
             },
           };
         },
@@ -325,9 +327,8 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
 
     const idx1 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
     const open1 = coord.computeActiveOpenItems(sm, sm.getSessionId(), false, idx1, sm.getBranch());
-    expect(open1).toHaveLength(1);
-    expect(open1[0]!.entryId).toBe(u1.id);
-    expect(open1[0]!.kind).toBe("deferred");
+    expect(open1.map((i) => i.kind).sort()).toEqual(["constraint", "deferred"]);
+    expect(open1.every((i) => i.entryId === u1.id)).toBe(true);
 
     // Synthetic user turn (delegated callback) must NOT trigger tagging
     sm.append({ type: "message", message: { role: "user", content: "Delegated task node:delegated-task:abc [completed]: done" } } as any);
@@ -345,7 +346,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     // u1 was already cached, synthetic turn was skipped -> still 1 call
     expect(calls).toHaveLength(1);
 
-    // Human turn 2 resolves u1's deferred topic
+    // Human turn 2 resolves u1's deferred topic but leaves the standing constraint active
     sm.append({ type: "message", message: { role: "user", content: "现在把全切 root 的方案敲定吧" } } as any);
     sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "已敲定块 1 + 块 2 方案。" }] } } as any);
     coord.scheduleTurnTagging({
@@ -359,11 +360,13 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     });
     await coord.waitForIdle(sm);
     expect(calls).toHaveLength(2);
-    expect(Object.keys(calls[1].state.open_items)).toHaveLength(1);
+    expect(Object.keys(calls[1].state.open_items)).toHaveLength(2);
 
     const idx2 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
     const open2 = coord.computeActiveOpenItems(sm, sm.getSessionId(), false, idx2, sm.getBranch());
-    expect(open2).toHaveLength(0);
+    expect(open2).toHaveLength(1);
+    expect(open2[0]!.entryId).toBe(u1.id);
+    expect(open2[0]!.kind).toBe("constraint");
 
     // Redaction invalidation: hiding u1 prevents it from appearing on any branch even before resolution
     sm.append({ type: "context_edit", targetId: u1.id, replacement: null } as any);
@@ -413,7 +416,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
           if (mode === "throw") throw new Error("jev offline");
           if (mode === "drop_open") {
             return {
-              stopReason: "complete",
+              stopReason: "stop",
               answers: {
                 dropped_has_open_obligation: { type: "bool", probability: 0.94 },
                 payload_covers_dropped: { type: "bool", probability: 0.15 },
@@ -423,7 +426,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
           }
           if (mode === "prefer_anchor") {
             return {
-              stopReason: "complete",
+              stopReason: "stop",
               answers: {
                 dropped_has_open_obligation: { type: "bool", probability: 0.2 },
                 payload_covers_dropped: { type: "bool", probability: 0.9 },
@@ -432,7 +435,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
             };
           }
           return {
-            stopReason: "complete",
+            stopReason: "stop",
             answers: {
               dropped_has_open_obligation: { type: "bool", probability: 0.1 },
               payload_covers_dropped: { type: "bool", probability: 0.95 },
@@ -555,7 +558,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
         classify: async (_m: any, req: any) => {
           if (req.questions.branch_status) {
             return {
-              stopReason: "complete",
+              stopReason: "stop",
               answers: {
                 branch_status: { type: "choice", choice: "dead_end_failed", probabilities: { dead_end_failed: 0.91 } },
                 has_uncarried_open_ask: { type: "bool", probability: 0.82 },
@@ -565,7 +568,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
           }
           // archive-hints call
           return {
-            stopReason: "complete",
+            stopReason: "stop",
             answers: {
               resumes_archived: { type: "bool", probability: 0.1 },
               recalls_archived: { type: "bool", probability: 0.1 },
@@ -613,7 +616,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
         classify: async (_m: any, req: any) => {
           capturedArchiveState = req.state;
           return {
-            stopReason: "complete",
+            stopReason: "stop",
             answers: {
               resumes_archived: { type: "bool", probability: 0.1 },
               recalls_archived: { type: "bool", probability: 0.1 },
@@ -642,7 +645,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     // Verify /tree switch away from a non-ancestor tip also triggers departed-branch indexing
     const prevLeaf = sm.getLeafId();
     sm.leafId = setup.id;
-    const b2User = sm.append({ type: "message", message: { role: "user", content: "Branch 2 unfinished work" } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Branch 2 unfinished work" } } as any);
     const b2Asst = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Halfway done" }] } } as any);
     sm.leafId = prevLeaf;
     await h.emit("session_tree", { oldLeafId: b2Asst.id, newLeafId: prevLeaf }, mockCtx);
@@ -660,7 +663,6 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     const matchedCand = cands.candidates.find((c) => c.tip === `L${idxNow.lineById.get(gTr.id)!}`);
     expect(matchedCand?.status).toBe("paused_unfinished");
     expect(matchedCand?.hasOpenAsk).toBe(true);
-    expect(b2User.id).toBeTruthy();
   });
 
   test("6. Sidecar JSON cache persists and hydrates across coordinator restarts without mutating .jsonl and degrades on corrupt files", async () => {
@@ -676,7 +678,7 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
         modelRegistry: {
           findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
           classify: async () => ({
-            stopReason: "complete",
+            stopReason: "stop",
             answers: {
               turn_outcome: { type: "choice", choice: "completed", probabilities: { completed: 0.85 } },
               defers_future_topic: { type: "bool", probability: 0.95 },
@@ -723,4 +725,5 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
       await rm(dir, { recursive: true, force: true });
     }
   });
+
 });
