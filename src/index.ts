@@ -52,6 +52,10 @@ import {
   TreeParams,
 } from "./queries.js";
 import {
+  AmbientJevCoordinator,
+  type AmbientJevConfig,
+} from "./ambient-jev.js";
+import {
   DEFAULT_ARCHIVE_HINTS_CONFIG,
   evaluateArchiveHintsWithDiagnostics,
   isSyntheticUserPrompt,
@@ -61,6 +65,7 @@ import {
 } from "./archive-hints.js";
 import {
   buildTurnViewportWithDiagnostics,
+  computeEligibleSafeAnchors,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewportWithDiagnostics,
   resolveCurrentBoundaryId,
@@ -72,6 +77,21 @@ import {
 } from "./telemetry.js";
 
 export { ACM_CODEMODE_TOOL_ADAPTERS, ACM_CORE_MARKER, ACM_DAO_GUIDANCE } from "./guidance.js";
+export {
+  AmbientJevCoordinator,
+  DEFAULT_AMBIENT_JEV_CONFIG,
+  type AmbientJevConfig,
+  type DepartedBranchIndexEntry,
+  type DepartedBranchStatus,
+  type TurnTagRecord,
+} from "./ambient-jev.js";
+export {
+  computeEligibleSafeAnchors,
+  type OpenLedgerItem,
+  type SafeAnchorRecommendation,
+  type TurnTagSummary,
+  type ViewportAmbientContext,
+} from "./telemetry.js";
 export {
   buildSessionIndex,
   createBranchIndexView,
@@ -135,6 +155,8 @@ export interface AcmExtensionOptions {
   disableTelemetry?: boolean;
   /** Single-pass L1 archive terrain reminder configuration (uses Pi's classifier registry). */
   archiveHints?: ArchiveHintsConfig;
+  /** Background ambient Jev turn tagging, graft preflight gate, and departed-branch indexing config. */
+  ambientJev?: AmbientJevConfig;
   /** Out-of-band JSONL metrics / observability configuration (independent of <acm_view>). */
   metrics?: AcmMetricsConfig;
 }
@@ -690,6 +712,27 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     const archiveHintEpoch = new WeakMap<object, number>();
     const metricStates = new WeakMap<object, SessionMetricState>();
 
+    const isSessionPersisted = (sm: HostSessionManager): boolean =>
+      typeof sm.isPersisted === "function"
+        ? sm.isPersisted()
+        : Boolean(typeof sm.getSessionFile === "function" ? sm.getSessionFile() : false);
+
+    const ambientJev = new AmbientJevCoordinator(
+      {
+        enabled: opts.ambientJev?.enabled ?? archiveHintsCfg.enabled,
+        provider: opts.ambientJev?.provider ?? archiveHintsCfg.provider,
+        model: opts.ambientJev?.model ?? archiveHintsCfg.model,
+        ...(opts.ambientJev?.timeoutMs !== undefined ? { timeoutMs: opts.ambientJev.timeoutMs } : {}),
+        ...(opts.ambientJev?.cacheDir !== undefined ? { cacheDir: opts.ambientJev.cacheDir } : {}),
+      },
+      (evalCtx, evalSm, diag) => {
+        emitMetric(evalCtx, evalSm as HostSessionManager, {
+          event: "ambient_jev_eval",
+          ...diag,
+        });
+      },
+    );
+
     const buildLiveSystemProjection = (
       ctx: ExtensionContext,
       state: SessionMetricState,
@@ -874,7 +917,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
-        const data = buildTreePayload(index, activeBranch, sm.getLeafId());
+        const departedMeta = ambientJev.getDepartedBranchMetaMap(
+          sm as object,
+          sm.getSessionId(),
+          isSessionPersisted(sm),
+          index,
+        );
+        const data = buildTreePayload(index, activeBranch, sm.getLeafId(), departedMeta);
         const activeEntry = data.branches.find((b) => b.active);
         emitMetric(
           ctx,
@@ -1232,6 +1281,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const preTokens = state.lastViewport?.totalTokens;
         const preserveVm = params.preserveVm === true;
+        const forceRoot = params.forceRoot === true;
         const rawHeadlineChars = typeof params.headline === "string" ? params.headline.trim().length : 0;
 
         if (!batch) {
@@ -1277,6 +1327,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           ...(diag?.resolvedTarget !== undefined ? { resolvedTarget: diag.resolvedTarget } : {}),
           ...(diag?.resolvedTargetId !== undefined ? { resolvedTargetId: diag.resolvedTargetId } : {}),
           preserveVm,
+          forceRoot,
           headlineChars: diag?.headlineChars ?? rawHeadlineChars,
           ...(diag?.blockStats ? { blockStats: diag.blockStats } : {}),
           ...(preTokens !== undefined ? { preTokens } : {}),
@@ -1333,6 +1384,84 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             details: { code: "GRAFT_ALREADY_STAGED" },
           };
         }
+        const persisted = isSessionPersisted(sm);
+        const boundaryId = resolveCurrentBoundaryId(activeBranch);
+        const ambientCtx = ambientJev.getViewportAmbientContext(
+          sm as object,
+          sm.getSessionId(),
+          persisted,
+          index,
+          activeBranch,
+          boundaryId,
+        );
+        const liveSystemProjection = buildLiveSystemProjection(ctx, state);
+        const anchorEval =
+          winInfo.contextWindow !== undefined && winInfo.contextWindow > 0
+            ? computeEligibleSafeAnchors(
+                activeBranch,
+                entries,
+                sm.getSessionId(),
+                winInfo.contextWindow,
+                ambientCtx,
+                liveSystemProjection,
+                true,
+              )
+            : { anchors: [], totalTokens: 0, overheadTokens: 0, pastRedline: false };
+        const pastRedline =
+          anchorEval.pastRedline ||
+          (winInfo.contextWindow !== undefined &&
+            winInfo.contextWindow > 0 &&
+            preTokens !== undefined &&
+            preTokens >= Math.floor(winInfo.contextWindow * telemetryCfg.redlineRatio));
+
+        const preflight = await ambientJev.evaluateGraftPreflight({
+          smKey: sm as object,
+          ctx,
+          sessionId: sm.getSessionId(),
+          persisted,
+          index,
+          activeBranch,
+          prepared: prep.prepared,
+          targetKind: diag?.targetKind ?? "unknown",
+          forceRoot,
+          eligibleAnchors: anchorEval.anchors,
+          pastRedline,
+          disableTelemetry,
+        });
+        emitMetric(
+          ctx,
+          sm,
+          {
+            event: "graft_preflight",
+            rawTo: diag?.rawTo ?? params.to,
+            ...(diag?.resolvedTarget !== undefined ? { resolvedTarget: diag.resolvedTarget } : {}),
+            ...preflight.diagnostics,
+          },
+          { entries, index, toolCallId, batchEntryId: batch.entryId, windowInfo: winInfo },
+        );
+        if (!preflight.allowed) {
+          const rejectCode = preflight.code ?? "GRAFT_PREFLIGHT_REJECTED";
+          const rejectMsg = preflight.message ?? "Graft rejected by preflight check.";
+          emitMetric(
+            ctx,
+            sm,
+            {
+              event: "acm_graft_attempt",
+              stage: "preflight_rejected",
+              ok: false,
+              errorCode: rejectCode,
+              errorMessage: rejectMsg,
+              ...commonAttemptFields,
+            },
+            { entries, index, toolCallId, batchEntryId: batch.entryId, windowInfo: winInfo },
+          );
+          return {
+            content: [{ type: "text" as const, text: `acm_graft refused (${rejectCode}): ${rejectMsg}` }],
+            isError: true,
+            details: { code: rejectCode },
+          };
+        }
+
         pendingGrafts.set(sm as object, {
           batchEntryId: batch.entryId,
           toolCallId,
@@ -1478,6 +1607,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
       const leafIdBeforeUser = sm.getLeafId();
       const rawPrompt = typeof ev.prompt === "string" ? ev.prompt : "";
+      const persisted = isSessionPersisted(sm);
+      void ambientJev.hydrateIfPersisted(smKey, sm.getSessionId(), persisted);
 
       if (disableTelemetry || !archiveHintsCfg.enabled) {
         bumpArchiveEpoch(smKey);
@@ -1555,14 +1686,19 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       }
 
       const runEpoch = bumpArchiveEpoch(smKey);
+      const preEntries = sm.getEntries();
+      const preBranch = sm.getBranch();
+      const preIndex = buildSessionIndex(preEntries, sm.getSessionId(), preBranch);
+      const departedBranchMeta = ambientJev.getDepartedBranchMetaMap(smKey, sm.getSessionId(), persisted, preIndex);
       const { hints, diagnostics } = await evaluateArchiveHintsWithDiagnostics({
-        allEntries: sm.getEntries(),
-        activeBranch: sm.getBranch(),
+        allEntries: preEntries,
+        activeBranch: preBranch,
         sessionId: sm.getSessionId(),
         activeLeafId: leafIdBeforeUser,
         userPrompt: rawPrompt,
         ctx,
         config: archiveHintsCfg,
+        departedBranchMeta,
       });
 
       // Only commit cache if no newer run / session_tree / agent_settled intervened and leaf stayed put.
@@ -1817,6 +1953,17 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           }
         }
         const liveSystemProjection = buildLiveSystemProjection(ctx, state);
+        const persisted = isSessionPersisted(sm);
+        const viewIndex = buildSessionIndex(allEntries, sessionId, branch);
+        const viewBoundaryId = resolveCurrentBoundaryId(branch);
+        const ambientCtx = ambientJev.getViewportAmbientContext(
+          sm as object,
+          sessionId,
+          persisted,
+          viewIndex,
+          branch,
+          viewBoundaryId,
+        );
         const { text: viewText, diagnostics } = buildTurnViewportWithDiagnostics(
           branch,
           allEntries,
@@ -1825,7 +1972,17 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           telemetryCfg,
           matchedHints,
           liveSystemProjection,
+          ambientCtx,
         );
+        if (diagnostics.decision === "injected_expanded" && diagnostics.boundaryId) {
+          ambientJev.recordRenderedSlot2(
+            sm as object,
+            sessionId,
+            persisted,
+            diagnostics.boundaryId,
+            diagnostics.slot2EntryId ?? null,
+          );
+        }
         if (
           diagnostics.totalTokens !== undefined &&
           diagnostics.totalSource !== undefined &&
@@ -1928,6 +2085,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             ...(diagnostics.compactedSegmentCount !== undefined
               ? { compactedSegmentCount: diagnostics.compactedSegmentCount }
               : {}),
+            ...(diagnostics.selectedAnchorRefs ? { selectedAnchorRefs: diagnostics.selectedAnchorRefs } : {}),
+            ...(diagnostics.openItemCount !== undefined ? { openItemCount: diagnostics.openItemCount } : {}),
             archiveHintsAttached: actuallyInjected ? diagnostics.archiveHintsAttached : 0,
             ...(actuallyInjected && diagnostics.viewChars !== undefined ? { viewChars: diagnostics.viewChars } : {}),
             ...(actuallyInjected && diagnostics.viewTokens !== undefined ? { viewTokens: diagnostics.viewTokens } : {}),
@@ -1950,6 +2109,17 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       // <acm_view> text block (cross-protocol safe on Anthropic, Bedrock, Gemini, and OpenAI).
       const sessionBaselines = midTurnBaselines.get(sm as object);
       const liveSystemProjection = buildLiveSystemProjection(ctx, state);
+      const persisted = isSessionPersisted(sm);
+      const midIndex = buildSessionIndex(allEntries, sessionId, branch);
+      const midBoundaryId = resolveCurrentBoundaryId(branch);
+      const midAmbientCtx = ambientJev.getViewportAmbientContext(
+        sm as object,
+        sessionId,
+        persisted,
+        midIndex,
+        branch,
+        midBoundaryId,
+      );
       const { result: midView, diagnostics } = evaluateMidTurnViewportWithDiagnostics(
         branch,
         allEntries,
@@ -1958,7 +2128,17 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         sessionBaselines,
         telemetryCfg,
         liveSystemProjection,
+        midAmbientCtx,
       );
+      if (diagnostics.decision === "injected_expanded" && diagnostics.boundaryId) {
+        ambientJev.recordRenderedSlot2(
+          sm as object,
+          sessionId,
+          persisted,
+          diagnostics.boundaryId,
+          diagnostics.slot2EntryId ?? null,
+        );
+      }
       if (
         diagnostics.totalTokens !== undefined &&
         diagnostics.totalSource !== undefined &&
@@ -2011,6 +2191,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           ...(diagnostics.compactedSegmentCount !== undefined
             ? { compactedSegmentCount: diagnostics.compactedSegmentCount }
             : {}),
+          ...(diagnostics.selectedAnchorRefs ? { selectedAnchorRefs: diagnostics.selectedAnchorRefs } : {}),
+          ...(diagnostics.openItemCount !== undefined ? { openItemCount: diagnostics.openItemCount } : {}),
           archiveHintsAttached: 0,
           ...(diagnostics.viewChars !== undefined ? { viewChars: diagnostics.viewChars } : {}),
           ...(diagnostics.viewTokens !== undefined ? { viewTokens: diagnostics.viewTokens } : {}),
@@ -2289,6 +2471,24 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 batchEntryId: pending.batchEntryId,
               },
             );
+
+            // Cancel stale background jobs from the departed branch and index the departed branch asynchronously.
+            const persisted = isSessionPersisted(sm);
+            ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
+            if (!disableTelemetry && preCommitLeafId) {
+              ambientJev.scheduleDepartedBranchIndexing({
+                smKey: sm as object,
+                sm,
+                ctx,
+                sessionId: sm.getSessionId(),
+                persisted,
+                allEntries: postCommitEntries,
+                departedTipId: preCommitLeafId,
+                forkAncestorId: pending.prepared.targetId,
+                headline: pending.prepared.headline,
+                graftCarriedSummary: plainSummary,
+              });
+            }
           }
         }
       }
@@ -2434,13 +2634,30 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       if (!sm) return;
       flushAbandonedStaging("agent_end", ctx, sm);
     });
-    pi.on("agent_settled", (_e, ctx) => {
+    pi.on("agent_settled", (event, ctx) => {
       clearPendingState("agent_settled", ctx);
+      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (!sm || disableTelemetry) return;
+      const aborted = Boolean((event as { aborted?: unknown } | undefined)?.aborted);
+      if (aborted) return;
+      ambientJev.scheduleTurnTagging({
+        smKey: sm as object,
+        sm,
+        ctx,
+        sessionId: sm.getSessionId(),
+        persisted: isSessionPersisted(sm),
+        allEntries: sm.getEntries(),
+        activeBranch: sm.getBranch(),
+        skipCurrentOpenTurn: false,
+      });
     });
     pi.on("session_start", (event, ctx) => {
       clearPendingState("session_start", ctx);
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return;
+      const persisted = isSessionPersisted(sm);
+      ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
+      void ambientJev.hydrateIfPersisted(sm as object, sm.getSessionId(), persisted);
       const ev = event as { reason?: unknown };
       emitMetric(ctx, sm, {
         event: "session_lifecycle",
@@ -2469,6 +2686,34 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return;
       const ev = event as { oldLeafId?: string | null; newLeafId?: string | null; fromExtension?: boolean };
+      const persisted = isSessionPersisted(sm);
+      ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
+      if (!disableTelemetry && ev.oldLeafId && ev.oldLeafId !== ev.newLeafId) {
+        const entries = sm.getEntries();
+        const idx = buildSessionIndex(entries, sm.getSessionId());
+        const newPathIds = ev.newLeafId ? new Set(getPathToEntry(idx.byId, ev.newLeafId).map((e) => e.id)) : new Set<string>();
+        if (!newPathIds.has(ev.oldLeafId)) {
+          // Find fork ancestor shared with newLeafId (if any) so indexing focuses on exclusive departed work.
+          const oldPath = getPathToEntry(idx.byId, ev.oldLeafId);
+          let forkAncestorId: string | null = null;
+          for (let i = oldPath.length - 1; i >= 0; i--) {
+            if (newPathIds.has(oldPath[i]!.id)) {
+              forkAncestorId = oldPath[i]!.id;
+              break;
+            }
+          }
+          ambientJev.scheduleDepartedBranchIndexing({
+            smKey: sm as object,
+            sm,
+            ctx,
+            sessionId: sm.getSessionId(),
+            persisted,
+            allEntries: entries,
+            departedTipId: ev.oldLeafId,
+            forkAncestorId,
+          });
+        }
+      }
       emitMetric(ctx, sm, {
         event: "session_lifecycle",
         phase: "tree",
@@ -2492,6 +2737,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (sm) {
         clearPendingState("session_shutdown", ctx);
+        await ambientJev.shutdown(sm as object);
         const ev = event as { reason?: string; targetSessionFile?: string };
         emitMetric(ctx, sm, {
           event: "session_lifecycle",

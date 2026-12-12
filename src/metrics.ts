@@ -196,6 +196,8 @@ export type AcmMetricEvent =
       crossedToolBucket?: boolean;
       priorSegmentCount?: number;
       compactedSegmentCount?: number;
+      selectedAnchorRefs?: string[];
+      openItemCount?: number;
       archiveHintsAttached: number;
       viewChars?: number;
       viewTokens?: number;
@@ -260,6 +262,7 @@ export type AcmMetricEvent =
       resolvedTarget?: string;
       resolvedTargetId?: string | null;
       preserveVm?: boolean;
+      forceRoot?: boolean;
       headlineChars?: number;
       blockStats?: GraftBlockStats;
       preTokens?: number;
@@ -307,6 +310,62 @@ export type AcmMetricEvent =
       departedUserTurns?: number;
       departedTokens?: number;
       departedEntryIds?: string[];
+    }
+  | {
+      event: "ambient_jev_eval";
+      trigger: "turn_tag" | "departed_branch";
+      outcome:
+        | "tagged"
+        | "indexed"
+        | "skipped_disabled"
+        | "skipped_cached"
+        | "skipped_no_target"
+        | "no_classifier"
+        | "timeout"
+        | "error"
+        | "bad_response"
+        | "aborted";
+      elapsedMs: number;
+      targetEntryId?: string;
+      targetRef?: string;
+      estJevTokens?: number;
+      classifierProvider?: string;
+      classifierModel?: string;
+      stopReason?: string;
+      turnOutcome?: "completed" | "partial_ongoing" | "dead_end" | "chat_or_ack";
+      pivotsFromPrev?: boolean;
+      openedKind?: "deferred" | "unaddressed" | "constraint";
+      resolvedCount?: number;
+      branchStatus?: "completed" | "paused_unfinished" | "dead_end_failed";
+      hasOpenAsk?: boolean;
+      errorMessage?: string;
+    }
+  | {
+      event: "graft_preflight";
+      outcome:
+        | "fast_pass"
+        | "allowed"
+        | "blocked_dropped_open"
+        | "blocked_prefer_anchor"
+        | "bypassed_redline"
+        | "skipped_disabled"
+        | "no_classifier"
+        | "timeout"
+        | "error"
+        | "bad_response";
+      elapsedMs: number;
+      rawTo?: string;
+      resolvedTarget?: string;
+      droppedUserCount: number;
+      candidateDroppedRefs: string[];
+      checkedSameThread: boolean;
+      forceRoot: boolean;
+      estJevTokens?: number;
+      droppedHasOpenProb?: number;
+      payloadCoversProb?: number;
+      continuesAnchorProb?: number;
+      recommendedAnchorRef?: string;
+      errorMessage?: string;
     }
   | {
       event: "context_projection_anomaly";

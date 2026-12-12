@@ -87,7 +87,7 @@ export interface AmbientJevEvalDiag {
   classifierProvider?: string;
   classifierModel?: string;
   stopReason?: string;
-  turnOutcome?: TurnTagSummary["outcome"];
+  turnOutcome?: Exclude<TurnTagSummary["outcome"], undefined>;
   pivotsFromPrev?: boolean;
   openedKind?: OpenLedgerItem["kind"];
   resolvedCount?: number;

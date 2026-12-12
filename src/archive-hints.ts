@@ -56,6 +56,13 @@ export const DEFAULT_ARCHIVE_HINTS_CONFIG: Required<ArchiveHintsConfig> = {
   maxCandidates: 60,
 };
 
+export type ArchiveBranchStatus = "completed" | "paused_unfinished" | "dead_end_failed";
+
+export interface DepartedBranchMeta {
+  status?: ArchiveBranchStatus;
+  hasOpenAsk?: boolean;
+}
+
 export interface ArchiveCandidate {
   tip: string;
   tipLine: number;
@@ -69,6 +76,10 @@ export interface ArchiveCandidate {
   errors: string[];
   /** Fallback visible tool-result excerpt used only when a branch has neither userAsk nor conclusion. */
   excerpt?: string;
+  /** Optional background-indexed ending status of the departed branch. */
+  status?: ArchiveBranchStatus;
+  /** Optional background-indexed flag indicating an unfinished or uncarried user ask on this branch. */
+  hasOpenAsk?: boolean;
 }
 
 interface ClassifierRegistryLike {
@@ -920,6 +931,7 @@ export function buildArchiveCandidates(
   sessionId: string,
   activeLeafId: string | null,
   maxCandidates = DEFAULT_ARCHIVE_HINTS_CONFIG.maxCandidates,
+  departedBranchMeta?: ReadonlyMap<string, DepartedBranchMeta>,
 ): { index: SessionIndex; candidates: ArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number } {
   const index = buildSessionIndex(allEntries, sessionId, activeBranch);
   const activeSet = new Set(activeBranch.map((e) => e.id));
@@ -1106,6 +1118,7 @@ export function buildArchiveCandidates(
       continue;
     }
 
+    const meta = !tipHidden ? departedBranchMeta?.get(tip.id) : undefined;
     candidates.push({
       tip: tipStr,
       tipLine,
@@ -1118,6 +1131,8 @@ export function buildArchiveCandidates(
       touchedPaths,
       errors,
       ...(excerpt ? { excerpt } : {}),
+      ...(meta?.status ? { status: meta.status } : {}),
+      ...(meta?.hasOpenAsk ? { hasOpenAsk: true } : {}),
     });
   }
 
@@ -1169,10 +1184,10 @@ function buildBoolQuestions(): Record<string, ClassifierQuestion> {
     resumes_archived: {
       type: "bool",
       instructions:
-        "Does `current_user_ask` explicitly ask to resume a paused workstream in `archived_branches`?",
+        "Does `current_user_ask` ask to resume a paused workstream or follow up on an unfinished/deferred topic in `archived_branches`?",
       criteria: {
-        true: "User explicitly asks to resume, return to, or finish paused work that lives in `archived_branches` (not in `active_branch`)",
-        false: "User is continuing `active_branch`, starting a new task, or only asking a question without resuming a paused archived branch",
+        true: "User asks to resume, return to, or finish paused work or unfinished/deferred topics (e.g. status='paused_unfinished' or has_open_ask=true) in `archived_branches` that are absent from `active_branch`",
+        false: "User is continuing `active_branch`, starting a fresh unrelated task, or asking a general question without resuming paused/open archived work",
       },
     },
     recalls_archived: {
@@ -1187,10 +1202,10 @@ function buildBoolQuestions(): Record<string, ClassifierQuestion> {
     repeats_dead_end: {
       type: "bool",
       instructions:
-        "Does `current_user_ask` propose trying an approach that already failed in `archived_branches`?",
+        "Does `current_user_ask` propose trying an approach that already failed or was abandoned in `archived_branches`?",
       criteria: {
-        true: "User proposes trying a specific command, file change, or hypothesis that `archived_branches` records as failed, deadlocked, or disproven",
-        false: "User does not propose repeating a failed or disproven approach recorded in `archived_branches`",
+        true: "User proposes trying a specific command, file change, or hypothesis that `archived_branches` records as failed, deadlocked, disproven, or abandoned (including errors or status='dead_end_failed')",
+        false: "User does not propose repeating a failed, disproven, or abandoned approach recorded in `archived_branches`",
       },
     },
   };
@@ -1368,14 +1383,25 @@ export function selectArchiveHints(
   return selectArchiveHintsDetailed(candidates, answers, threshold, maxHints).hints;
 }
 
+function formatCompactStatusPrefix(cand: ArchiveCandidate): string {
+  const tags: string[] = [];
+  if (cand.status === "dead_end_failed") tags.push("dead_end");
+  else if (cand.status === "paused_unfinished") tags.push("paused");
+  if (cand.hasOpenAsk) tags.push("open");
+  return tags.length > 0 ? `[${tags.join(",")}] ` : "";
+}
+
 function buildWireCard(
   cand: ArchiveCandidate,
   compact: boolean,
   formatPath: (p: string) => string = shortenHomePath,
 ): JsonObject {
   if (compact) {
+    const prefix = formatCompactStatusPrefix(cand);
     return {
-      ...(cand.headline ? { headline: cand.headline } : { label: cand.displayLabel }),
+      ...(cand.headline
+        ? { headline: `${prefix}${cand.headline}` }
+        : { label: `${prefix}${cand.displayLabel}` }),
       ...(cand.touchedPaths.length > 0
         ? { touched_paths: cand.touchedPaths.slice(0, 6).map(formatPath).join(", ") }
         : {}),
@@ -1383,6 +1409,8 @@ function buildWireCard(
   }
   return {
     ...(cand.headline ? { headline: cand.headline } : {}),
+    ...(cand.status ? { status: cand.status } : {}),
+    ...(cand.hasOpenAsk ? { has_open_ask: true } : {}),
     ...(cand.userAsk ? { user_ask: cand.userAsk } : {}),
     ...(cand.conclusion ? { conclusion: cand.conclusion } : {}),
     ...(cand.touchedPaths.length > 0 ? { touched_paths: cand.touchedPaths.map(formatPath).join(", ") } : {}),
@@ -1519,6 +1547,7 @@ export interface EvaluateArchiveHintsInput {
   userPrompt: string;
   ctx: ExtensionContext;
   config: Required<ArchiveHintsConfig>;
+  departedBranchMeta?: ReadonlyMap<string, DepartedBranchMeta>;
 }
 
 export interface EvaluateArchiveHintsDiagnostics {
@@ -1607,6 +1636,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     input.sessionId,
     input.activeLeafId,
     input.config.maxCandidates,
+    input.departedBranchMeta,
   );
   if (candidates.length === 0) {
     return finish([], {
