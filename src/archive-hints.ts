@@ -259,10 +259,12 @@ const SEMANTIC_KEY_STOPWORDS = new Set([
 ]);
 
 const SYNTHETIC_USER_PROMPT_PATTERNS: readonly RegExp[] = [
-  // T3 Code scheduled tasks and cross-thread agent messages explicitly tag themselves as non-user.
-  /^\[T3 Code:[^\]]*\bnot the user\b[^\]]*\]/,
-  // T3 Code orchestrator delegated-task completion callbacks.
-  /^Delegated task\s+node:delegated-task:/,
+  // T3 Code scheduled tasks, cross-thread agent messages, and MCP/CLI tool-sent envelopes explicitly tag themselves as non-user.
+  /^\[T3 Code:[^\]]*\bnot (?:from )?the user\b[^\]]*\]/,
+  // T3 Code orchestrator single and batched delegated-task completion callbacks.
+  /^Delegated tasks?\s+node:delegated-task:/,
+  // T3 Code server-restart / provider-exit cancelled-background-work notes (standalone or prepended to auto-resume prompts).
+  /^Note:\s+(?:the T3 server restarted|the agent runtime process exited),\s+and this background work was cancelled before it finished\./,
   // Host auto-resume prompts injected after interrupted turns.
   /^Continue where you left off\.\s+Your last turn was cut short\b/,
 ];

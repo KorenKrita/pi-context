@@ -366,11 +366,24 @@ function formatToolCallBlock(name: string, args: unknown, includeToolArgs: boole
     return parts.join("\n");
   }
 
-  if (otherEntries.length === 1) {
-    const [k, v] = otherEntries[0]!;
-    if (typeof v === "string" && v.includes("\n")) {
-      return `${header}\n${k}:\n${v}`;
+  const multilineEntries: Array<[string, string]> = [];
+  const inlineEntries: Array<[string, unknown]> = [];
+  for (const [k, v] of otherEntries) {
+    if (typeof v === "string" && (v.includes("\n") || v.includes("\r"))) {
+      multilineEntries.push([k, v]);
+    } else {
+      inlineEntries.push([k, v]);
     }
+  }
+  if (multilineEntries.length > 0) {
+    const parts = [header];
+    if (inlineEntries.length > 0) {
+      parts.push(safeJsonStringify(Object.fromEntries(inlineEntries)));
+    }
+    for (const [k, v] of multilineEntries) {
+      parts.push(`${k}:\n${v}`);
+    }
+    return parts.join("\n");
   }
 
   return `${header}\n${safeJsonStringify(Object.fromEntries(otherEntries))}`;

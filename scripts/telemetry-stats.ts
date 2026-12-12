@@ -964,16 +964,21 @@ export function summarizeAcmTelemetry(
   const postGraftRatios = postGraftCalibs
     .map((c) => c.postGraftErrorRatio)
     .filter((n): n is number => typeof n === "number" && Number.isFinite(n));
-  const graftRecordBySummaryId = new Map<string, GraftRecallRecord>();
+  const graftRecordByKey = new Map<string, GraftRecallRecord>();
   for (const r of graftRecords) {
-    if (r.summaryEntryId && !graftRecordBySummaryId.has(r.summaryEntryId)) {
-      graftRecordBySummaryId.set(r.summaryEntryId, r);
+    if (r.summaryEntryId) {
+      const key = `${r.sessionId}\0${r.summaryEntryId}`;
+      if (!graftRecordByKey.has(key)) {
+        graftRecordByKey.set(key, r);
+      }
     }
   }
   const postGraftAdjustedRatios: number[] = [];
   let postGraftUnadjustedPostBarrierCount = 0;
   for (const c of postGraftCalibs) {
-    const rec = c.postGraftSummaryEntryId ? graftRecordBySummaryId.get(c.postGraftSummaryEntryId) : undefined;
+    const rec = c.postGraftSummaryEntryId
+      ? graftRecordByKey.get(`${c.sessionId}\0${c.postGraftSummaryEntryId}`)
+      : undefined;
     if (rec && rec.postGraftAdjustedErrorRatio !== null && Number.isFinite(rec.postGraftAdjustedErrorRatio)) {
       postGraftAdjustedRatios.push(rec.postGraftAdjustedErrorRatio);
     } else if (rec && rec.postBarrierCount > 0 && rec.postBarrierTokens === null) {

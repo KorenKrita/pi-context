@@ -385,7 +385,10 @@ export function buildPathPayload(
     rawPath = getPathToEntry(index.byId, fromId);
     const onActiveBranch = activeBranch.some((e) => e.id === fromId);
     if (!onActiveBranch) {
-      pathIndex = createBranchIndexView(index, rawPath);
+      pathIndex = createBranchIndexView(index, extendUnbranchedTail(index, rawPath));
+      if (pathIndex.hiddenIds.has(fromId)) {
+        return { error: `Node ${formatLine(fromLine)} not found or redacted.` };
+      }
     }
   }
 
@@ -723,24 +726,59 @@ function resolvePathOffset(
   return { startIdx, offset: total === 0 ? 1 : startIdx + 1 };
 }
 
+function extendUnbranchedTail(
+  index: SessionIndex,
+  path: readonly SessionEntry[],
+): readonly SessionEntry[] {
+  if (path.length === 0) return path;
+  const seen = new Set(path.map((e) => e.id));
+  let extended: SessionEntry[] | null = null;
+  let cur = path[path.length - 1]!;
+  while (true) {
+    const kids = index.childrenByParent.get(cur.id);
+    if (!kids || kids.length !== 1) break;
+    const next = kids[0]!;
+    if (seen.has(next.id)) break;
+    seen.add(next.id);
+    if (!extended) extended = [...path];
+    extended.push(next);
+    cur = next;
+  }
+  return extended ?? path;
+}
+
+function resolveEntryIndex(
+  index: SessionIndex,
+  entry: SessionEntry,
+  activeSet?: ReadonlySet<string>,
+): SessionIndex {
+  if (!activeSet || activeSet.has(entry.id)) return index;
+  const rawPath = getPathToEntry(index.byId, entry.id);
+  return createBranchIndexView(index, extendUnbranchedTail(index, rawPath));
+}
+
 interface AdjacentNodePreview {
   ref: string;
   role: string;
   preview: string;
 }
 
-function makeAdjacentPreview(index: SessionIndex, entry: SessionEntry): AdjacentNodePreview {
-  const line = index.lineById.get(entry.id)!;
+function tryMakeAdjacentPreview(index: SessionIndex, entry: SessionEntry): AdjacentNodePreview | undefined {
+  if (index.hiddenIds.has(entry.id) || !isContentBearingEntry(entry)) return undefined;
   const text = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: true }));
+  const images = extractNodeImages(entry, index.replacements);
+  if (text.trim().length === 0 && images.length === 0) return undefined;
+  const line = index.lineById.get(entry.id)!;
   return {
     ref: formatLine(line),
     role: entryRole(entry),
-    preview: previewText(text, 80),
+    preview: previewText(text, 80) || "[image]",
   };
 }
 
 function findAdjacentContentNodes(
-  index: SessionIndex,
+  readIndex: SessionIndex,
+  baseIndex: SessionIndex,
   entry: SessionEntry,
   activeSet?: ReadonlySet<string>,
 ): { prev?: AdjacentNodePreview; next?: AdjacentNodePreview } | undefined {
@@ -749,10 +787,11 @@ function findAdjacentContentNodes(
   const seenUp = new Set<string>([entry.id]);
   while (curParentId && !seenUp.has(curParentId)) {
     seenUp.add(curParentId);
-    const parent = index.byId.get(curParentId);
+    const parent = readIndex.byId.get(curParentId);
     if (!parent) break;
-    if (!index.hiddenIds.has(parent.id) && isContentBearingEntry(parent)) {
-      prev = makeAdjacentPreview(index, parent);
+    const cand = tryMakeAdjacentPreview(readIndex, parent);
+    if (cand) {
+      prev = cand;
       break;
     }
     curParentId = parent.parentId;
@@ -762,7 +801,7 @@ function findAdjacentContentNodes(
   const queue: string[] = [];
   const seenDown = new Set<string>([entry.id]);
   const enqueueChildren = (parentId: string) => {
-    const kids = index.childrenByParent.get(parentId);
+    const kids = baseIndex.childrenByParent.get(parentId);
     if (!kids || kids.length === 0) return;
     if (activeSet && kids.length > 1) {
       for (const k of kids) {
@@ -789,10 +828,12 @@ function findAdjacentContentNodes(
   enqueueChildren(entry.id);
   while (queue.length > 0) {
     const cid = queue.shift()!;
-    const child = index.byId.get(cid);
+    const child = baseIndex.byId.get(cid);
     if (!child) continue;
-    if (!index.hiddenIds.has(child.id) && isContentBearingEntry(child)) {
-      next = makeAdjacentPreview(index, child);
+    const childIndex = resolveEntryIndex(baseIndex, child, activeSet);
+    const cand = tryMakeAdjacentPreview(childIndex, child);
+    if (cand) {
+      next = cand;
       break;
     }
     enqueueChildren(child.id);
@@ -844,10 +885,15 @@ export function buildReadPayload(
     return { error: `Invalid ref ${JSON.stringify(params.ref)}${headerHint}; expected "L<n>".` };
   }
   const entryId = index.idByLine.get(line);
-  if (!entryId || index.hiddenIds.has(entryId)) {
+  if (!entryId) {
     return { error: `Node ${formatLine(line)} not found or redacted.` };
   }
   const entry = index.byId.get(entryId)!;
+  const activeSet = activeBranch ? new Set(activeBranch.map((e) => e.id)) : undefined;
+  const readIndex = resolveEntryIndex(index, entry, activeSet);
+  if (index.hiddenIds.has(entryId) || readIndex.hiddenIds.has(entryId)) {
+    return { error: `Node ${formatLine(line)} not found or redacted.` };
+  }
   if (params.offset !== undefined && (!Number.isInteger(params.offset) || params.offset < 1)) {
     return { error: `Invalid offset ${JSON.stringify(params.offset)}; offset is 1-based line number (must be integer >= 1).` };
   }
@@ -860,22 +906,24 @@ export function buildReadPayload(
   if (params.maxChars !== undefined && (!Number.isInteger(params.maxChars) || params.maxChars < 0)) {
     return { error: `Invalid maxChars ${JSON.stringify(params.maxChars)}; must be integer >= 0 (0 for unlimited).` };
   }
-  const fullText = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: true }));
-  if (!isContentBearingEntry(entry) && fullText === "") {
+  const fullText = cleanText(extractNodeText(entry, readIndex.replacements, { includeToolArgs: true }));
+  const entryImages = extractNodeImages(entry, readIndex.replacements);
+  if (fullText.trim().length === 0 && entryImages.length === 0) {
+    const isMetadata = !isContentBearingEntry(entry);
     const customType =
       entry.type === "custom" && typeof (entry as { customType?: unknown }).customType === "string"
         ? (entry as { customType: string }).customType.trim()
         : "";
     const displayRole = customType ? `custom:${customType}` : entryRole(entry);
-    const activeSet = activeBranch ? new Set(activeBranch.map((e) => e.id)) : undefined;
-    const adjacent = findAdjacentContentNodes(index, entry, activeSet);
+    const adjacent = findAdjacentContentNodes(readIndex, index, entry, activeSet);
     const adjParts: string[] = [];
     if (adjacent?.prev) adjParts.push(`prev ${adjacent.prev.ref} (${adjacent.prev.role})`);
     if (adjacent?.next) adjParts.push(`next ${adjacent.next.ref} (${adjacent.next.role})`);
+    const entryKind = isMetadata ? `Non-content metadata entry (${displayRole})` : `Empty entry (${displayRole})`;
     const hint =
       adjParts.length > 0
-        ? `Non-content metadata entry (${displayRole}). Adjacent content: ${adjParts.join(", ")}.`
-        : `Non-content metadata entry (${displayRole}) with no adjacent content nodes.`;
+        ? `${entryKind}. Adjacent content: ${adjParts.join(", ")}.`
+        : `${entryKind} with no adjacent content nodes.`;
     return {
       data: {
         ref: formatLine(line),
@@ -971,10 +1019,10 @@ export function buildReadPayload(
     hint = `Truncated; remaining: ${remParts.join(", ")} (~${estPages} ${pageWord} left). Next: acm.read("${formatLine(line)}", { ${nextArgs.join(", ")} }).`;
   }
 
-  const images = offset === 1 && charOffset === 0 ? extractNodeImages(entry, index.replacements) : [];
+  const images = offset === 1 && charOffset === 0 ? entryImages : [];
   const effects = extractNodeEffects(entry);
   const pages = extractNodePageIds(entry);
-  const callRef = findToolCallRefForResult(index, entry);
+  const callRef = findToolCallRefForResult(readIndex, entry);
 
   return {
     data: {

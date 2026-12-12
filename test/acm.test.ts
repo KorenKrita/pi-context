@@ -6948,4 +6948,228 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(deliveries).not.toContain("prompt_mismatch");
     expect(oldAsst.id).toBeTruthy();
   });
+
+  test("55. A3 regression: acm_read and acm_search preserve verbatim multiline toolCall object args (e.g. write)", async () => {
+    const sm = createFakeSession("sess-a3-multiline-args");
+    const h = createHarness();
+    const readTool = h.tools.get("acm_read")!;
+    const searchTool = h.tools.get("acm_search")!;
+
+    sm.append({ type: "message", message: { role: "user", content: "write helper module" } } as any);
+    const writeCall = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "tc-write-1",
+            name: "write",
+            arguments: {
+              path: "src/example.ts",
+              content: "const payload = 'WRITE_MARKER_BLUE';\n\n  const left = payload.length;\nconsole.log(left);\n",
+            },
+          },
+        ],
+      },
+    } as any);
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const ref = `L${idx.lineById.get(writeCall.id)!}`;
+
+    const readRes = await readTool.execute("tc-r-a3", { ref }, undefined, undefined, { sessionManager: sm });
+    const readData = readRes.structuredContent as any;
+    expect(readData.totalLines).toBeGreaterThanOrEqual(7);
+    expect(readData.text).toContain('{"path":"src/example.ts"}');
+    expect(readData.text).toContain("content:\nconst payload = 'WRITE_MARKER_BLUE';\n\n  const left = payload.length;\nconsole.log(left);\n");
+
+    const lineSlice = await readTool.execute("tc-r-a3-line", { ref, offset: 6, limit: 1 }, undefined, undefined, {
+      sessionManager: sm,
+    });
+    expect((lineSlice.structuredContent as any).text).toBe("  const left = payload.length;");
+
+    const searchRes = await searchTool.execute(
+      "tc-s-a3",
+      { pattern: "\n  const left = payload.length;", literal: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect((searchRes.structuredContent as any).matches.map((m: any) => m.ref)).toEqual([ref]);
+  });
+
+  test("56. A1 regression: acm_path({ from }) on historic archived node enforces unbranched downstream context_edits without borrowing sibling edits", async () => {
+    const sm = createFakeSession("sess-a1-archived-historic");
+    const h = createHarness();
+    const pathTool = h.tools.get("acm_path")!;
+
+    const uShared = sm.append({ type: "message", message: { role: "user", content: "SHARED_SECRET_A" } } as any);
+    const aShared = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "SHARED_REPLY_B" }] },
+    } as any);
+    const aPriv = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "ARCHIVE_PRIVATE_SECRET" }] },
+    } as any);
+    const aHistoric = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "HISTORIC_CHECKPOINT" }] },
+    } as any);
+    sm.append({ type: "context_edit", targetId: uShared.id, replacement: null } as any);
+    sm.append({ type: "context_edit", targetId: aPriv.id, replacement: null } as any);
+    sm.append({
+      type: "context_edit",
+      targetId: aShared.id,
+      replacement: { content: [{ type: "text", text: "ARCHIVE_B_REWRITTEN" }] },
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "ARCHIVE_TIP" }] },
+    } as any);
+
+    // Branch off aShared to a clean active branch
+    sm.leafId = aShared.id;
+    sm.append({ type: "message", message: { role: "user", content: "active continuation" } } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const historicRef = `L${idx.lineById.get(aHistoric.id)!}`;
+    const sharedRef = `L${idx.lineById.get(aShared.id)!}`;
+
+    const nodesRes = await pathTool.execute(
+      "tc-p-a1-nodes",
+      { from: historicRef, view: "nodes", includeText: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    const nodesText = JSON.stringify(nodesRes.structuredContent);
+    expect(nodesText).not.toContain("SHARED_SECRET_A");
+    expect(nodesText).not.toContain("ARCHIVE_PRIVATE_SECRET");
+    expect(nodesText).not.toContain("SHARED_REPLY_B");
+    expect(nodesText).toContain("ARCHIVE_B_REWRITTEN");
+
+    const turnsRes = await pathTool.execute(
+      "tc-p-a1-turns",
+      { from: historicRef, view: "turns", includeText: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    const turnsText = JSON.stringify(turnsRes.structuredContent);
+    expect(turnsText).not.toContain("SHARED_SECRET_A");
+    expect(turnsText).not.toContain("ARCHIVE_PRIVATE_SECRET");
+    expect(turnsText).toContain("ARCHIVE_B_REWRITTEN");
+
+    // Active branch still sees its own unedited shared nodes
+    const activeRes = await pathTool.execute(
+      "tc-p-a1-active",
+      { from: sharedRef, view: "nodes", includeText: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect(JSON.stringify(activeRes.structuredContent)).toContain("SHARED_REPLY_B");
+  });
+
+  test("57. A4 regression: acm_read scopes callRef and adjacent previews to the target node's own branch edits", async () => {
+    const sm = createFakeSession("sess-a4-branch-scoped-read");
+    const h = createHarness();
+    const readTool = h.tools.get("acm_read")!;
+
+    sm.append({ type: "message", message: { role: "user", content: "run tool" } } as any);
+    const callEntry = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-shared-1", name: "read", arguments: { path: "a.ts" } }],
+      },
+    } as any);
+
+    // Archived branch 1: hides callEntry and replaces a shared message before metadata
+    const trHidden = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-shared-1", toolName: "read", content: [{ type: "text", text: "res1" }] },
+    } as any);
+    sm.append({ type: "context_edit", targetId: callEntry.id, replacement: null } as any);
+
+    // Archived branch 2: keeps callEntry visible, replaces a message before metadata
+    sm.leafId = callEntry.id;
+    const trVisible = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-shared-1", toolName: "read", content: [{ type: "text", text: "res2" }] },
+    } as any);
+    const msgBeforeMeta = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "RAW_SHARED_MARKER" }] },
+    } as any);
+    sm.append({
+      type: "context_edit",
+      targetId: msgBeforeMeta.id,
+      replacement: { content: [{ type: "text", text: "ARCHIVE_REPLACEMENT_MARKER" }] },
+    } as any);
+    const archMeta = sm.append({ type: "custom", customType: "review:marker", data: { k: 1 } } as any);
+
+    // Active branch: branches from callEntry and hides callEntry only on the active branch
+    sm.leafId = callEntry.id;
+    sm.append({ type: "context_edit", targetId: callEntry.id, replacement: null } as any);
+    sm.append({ type: "message", message: { role: "user", content: "active branch" } } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const callRefExpected = `L${idx.lineById.get(callEntry.id)!}`;
+    const refTrHidden = `L${idx.lineById.get(trHidden.id)!}`;
+    const refTrVisible = `L${idx.lineById.get(trVisible.id)!}`;
+    const refArchMeta = `L${idx.lineById.get(archMeta.id)!}`;
+
+    // Archived branch 1 hid callEntry -> omit callRef
+    const resHidden = await readTool.execute("tc-r-a4-1", { ref: refTrHidden }, undefined, undefined, { sessionManager: sm });
+    expect((resHidden.structuredContent as any).callRef).toBeUndefined();
+
+    // Archived branch 2 kept callEntry visible even though active branch hid it -> return callRef
+    const resVisible = await readTool.execute("tc-r-a4-2", { ref: refTrVisible }, undefined, undefined, { sessionManager: sm });
+    expect((resVisible.structuredContent as any).callRef).toBe(callRefExpected);
+
+    // Archived metadata adjacent preview uses archived branch replacement, not raw unedited text
+    const resMeta = await readTool.execute("tc-r-a4-3", { ref: refArchMeta }, undefined, undefined, { sessionManager: sm });
+    expect((resMeta.structuredContent as any).adjacent?.prev?.preview).toBe("ARCHIVE_REPLACEMENT_MARKER");
+  });
+
+  test("58. A5 regression: acm_read marks context_edit-emptied replies as nonContent and skips them in adjacent previews", async () => {
+    const sm = createFakeSession("sess-a5-empty-replaced");
+    const h = createHarness();
+    const readTool = h.tools.get("acm_read")!;
+
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "PREV_REAL_CONTENT" } } as any);
+    const emptied = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "TO_BE_EMPTIED" }] },
+    } as any);
+    const editMeta = sm.append({
+      type: "context_edit",
+      targetId: emptied.id,
+      replacement: { content: [] },
+    } as any);
+    const nextReal = sm.append({
+      type: "message",
+      message: { role: "user", content: "NEXT_REAL_CONTENT" },
+    } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const refU1 = `L${idx.lineById.get(u1.id)!}`;
+    const refEmptied = `L${idx.lineById.get(emptied.id)!}`;
+    const refEditMeta = `L${idx.lineById.get(editMeta.id)!}`;
+    const refNext = `L${idx.lineById.get(nextReal.id)!}`;
+
+    const emptiedRes = await readTool.execute("tc-r-a5-1", { ref: refEmptied }, undefined, undefined, { sessionManager: sm });
+    const emptiedData = emptiedRes.structuredContent as any;
+    expect(emptiedData.nonContent).toBe(true);
+    expect(emptiedData.adjacent?.prev?.ref).toBe(refU1);
+    expect(emptiedData.adjacent?.next?.ref).toBe(refNext);
+
+    const metaRes = await readTool.execute("tc-r-a5-2", { ref: refEditMeta }, undefined, undefined, { sessionManager: sm });
+    const metaData = metaRes.structuredContent as any;
+    expect(metaData.nonContent).toBe(true);
+    expect(metaData.adjacent?.prev?.ref).toBe(refU1);
+    expect(metaData.adjacent?.prev?.preview).toContain("PREV_REAL_CONTENT");
+    expect(metaData.adjacent?.next?.ref).toBe(refNext);
+  });
 });
