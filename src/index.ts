@@ -54,6 +54,7 @@ import {
 import {
   DEFAULT_ARCHIVE_HINTS_CONFIG,
   evaluateArchiveHintsWithDiagnostics,
+  isSyntheticUserPrompt,
   normalizePromptKey,
   type ArchiveHint,
   type ArchiveHintsConfig,
@@ -552,6 +553,7 @@ interface CachedArchiveHints {
   leafIdBeforeUser: string | null;
   normalizedPrompt: string;
   hints: ArchiveHint[];
+  delivered?: boolean;
 }
 
 const PI_IMAGE_DIMENSION_NOTES_SUFFIX_RE =
@@ -1488,6 +1490,20 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         return sysResult;
       }
 
+      if (isSyntheticUserPrompt(rawPrompt)) {
+        bumpArchiveEpoch(smKey);
+        archiveHintCache.delete(smKey);
+        emitMetric(ctx, sm, {
+          event: "archive_hints_eval",
+          outcome: "skipped_synthetic_user",
+          elapsedMs: 0,
+          leafIdBeforeUser,
+          promptChars: rawPrompt.length,
+          selectedHints: [],
+        });
+        return sysResult;
+      }
+
       const normalizedPrompt = normalizePromptKey(rawPrompt);
       if (!normalizedPrompt) {
         bumpArchiveEpoch(smKey);
@@ -1660,20 +1676,23 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             : -1;
       if (lastRole !== "user") {
         const pendingCached = archiveHintCache.get(sm as object);
-        if (pendingCached && pendingCached.hints.length > 0) {
-          emitMetric(
-            ctx,
-            sm,
-            {
-              event: "archive_hints_delivery",
-              status: "dropped_non_user_tail",
-              ...(pendingCached.evalRunId ? { evalRunId: pendingCached.evalRunId } : {}),
-              cachedLeafId: pendingCached.leafIdBeforeUser,
-              hintCount: pendingCached.hints.length,
-              tips: pendingCached.hints.map((h) => h.tip),
-            },
-            { entries: allEntries, branch, windowInfo: winInfo },
-          );
+        if (pendingCached) {
+          archiveHintCache.delete(sm as object);
+          if (!pendingCached.delivered && pendingCached.hints.length > 0) {
+            emitMetric(
+              ctx,
+              sm,
+              {
+                event: "archive_hints_delivery",
+                status: "dropped_non_user_tail",
+                ...(pendingCached.evalRunId ? { evalRunId: pendingCached.evalRunId } : {}),
+                cachedLeafId: pendingCached.leafIdBeforeUser,
+                hintCount: pendingCached.hints.length,
+                tips: pendingCached.hints.map((h) => h.tip),
+              },
+              { entries: allEntries, branch, windowInfo: winInfo },
+            );
+          }
         }
       }
       if (lastRole !== "user" && midToolIdx < 0) {
@@ -1826,6 +1845,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         if (matchedCacheRecord) {
           const tips = matchedCacheRecord.hints.map((h) => h.tip);
           if (actuallyInjected) {
+            matchedCacheRecord.delivered = true;
             emitMetric(
               ctx,
               sm,
@@ -2318,6 +2338,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         }
       }
 
+      // Archive hints only apply to the opening user-turn LLM call; clear after any turn completes
+      // so subsequent mid-turn tool loops or steering messages never emit stale delivery metrics.
+      archiveHintCache.delete(sm as object);
       state.turnTools = [];
       if (graftCommitted) return consumedBoundaryDrafts ? { entries: [] } : undefined;
       return undefined;

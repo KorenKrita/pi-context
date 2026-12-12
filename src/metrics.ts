@@ -126,6 +126,7 @@ export type AcmMetricEvent =
         | "cache_hit"
         | "skipped_disabled"
         | "skipped_non_user"
+        | "skipped_synthetic_user"
         | "skipped_empty_prompt"
         | "no_classifier"
         | "timeout"

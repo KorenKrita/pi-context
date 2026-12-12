@@ -6802,4 +6802,150 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(readMeta.adjacent?.prev?.ref).toBe(`L${idx1.lineById.get(forkParentId)!}`);
     expect(readMeta.adjacent?.next?.ref).toBe(`L${idx1.lineById.get(activeChild.id)!}`);
   });
+
+  test("54. L1 archive hints skip host-synthesized user prompts without false positives and clear cache after delivery/turn_end", async () => {
+    const metrics: Array<Record<string, unknown>> = [];
+    const sm = Object.assign(createFakeSession("sess-l1-synthetic-and-cache"), {
+      isPersisted: () => true,
+      getSessionFile: () => undefined,
+    });
+    sm.append({ type: "message", message: { role: "user", content: "Old branch task about review ledger" } } as any);
+    const oldAsst = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "Analyzed review ledger findings." }] },
+    } as any);
+    sm.branchWithSummary(null, "Archived review ledger", { kind: "acm_graft", version: 1, blocks: [] });
+
+    let classifierCalls = 0;
+    let seenRecallsInstructions = "";
+    const mockRegistry = {
+      findOfType: (_type: string, provider: string, id: string) => ({ id, provider, type: "classifier" }),
+      classify: async (_model: any, context: any) => {
+        classifierCalls++;
+        seenRecallsInstructions = String(context?.questions?.recalls_archived?.instructions ?? "");
+        return {
+          stopReason: "stop",
+          model: "jev-latest",
+          answers: {
+            resumes_archived: { type: "bool", probability: 0.1 },
+            recalls_archived: { type: "bool", probability: 0.85 },
+            repeats_dead_end: { type: "bool", probability: 0.05 },
+          },
+        };
+      },
+    };
+
+    const h = createHarness({
+      metrics: { enabled: true, sink: (r) => metrics.push(r as unknown as Record<string, unknown>) },
+      archiveHints: { enabled: true },
+    });
+    const ctx = {
+      sessionManager: sm,
+      model: { provider: "test", id: "m1", contextWindow: 200_000 },
+      modelRegistry: mockRegistry,
+      getContextUsage: () => ({ tokens: 20_000, contextWindow: 200_000, percent: 10 }),
+    };
+
+    // 1. Host-synthesized prompts are skipped with skipped_synthetic_user and zero classifier calls
+    const syntheticPrompts = [
+      '[T3 Code: scheduled task "scheduled-task:abc" sent this prompt, not the user typing in this chat.]\n\nDaily check',
+      '[T3 Code: the agent in T3 thread "b718ef2b" sent this message, not the user.]\n\nCross-thread handoff',
+      "Delegated task node:delegated-task:command%3Amcp%3A123 (child summary) finished",
+      "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished.",
+    ];
+    for (const prompt of syntheticPrompts) {
+      await h.emit(
+        "before_agent_start",
+        { prompt, messageType: "user", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+        ctx,
+      );
+    }
+    expect(classifierCalls).toBe(0);
+    await h.emit("session_shutdown", {}, ctx);
+    const skipOutcomes = metrics.filter((m) => m.event === "archive_hints_eval").map((m) => m.outcome);
+    expect(skipOutcomes).toEqual([
+      "skipped_synthetic_user",
+      "skipped_synthetic_user",
+      "skipped_synthetic_user",
+      "skipped_synthetic_user",
+    ]);
+
+    // 2. Human prompts with <skill ...> wrapper or pasted job notices are NOT skipped
+    await h.emit(
+      "before_agent_start",
+      {
+        prompt: '<skill name="move-37" location="/tmp/SKILL.md">\n# Move 37\n</skill>\n\n`$move-37` review earlier findings',
+        messageType: "user",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      },
+      ctx,
+    );
+    expect(classifierCalls).toBe(1);
+    expect(seenRecallsInstructions).toContain("session history");
+
+    await h.emit(
+      "before_agent_start",
+      {
+        prompt: "这个 [pi-codemode:job-done] job=5dd3ae6d status=exited",
+        messageType: "user",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      },
+      ctx,
+    );
+    expect(classifierCalls).toBe(2);
+
+    // 3. After delivery on user turn, mid-turn toolResult calls and turn_end steering do NOT emit dropped_non_user_tail or prompt_mismatch
+    metrics.length = 0;
+    const realAsk = "Summarize our earlier review ledger findings";
+    await h.emit(
+      "before_agent_start",
+      { prompt: realAsk, messageType: "user", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      ctx,
+    );
+    sm.append({ type: "message", message: { role: "user", content: realAsk } } as any);
+    await h.emit(
+      "context_with_system",
+      { messages: [{ role: "user", content: realAsk }], systemPrompt: "base" },
+      ctx,
+    );
+    const aCall = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }] },
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "ok" }] },
+    } as any);
+    await h.emit(
+      "context_with_system",
+      {
+        messages: [
+          { role: "user", content: realAsk },
+          { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }] },
+          { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "ok" }] },
+        ],
+        systemPrompt: "base",
+      },
+      ctx,
+    );
+    await h.emit(
+      "turn_end",
+      { outcome: "completed", message: { role: "assistant", content: [] }, messageEntryId: aCall.id, toolResults: [] },
+      ctx,
+    );
+    await h.emit(
+      "context_with_system",
+      { messages: [{ role: "user", content: "mid-turn steering message" }], systemPrompt: "base" },
+      ctx,
+    );
+
+    await h.emit("session_shutdown", {}, ctx);
+    const deliveries = metrics.filter((m) => m.event === "archive_hints_delivery").map((m) => m.status);
+    expect(deliveries).toContain("delivered");
+    expect(deliveries).not.toContain("dropped_non_user_tail");
+    expect(deliveries).not.toContain("prompt_mismatch");
+    expect(oldAsst.id).toBeTruthy();
+  });
 });

@@ -258,6 +258,26 @@ const SEMANTIC_KEY_STOPWORDS = new Set([
   "server",
 ]);
 
+const SYNTHETIC_USER_PROMPT_PATTERNS: readonly RegExp[] = [
+  // T3 Code scheduled tasks and cross-thread agent messages explicitly tag themselves as non-user.
+  /^\[T3 Code:[^\]]*\bnot the user\b[^\]]*\]/,
+  // T3 Code orchestrator delegated-task completion callbacks.
+  /^Delegated task\s+node:delegated-task:/,
+  // Host auto-resume prompts injected after interrupted turns.
+  /^Continue where you left off\.\s+Your last turn was cut short\b/,
+];
+
+/**
+ * Identifies host-synthesized prompts delivered with role/messageType "user" so L1 archive hints
+ * skip automated scheduled tasks, subagent callbacks, and auto-resume turns without affecting
+ * human messages (including <skill ...> invocations or pasted job notices).
+ */
+export function isSyntheticUserPrompt(rawPrompt: string): boolean {
+  const trimmed = rawPrompt.trimStart();
+  if (!trimmed) return false;
+  return SYNTHETIC_USER_PROMPT_PATTERNS.some((re) => re.test(trimmed));
+}
+
 export function normalizePromptKey(raw: string): string {
   return cleanText(raw).replace(/\s+/g, " ").trim();
 }
@@ -1143,9 +1163,9 @@ function buildBoolQuestions(): Record<string, ClassifierQuestion> {
     recalls_archived: {
       type: "bool",
       instructions:
-        "Does `current_user_ask` ask to retrieve specific earlier findings stored in `archived_branches` that are absent from `active_branch`?",
+        "Does `current_user_ask` ask to retrieve earlier findings or review/summarize earlier session history stored in `archived_branches` that is absent from `active_branch`?",
       criteria: {
-        true: "User asks about concrete earlier findings, discussions, or file analysis recorded in `archived_branches` that are NOT already stated in `active_branch`",
+        true: "User asks about concrete earlier findings, discussions, or file analysis, or asks to review/summarize the session's earlier timeline or history recorded in `archived_branches` that is NOT already stated in `active_branch`",
         false: "`active_branch` already states the answer, or user is asking a general/fresh question without needing details from `archived_branches`",
       },
     },
