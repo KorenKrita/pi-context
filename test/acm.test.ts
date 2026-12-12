@@ -7172,4 +7172,233 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(metaData.adjacent?.prev?.preview).toContain("PREV_REAL_CONTENT");
     expect(metaData.adjacent?.next?.ref).toBe(refNext);
   });
+
+  test("59. R2 A3 regression: acm_read, acm_path(includeText), and acm_search preserve verbatim CRLF in toolCall args across paging", async () => {
+    const sm = createFakeSession("sess-r2-a3-crlf");
+    const h = createHarness();
+    const readTool = h.tools.get("acm_read")!;
+    const pathTool = h.tools.get("acm_path")!;
+    const searchTool = h.tools.get("acm_search")!;
+
+    const crlfBody = "@echo off\r\n\r\n  echo CRLF_MARKER\r\n";
+    sm.append({ type: "message", message: { role: "user", content: "write batch file" } } as any);
+    const call = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "tc-crlf-1",
+            name: "write",
+            arguments: { path: "win.bat", content: crlfBody },
+          },
+        ],
+      },
+    } as any);
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const ref = `L${idx.lineById.get(call.id)!}`;
+
+    const readRes = await readTool.execute("tc-r-crlf", { ref }, undefined, undefined, { sessionManager: sm });
+    const full = (readRes.structuredContent as any).text as string;
+    expect(full).toContain(crlfBody);
+
+    // Char-paged reassembly preserves exact CRLF bytes
+    let reassembled = "";
+    let curParams: Record<string, unknown> = { ref, maxChars: 18 };
+    for (let i = 0; i < 20; i++) {
+      const page = await readTool.execute(`tc-r-crlf-p${i}`, curParams, undefined, undefined, { sessionManager: sm });
+      const d = page.structuredContent as any;
+      reassembled += d.text;
+      if (!d.next) break;
+      curParams = { ref, ...d.next, maxChars: 18 };
+    }
+    expect(reassembled).toBe(full);
+
+    const pathRes = await pathTool.execute("tc-p-crlf", { view: "nodes", includeText: true }, undefined, undefined, {
+      sessionManager: sm,
+    });
+    const callNode = (pathRes.structuredContent as any).nodes.find((n: any) => n.ref === ref);
+    expect(callNode.text).toContain(crlfBody);
+
+    const searchRes = await searchTool.execute(
+      "tc-s-crlf",
+      { pattern: "@echo off\r\n\r\n  echo CRLF_MARKER\r\n", literal: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect((searchRes.structuredContent as any).matches.map((m: any) => m.ref)).toEqual([ref]);
+  });
+
+  test("60. R2 INC2 regression: code-carrying toolCalls expand other top-level multiline args and multiline descriptions verbatim", async () => {
+    const sm = createFakeSession("sess-r2-inc2-code-multiline");
+    const h = createHarness();
+    const readTool = h.tools.get("acm_read")!;
+    const searchTool = h.tools.get("acm_search")!;
+
+    sm.append({ type: "message", message: { role: "user", content: "save example" } } as any);
+    const call = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "tc-ex-1",
+            name: "save_example",
+            arguments: {
+              description: "Header line\n  Indented desc\n",
+              lang: "ts",
+              sampleInput: "IN_HEAD\n  IN_BODY",
+              expectedOutput: "EXPECTED_HEAD\n  EXPECTED_END",
+              code: "export const x = 1;\n",
+            },
+          },
+        ],
+      },
+    } as any);
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const ref = `L${idx.lineById.get(call.id)!}`;
+
+    const readRes = await readTool.execute("tc-r-inc2", { ref }, undefined, undefined, { sessionManager: sm });
+    const text = (readRes.structuredContent as any).text as string;
+    expect(text).toContain("[toolCall: save_example]\n{\"lang\":\"ts\"}");
+    expect(text).toContain("description:\nHeader line\n  Indented desc\n");
+    expect(text).toContain("sampleInput:\nIN_HEAD\n  IN_BODY");
+    expect(text).toContain("expectedOutput:\nEXPECTED_HEAD\n  EXPECTED_END");
+    expect(text).toContain("export const x = 1;\n");
+
+    const s1 = await searchTool.execute(
+      "tc-s-inc2-1",
+      { pattern: "EXPECTED_HEAD\n  EXPECTED_END", literal: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect((s1.structuredContent as any).matches.map((m: any) => m.ref)).toEqual([ref]);
+
+    const s2 = await searchTool.execute(
+      "tc-s-inc2-2",
+      { pattern: "Header line\n  Indented desc\n", literal: true },
+      undefined,
+      undefined,
+      { sessionManager: sm },
+    );
+    expect((s2.structuredContent as any).matches.map((m: any) => m.ref)).toEqual([ref]);
+  });
+
+  test("61. R2 A5 regression: T3 restart cancel note + User message body triggers L1 evaluation while standalone/auto-resume stay skipped", async () => {
+    const sm = createFakeSession("sess-r2-a5-cancel-note");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "audit cache keys" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Found cache bug" }] } } as any);
+    sm.leafId = u1.parentId ?? null;
+    sm.append({ type: "message", message: { role: "user", content: "fresh active thread" } } as any);
+
+    const h = createHarness({
+      archiveHints: { enabled: true, provider: "typesafe", model: "jev-latest", threshold: 0.65 },
+    });
+    let classifyCount = 0;
+    const ctx: any = {
+      sessionManager: sm,
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest" }),
+        classify: async () => {
+          classifyCount++;
+          return {
+            stopReason: "stop",
+            answers: {
+              resumes_archived: { type: "bool", probability: 0.9 },
+              recalls_archived: { type: "bool", probability: 0.8 },
+              repeats_dead_end: { type: "bool", probability: 0.05 },
+            },
+          };
+        },
+      },
+    };
+    const cancelNote =
+      "Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:\n- shell: Cache check (id local-cache-check)";
+
+    // Standalone cancel note -> skipped
+    await h.emit("before_agent_start", { prompt: cancelNote, messageType: "user", systemPrompt: "base", systemPromptOptions: { sections: {} } }, ctx);
+    // Cancel note + auto-resume -> skipped
+    await h.emit(
+      "before_agent_start",
+      {
+        prompt: `${cancelNote}\n\nContinue where you left off. Your last turn was cut short, so verify before repeating.`,
+        messageType: "user",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      },
+      ctx,
+    );
+    expect(classifyCount).toBe(0);
+
+    // Cancel note + real User message body -> evaluated
+    await h.emit(
+      "before_agent_start",
+      {
+        prompt: `${cancelNote}\n\nUser message:\nPlease resume the earlier cache key audit.`,
+        messageType: "user",
+        systemPrompt: "base",
+        systemPromptOptions: { sections: {} },
+      },
+      ctx,
+    );
+    expect(classifyCount).toBe(1);
+  });
+
+  test("62. R2 A4 regression: acm_read adjacent previews enforce direct-read visibility across redacted archived fork ancestors", async () => {
+    const sm = createFakeSession("sess-r2-a4-adjacent-redact");
+    const h = createHarness();
+    const readTool = h.tools.get("acm_read")!;
+
+    const rootUser = sm.append({ type: "message", message: { role: "user", content: "start" } } as any);
+    const prevVisible = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "VISIBLE_PREV" }] },
+    } as any);
+    const emptied = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "TO_EMPTY" }] },
+    } as any);
+    sm.append({ type: "context_edit", targetId: emptied.id, replacement: { content: [] } } as any);
+    const forkRedacted = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "ARCHIVED_REDACTED_MARKER" }] },
+    } as any);
+    // Archived sub-branch 1: hides forkRedacted
+    sm.append({ type: "context_edit", targetId: forkRedacted.id, replacement: null } as any);
+    // Archived sub-branch 2: has visible descendant after forkRedacted
+    sm.leafId = forkRedacted.id;
+    const readableChild = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "READABLE_DESCENDANT" }] },
+    } as any);
+    // Active branch forks from rootUser
+    sm.leafId = rootUser.id;
+    sm.append({ type: "message", message: { role: "user", content: "active side" } } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const refEmptied = `L${idx.lineById.get(emptied.id)!}`;
+    const refPrev = `L${idx.lineById.get(prevVisible.id)!}`;
+    const refForkRedacted = `L${idx.lineById.get(forkRedacted.id)!}`;
+    const refChild = `L${idx.lineById.get(readableChild.id)!}`;
+
+    // Direct read rejects forkRedacted
+    const directRes = await readTool.execute("tc-r-a4-dir", { ref: refForkRedacted }, undefined, undefined, {
+      sessionManager: sm,
+    });
+    expect(directRes.isError).toBe(true);
+
+    // Adjacent navigation from emptied archived reply skips forkRedacted and resolves to readableChild
+    const emptyRes = await readTool.execute("tc-r-a4-emp", { ref: refEmptied }, undefined, undefined, {
+      sessionManager: sm,
+    });
+    const data = emptyRes.structuredContent as any;
+    expect(data.nonContent).toBe(true);
+    expect(data.adjacent?.prev?.ref).toBe(refPrev);
+    expect(data.adjacent?.next?.ref).toBe(refChild);
+    expect(JSON.stringify(data)).not.toContain("ARCHIVED_REDACTED_MARKER");
+  });
 });

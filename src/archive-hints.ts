@@ -263,21 +263,34 @@ const SYNTHETIC_USER_PROMPT_PATTERNS: readonly RegExp[] = [
   /^\[T3 Code:[^\]]*\bnot (?:from )?the user\b[^\]]*\]/,
   // T3 Code orchestrator single and batched delegated-task completion callbacks.
   /^Delegated tasks?\s+node:delegated-task:/,
-  // T3 Code server-restart / provider-exit cancelled-background-work notes (standalone or prepended to auto-resume prompts).
-  /^Note:\s+(?:the T3 server restarted|the agent runtime process exited),\s+and this background work was cancelled before it finished\./,
   // Host auto-resume prompts injected after interrupted turns.
   /^Continue where you left off\.\s+Your last turn was cut short\b/,
 ];
 
+// T3 Code server-restart / provider-exit cancelled-background-work note (standalone, prepended to auto-resume,
+// or prepended with "\n\nUser message:\n<body...>" before a real human turn).
+const RESTART_CANCELLED_NOTE_RE =
+  /^Note:\s+(?:the T3 server restarted|the agent runtime process exited),\s+and this background work was cancelled before it finished\.[^\r\n]*(?:\r?\n- [^\r\n]*)*(?:\r?\n\r?\n([\s\S]*))?$/;
+
 /**
  * Identifies host-synthesized prompts delivered with role/messageType "user" so L1 archive hints
  * skip automated scheduled tasks, subagent callbacks, and auto-resume turns without affecting
- * human messages (including <skill ...> invocations or pasted job notices).
+ * human messages (including <skill ...> invocations, pasted job notices, or human turns preceded by
+ * a T3 cancelled-background-work note and `User message:` body).
  */
 export function isSyntheticUserPrompt(rawPrompt: string): boolean {
   const trimmed = rawPrompt.trimStart();
   if (!trimmed) return false;
-  return SYNTHETIC_USER_PROMPT_PATTERNS.some((re) => re.test(trimmed));
+  if (SYNTHETIC_USER_PROMPT_PATTERNS.some((re) => re.test(trimmed))) return true;
+  const noteMatch = RESTART_CANCELLED_NOTE_RE.exec(trimmed);
+  if (!noteMatch) return false;
+  const trailing = noteMatch[1];
+  if (!trailing) return true;
+  const userSectionMatch = /^User message:\r?\n([\s\S]*)$/.exec(trailing);
+  if (!userSectionMatch) return true;
+  const userBody = userSectionMatch[1]!.trimStart();
+  if (!userBody) return true;
+  return SYNTHETIC_USER_PROMPT_PATTERNS.some((re) => re.test(userBody));
 }
 
 export function normalizePromptKey(raw: string): string {

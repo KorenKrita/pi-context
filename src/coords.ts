@@ -36,8 +36,12 @@ export function parseLineRef(raw: string): number | null {
   return Number.isSafeInteger(n) && n >= 2 ? n : null;
 }
 
+function stripControlChars(s: string): string {
+  return s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "");
+}
+
 export function cleanText(s: string): string {
-  return s.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "");
+  return stripControlChars(s.replace(/\r\n?/g, "\n"));
 }
 
 export function previewText(s: string, max = 180): string {
@@ -341,9 +345,10 @@ function safeJsonStringify(value: unknown): string {
 
 function formatToolCallBlock(name: string, args: unknown, includeToolArgs: boolean): string {
   const rec = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
-  const rawDesc = rec && typeof rec.description === "string" ? rec.description.trim() : "";
-  const desc = rawDesc ? ` (${rawDesc})` : "";
-  const header = `[toolCall: ${name}${desc}]`;
+  const rawDesc = rec && typeof rec.description === "string" ? rec.description : undefined;
+  const isMultilineDesc = rawDesc !== undefined && (rawDesc.includes("\n") || rawDesc.includes("\r"));
+  const headerDesc = rawDesc !== undefined && !isMultilineDesc && rawDesc.trim() ? ` (${rawDesc.trim()})` : "";
+  const header = `[toolCall: ${name}${headerDesc}]`;
   if (!includeToolArgs || args === undefined || args === null) return header;
 
   if (typeof args === "string") {
@@ -353,29 +358,24 @@ function formatToolCallBlock(name: string, args: unknown, includeToolArgs: boole
     return `${header}\n${safeJsonStringify(args)}`;
   }
 
-  const otherEntries = Object.entries(rec).filter(([k, v]) => k !== "description" && v !== undefined);
+  const otherEntries = Object.entries(rec).filter(
+    ([k, v]) => (k !== "description" || isMultilineDesc) && v !== undefined,
+  );
   if (otherEntries.length === 0) return header;
 
-  // Render code-carrying tool calls (e.g. codemode) as verbatim multi-line code so line paging and search stay natural.
-  if (typeof rec.code === "string") {
-    const extraEntries = otherEntries.filter(([k]) => k !== "code");
-    const extraLine = extraEntries.length > 0 ? safeJsonStringify(Object.fromEntries(extraEntries)) : "";
-    const parts = [header];
-    if (extraLine) parts.push(extraLine);
-    if (rec.code.length > 0) parts.push(rec.code);
-    return parts.join("\n");
-  }
-
+  const hasCode = typeof rec.code === "string";
+  const entriesToSplit = hasCode ? otherEntries.filter(([k]) => k !== "code") : otherEntries;
   const multilineEntries: Array<[string, string]> = [];
   const inlineEntries: Array<[string, unknown]> = [];
-  for (const [k, v] of otherEntries) {
+  for (const [k, v] of entriesToSplit) {
     if (typeof v === "string" && (v.includes("\n") || v.includes("\r"))) {
       multilineEntries.push([k, v]);
     } else {
       inlineEntries.push([k, v]);
     }
   }
-  if (multilineEntries.length > 0) {
+
+  if (hasCode || multilineEntries.length > 0) {
     const parts = [header];
     if (inlineEntries.length > 0) {
       parts.push(safeJsonStringify(Object.fromEntries(inlineEntries)));
@@ -383,23 +383,27 @@ function formatToolCallBlock(name: string, args: unknown, includeToolArgs: boole
     for (const [k, v] of multilineEntries) {
       parts.push(`${k}:\n${v}`);
     }
+    if (hasCode && (rec.code as string).length > 0) {
+      parts.push(rec.code as string);
+    }
     return parts.join("\n");
   }
 
   return `${header}\n${safeJsonStringify(Object.fromEntries(otherEntries))}`;
 }
 
-function contentToText(raw: unknown, includeToolArgs = false): string {
-  if (typeof raw === "string") return raw;
+function contentToText(raw: unknown, includeToolArgs = false, preserveToolArgEol = false): string {
+  if (typeof raw === "string") return preserveToolArgEol ? cleanText(raw) : raw;
   if (!Array.isArray(raw)) return "";
   const parts: string[] = [];
   for (const block of raw) {
     if (!block || typeof block !== "object") continue;
     const b = block as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown };
     if (b.type === "text" && typeof b.text === "string") {
-      parts.push(b.text);
+      parts.push(preserveToolArgEol ? cleanText(b.text) : b.text);
     } else if (b.type === "toolCall" && typeof b.name === "string") {
-      parts.push(formatToolCallBlock(b.name, b.arguments, includeToolArgs));
+      const rendered = formatToolCallBlock(b.name, b.arguments, includeToolArgs);
+      parts.push(preserveToolArgEol ? stripControlChars(rendered) : rendered);
     } else if (b.type === "image") {
       parts.push("[image]");
     }
@@ -410,6 +414,8 @@ function contentToText(raw: unknown, includeToolArgs = false): string {
 export interface ExtractNodeTextOptions {
   /** Include serialized toolCall arguments/code (used by acm.read / acm.search; kept off for previews/summaries). */
   includeToolArgs?: boolean;
+  /** Clean non-toolCall text normally (CRLF->LF) while preserving verbatim EOLs inside rendered toolCall arguments. */
+  preserveToolArgEol?: boolean;
 }
 
 export function extractNodeText(
@@ -418,25 +424,27 @@ export function extractNodeText(
   options?: ExtractNodeTextOptions,
 ): string {
   const includeToolArgs = options?.includeToolArgs === true;
+  const preserveToolArgEol = options?.preserveToolArgEol === true;
+  const norm = (s: string) => (preserveToolArgEol ? cleanText(s) : s);
   if (replacements?.has(entry.id)) {
-    return contentToText(replacements.get(entry.id), includeToolArgs);
+    return contentToText(replacements.get(entry.id), includeToolArgs, preserveToolArgEol);
   }
   if (entry.type === "label") {
     const label = (entry as { label?: unknown }).label;
-    return typeof label === "string" && label.trim() ? `[label: ${label.trim()}]` : "";
+    return typeof label === "string" && label.trim() ? norm(`[label: ${label.trim()}]`) : "";
   }
   if (entry.type === "branch_summary" || entry.type === "compaction") {
-    return entry.summary ?? "";
+    return norm(entry.summary ?? "");
   }
   if (entry.type === "custom_message") {
-    return contentToText(entry.content, includeToolArgs);
+    return contentToText(entry.content, includeToolArgs, preserveToolArgEol);
   }
   if (entry.type === "message") {
     const msg = entry.message as { role?: string; content?: unknown; command?: string; output?: string };
     if (msg.role === "bashExecution") {
-      return [msg.command ? `$ ${msg.command}` : "", msg.output ?? ""].filter(Boolean).join("\n");
+      return norm([msg.command ? `$ ${msg.command}` : "", msg.output ?? ""].filter(Boolean).join("\n"));
     }
-    return contentToText(msg.content, includeToolArgs);
+    return contentToText(msg.content, includeToolArgs, preserveToolArgEol);
   }
   return "";
 }

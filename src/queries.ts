@@ -419,7 +419,9 @@ export function buildPathPayload(
     }
 
     const line = pathIndex.lineById.get(entry.id)!;
-    const rawText = cleanText(extractNodeText(entry, pathIndex.replacements, { includeToolArgs: includeText }));
+    const rawText = includeText
+      ? extractNodeText(entry, pathIndex.replacements, { includeToolArgs: true, preserveToolArgEol: true })
+      : cleanText(extractNodeText(entry, pathIndex.replacements, { includeToolArgs: false }));
     const images = extractNodeImages(entry, pathIndex.replacements);
     const effects = extractNodeEffects(entry);
     const pages = extractNodePageIds(entry);
@@ -763,12 +765,18 @@ interface AdjacentNodePreview {
   preview: string;
 }
 
-function tryMakeAdjacentPreview(index: SessionIndex, entry: SessionEntry): AdjacentNodePreview | undefined {
-  if (index.hiddenIds.has(entry.id) || !isContentBearingEntry(entry)) return undefined;
-  const text = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: true }));
-  const images = extractNodeImages(entry, index.replacements);
+function tryMakeAdjacentPreview(
+  nodeIndex: SessionIndex,
+  baseIndex: SessionIndex,
+  entry: SessionEntry,
+): AdjacentNodePreview | undefined {
+  if (baseIndex.hiddenIds.has(entry.id) || nodeIndex.hiddenIds.has(entry.id) || !isContentBearingEntry(entry)) {
+    return undefined;
+  }
+  const text = cleanText(extractNodeText(entry, nodeIndex.replacements, { includeToolArgs: true }));
+  const images = extractNodeImages(entry, nodeIndex.replacements);
   if (text.trim().length === 0 && images.length === 0) return undefined;
-  const line = index.lineById.get(entry.id)!;
+  const line = nodeIndex.lineById.get(entry.id)!;
   return {
     ref: formatLine(line),
     role: entryRole(entry),
@@ -789,7 +797,7 @@ function findAdjacentContentNodes(
     seenUp.add(curParentId);
     const parent = readIndex.byId.get(curParentId);
     if (!parent) break;
-    const cand = tryMakeAdjacentPreview(readIndex, parent);
+    const cand = tryMakeAdjacentPreview(readIndex, baseIndex, parent);
     if (cand) {
       prev = cand;
       break;
@@ -831,7 +839,7 @@ function findAdjacentContentNodes(
     const child = baseIndex.byId.get(cid);
     if (!child) continue;
     const childIndex = resolveEntryIndex(baseIndex, child, activeSet);
-    const cand = tryMakeAdjacentPreview(childIndex, child);
+    const cand = tryMakeAdjacentPreview(childIndex, baseIndex, child);
     if (cand) {
       next = cand;
       break;
@@ -906,7 +914,7 @@ export function buildReadPayload(
   if (params.maxChars !== undefined && (!Number.isInteger(params.maxChars) || params.maxChars < 0)) {
     return { error: `Invalid maxChars ${JSON.stringify(params.maxChars)}; must be integer >= 0 (0 for unlimited).` };
   }
-  const fullText = cleanText(extractNodeText(entry, readIndex.replacements, { includeToolArgs: true }));
+  const fullText = extractNodeText(entry, readIndex.replacements, { includeToolArgs: true, preserveToolArgEol: true });
   const entryImages = extractNodeImages(entry, readIndex.replacements);
   if (fullText.trim().length === 0 && entryImages.length === 0) {
     const isMetadata = !isContentBearingEntry(entry);
@@ -916,6 +924,7 @@ export function buildReadPayload(
         : "";
     const displayRole = customType ? `custom:${customType}` : entryRole(entry);
     const adjacent = findAdjacentContentNodes(readIndex, index, entry, activeSet);
+    const callRef = findToolCallRefForResult(readIndex, entry);
     const adjParts: string[] = [];
     if (adjacent?.prev) adjParts.push(`prev ${adjacent.prev.ref} (${adjacent.prev.role})`);
     if (adjacent?.next) adjParts.push(`next ${adjacent.next.ref} (${adjacent.next.role})`);
@@ -928,6 +937,7 @@ export function buildReadPayload(
       data: {
         ref: formatLine(line),
         role: displayRole,
+        ...(callRef ? { callRef } : {}),
         nonContent: true as const,
         ...(adjacent ? { adjacent } : {}),
         totalLines: 0,
@@ -1238,7 +1248,7 @@ export function buildSearchPayload(
       }
     }
 
-    const text = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: true }));
+    const text = extractNodeText(entry, index.replacements, { includeToolArgs: true, preserveToolArgEol: true });
     const idx = matcher(text);
     if (idx < 0) continue;
 
