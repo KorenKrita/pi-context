@@ -244,6 +244,7 @@ interface SessionMetricState {
   runSystemPromptOptions: { hiddenTools?: unknown } | null;
   pendingInputSource: string | null;
   runRealUserTriggered: boolean;
+  runExtensionUserTriggered: boolean;
   runLeafIdBeforeUser: string | null;
 }
 
@@ -779,6 +780,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           runSystemPromptOptions: null,
           pendingInputSource: null,
           runRealUserTriggered: false,
+          runExtensionUserTriggered: false,
           runLeafIdBeforeUser: null,
         };
         metricStates.set(smKey, state);
@@ -1643,6 +1645,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         !isSyntheticUserPrompt(rawPrompt) &&
         normalizePromptKey(rawPrompt).length > 0;
       state.runRealUserTriggered = isRealHumanUserTrigger;
+      state.runExtensionUserTriggered = ev.messageType === "user" && inputSource === "extension";
       state.runLeafIdBeforeUser = leafIdBeforeUser;
       const persisted = isSessionPersisted(sm);
       void ambientJev.hydrateIfPersisted(smKey, sm.getSessionId(), persisted);
@@ -1789,6 +1792,19 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const allEntries = sm.getEntries();
       const branch = sm.getBranch();
       const sessionId = sm.getSessionId();
+      if (state.runExtensionUserTriggered) {
+        const afterIdx = state.runLeafIdBeforeUser
+          ? branch.findIndex((e) => e.id === state.runLeafIdBeforeUser)
+          : -1;
+        for (let i = afterIdx + 1; i < branch.length; i++) {
+          const e = branch[i]!;
+          if (e.type === "message" && e.message.role === "user") {
+            ambientJev.markExtensionUserEntry(sm as object, sessionId, isSessionPersisted(sm), e.id);
+            state.runExtensionUserTriggered = false;
+            break;
+          }
+        }
+      }
       const winInfo = resolveContextWindowInfo(ctx);
 
       // Project ACM graft branch_summary entries inside context_with_system so Pi never runs

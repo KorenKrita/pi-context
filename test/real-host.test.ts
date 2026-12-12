@@ -1272,4 +1272,115 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+
+  test("R2 A1/A2/A3/A4/INC1-INC3 (real host): ancestor-anchor continuation, recursive active-turn check, post-reply custom_message boundary, and extension sendUserMessage exclusion", async () => {
+    let extPi: Parameters<ExtensionFactory>[0] | null = null;
+    const extFactory: ExtensionFactory = (pi) => {
+      extPi = pi;
+    };
+    const queue: ScriptedReply[] = [
+      // Turn 1 (A3): nextTurn custom_message arrives before human reply, then independent followUp custom run runs after reply
+      { text: "HUMAN_CHECKLIST_DONE" },
+      { text: "BACKGROUND_BUILD_STATUS" },
+      // Turn 2 (A4): extension sendUserMessage turn (must NOT become next_user_turn)
+      { text: "Workflow recorded." },
+      // Turn 3 (A4): real human retraction
+      { text: "Manifest noted." },
+      // Turn 4 (A1/INC2): two consecutive mid-turn grafts carrying u1 + u2(ext) + u3(retract) as references while continuing a new task via synthesis
+      { tool: "acm_graft", id: "r2-g1", args: { to: "root", headline: "Carry refs", payload: [], forceRoot: true } },
+      { tool: "acm_graft", id: "r2-g2", args: { to: "before_current_turn", headline: "Second hop", payload: [] } },
+      { text: "NEW_TASK_FINAL" },
+      // Turn 5 (A1/A3/A4 check): drop u1 while retaining u2(ext) + u3(retract) -> u1 gets HUMAN_CHECKLIST_DONE & next_user_turn=u3
+      { tool: "acm_graft", id: "r2-g3", args: { to: "root", headline: "Drop u1", payload: [], forceRoot: true } },
+      { text: "Dropped u1." },
+      // Turn 6 (A2): read toolResult -> mid-turn graft anchored on that toolResult (L<n> ancestor) carrying current_user -> ANCESTOR_CONT
+      { tool: "read", id: "r2-rd", args: { path: "README.md" } },
+      { tool: "acm_graft", id: "r2-g4", args: { to: "PLACEHOLDER", headline: "Ancestor hop", payload: [{ ref: "current_user" }, { text: "Keep going." }] } },
+      { text: "ANCESTOR_CONTINUATION_DONE" },
+      // Turn 7 (A2 check): drop Turn 6 -> must read ANCESTOR_CONTINUATION_DONE
+      { tool: "acm_graft", id: "r2-g5", args: { to: "root", headline: "Finish", payload: [{ ref: "current_user" }, { text: "Next." }], forceRoot: true } },
+      { text: "All done." },
+    ];
+
+    const host = await createRealPiHost({
+      queue,
+      extraFactories: [extFactory],
+      ambientJev: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const out: Record<string, unknown> = {};
+        for (const [k, q] of Object.entries(qs)) {
+          if (q.type === "choice") {
+            const ks = Object.keys(q.criteria ?? {});
+            const chosen = ks.includes("completed") ? "completed" : ks[0]!;
+            out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.94 : 0.03])), confidence: 0.94 };
+          } else if (q.type === "noul") {
+            const p = k === "payload_covers_dropped" || k === "defers_future_topic" ? 0.95 : 0.05;
+            out[k] = { type: "noul", noul: p };
+          }
+        }
+        return out;
+      },
+    });
+
+    try {
+      // A3: queue nextTurn auxiliary custom_message before Turn 1, then run independent extension follow-up after Turn 1
+      extPi!.sendMessage({ customType: "aux_ref", content: "Checklist ref.", display: false }, { deliverAs: "nextTurn" });
+      await host.session.prompt("Check old checklist before publishing.");
+      const u1 = host.sm.getBranch().find((e) => e.type === "message" && e.message.role === "user")!;
+      await host.session.sendCustomMessage(
+        { customType: "bg_status", content: "Check nightly build.", display: false },
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+
+      // A4: extension sendUserMessage between human Turn 1 and human retraction Turn 3
+      await host.session.sendUserMessage("Automated workflow follow-up message.");
+      const uExt = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      await host.session.prompt("Withdraw checklist; use manifest instead.");
+      const uRetract = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+
+      const idx0 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      const u1Ref = `L${idx0.lineById.get(u1.id)!}`;
+      const uExtRef = `L${idx0.lineById.get(uExt.id)!}`;
+      const uRetractRef = `L${idx0.lineById.get(uRetract.id)!}`;
+
+      // A1/INC2: two mid-turn grafts carrying u1 as historical ref while working on new task via synthesis
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ ref: u1Ref }, { ref: uExtRef }, { ref: uRetractRef }, { text: "Verify artifacts." }];
+      (queue[1] as { args: Record<string, unknown> }).args.payload = [{ ref: u1Ref }, { ref: uExtRef }, { ref: uRetractRef }, { text: "Continue artifacts." }];
+      await host.session.prompt("Verify build artifacts now.");
+
+      // Inspect preflight dropping u1 while keeping uExt and uRetract
+      (queue[0] as { args: Record<string, unknown> }).args.payload = [{ ref: uExtRef }, { ref: uRetractRef }, { ref: "current_user" }, { text: "Keep manifest." }];
+      const beforeCheck = host.llm.systemOneRequests.length;
+      await host.session.prompt("Proceed with manifest only.");
+      const req1 = host.llm.systemOneRequests.slice(beforeCheck).find((r) => Boolean((r.questions as Record<string, unknown>)?.dropped_has_open_obligation));
+      expect(req1).toBeTruthy();
+      const d1 = (req1!.state as Record<string, unknown>).dropped_user_turns as Record<string, Record<string, string>>;
+      expect(d1[u1Ref]?.assistant_reply_end).toBe("HUMAN_CHECKLIST_DONE");
+      expect(d1[u1Ref]?.assistant_reply_end).not.toContain("BACKGROUND_BUILD_STATUS");
+      expect(d1[u1Ref]?.assistant_reply_end).not.toContain("NEW_TASK_FINAL");
+      expect(d1[u1Ref]?.next_user_turn).toContain(`${uRetractRef}:`);
+      expect(d1[u1Ref]?.next_user_turn).not.toContain(uExtRef);
+
+      // A2: mid-turn graft anchored on same-turn safe toolResult L<n> carrying current_user
+      const beforeT6 = host.sm.getEntries().length;
+      // Entries start at L2: user=(beforeT6+2), asst=(beforeT6+3), toolResult=(beforeT6+4)
+      const expectedTrLine = beforeT6 + 4;
+      (queue[1] as { args: Record<string, unknown> }).args.to = `L${expectedTrLine}`;
+      await host.session.prompt("Inspect README and finish summary.");
+      const u6 = [...host.sm.getEntries()].reverse().find(
+        (e) => e.type === "message" && e.message.role === "user" && JSON.stringify(e.message.content).includes("Inspect README"),
+      )!;
+      const u6Ref = `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch()).lineById.get(u6.id)!}`;
+
+      const beforeA2 = host.llm.systemOneRequests.length;
+      await host.session.prompt("Switch to final topic.");
+      const reqA2 = host.llm.systemOneRequests.slice(beforeA2).find((r) => Boolean((r.questions as Record<string, unknown>)?.dropped_has_open_obligation));
+      expect(reqA2).toBeTruthy();
+      const dA2 = (reqA2!.state as Record<string, unknown>).dropped_user_turns as Record<string, Record<string, string>>;
+      expect(dA2[u6Ref]?.assistant_reply_end).toBe("ANCESTOR_CONTINUATION_DONE");
+    } finally {
+      await host.dispose();
+    }
+  });
 });

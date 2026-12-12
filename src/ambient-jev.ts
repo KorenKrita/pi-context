@@ -202,12 +202,18 @@ function scanTurnReply(
   activeIndex: SessionIndex,
 ): string {
   let reply = "";
+  let turnReplied = false;
   for (let i = startIdx; i < path.length; i++) {
     const e = path[i]!;
     // Check turn boundaries BEFORE visibility filtering so a hidden user turn never bleeds its reply into the prior turn.
-    // Skip custom_message (e.g. host nextTurn auxiliary context) without breaking the human turn.
+    // Skip pre-reply custom_message (e.g. host nextTurn auxiliary context), but stop on custom_message after the turn's
+    // final reply so an independent follow-up extension run cannot overwrite the human turn's answer.
     if ((e.type === "message" && e.message.role === "user") || e.type === "branch_summary") {
       break;
+    }
+    if (e.type === "custom_message") {
+      if (turnReplied) break;
+      continue;
     }
     if (viewIndex.hiddenIds.has(e.id) || activeIndex.hiddenIds.has(e.id) || isExcludedBashExecution(e)) {
       continue;
@@ -218,6 +224,7 @@ function scanTurnReply(
       const reps = activeIndex.replacements.has(e.id) ? activeIndex.replacements : viewIndex.replacements;
       const t = extractAssistantText(e, reps).trim();
       if (t) reply = t;
+      if (stopReason !== "toolUse") turnReplied = true;
     }
   }
   return reply;
@@ -226,6 +233,8 @@ function scanTurnReply(
 function findActiveUserIdAtTail(
   effective: readonly SessionEntry[],
   viewIndex: SessionIndex,
+  rootIndex: SessionIndex,
+  seenSummaries = new Set<string>(),
 ): string | null {
   for (let i = effective.length - 1; i >= 0; i--) {
     const e = effective[i]!;
@@ -233,19 +242,18 @@ function findActiveUserIdAtTail(
       return e.id;
     }
     if (e.type === "branch_summary" && !viewIndex.hiddenIds.has(e.id)) {
+      if (seenSummaries.has(e.id)) return null;
+      seenSummaries.add(e.id);
+      const fromId = (e as { fromId?: unknown }).fromId;
+      if (typeof fromId !== "string" || !fromId || fromId === "root") return null;
+      const fromPath = getPathToEntry(rootIndex.byId, fromId);
+      if (fromPath.length === 0) return null;
+      const fromView = createBranchIndexView(rootIndex, fromPath);
+      const prevActive = findActiveUserIdAtTail(sliceEffectiveBranch(fromPath), fromView, rootIndex, seenSummaries);
+      if (!prevActive) return null;
       const carried = new Set<string>();
       collectCarriedUserIdsInGraft(viewIndex, e, carried);
-      let latestId: string | null = null;
-      let latestLine = -1;
-      for (const id of carried) {
-        if (viewIndex.hiddenIds.has(id)) continue;
-        const ln = viewIndex.lineById.get(id) ?? -1;
-        if (ln > latestLine) {
-          latestLine = ln;
-          latestId = id;
-        }
-      }
-      if (latestId) return latestId;
+      return carried.has(prevActive) && !viewIndex.hiddenIds.has(prevActive) ? prevActive : null;
     }
   }
   return null;
@@ -259,13 +267,9 @@ function extractDroppedTurnReply(
   const seenSummaries = new Set<string>();
 
   const searchPath = (path: readonly SessionEntry[], viewIndex: SessionIndex): string => {
-    const pos = path.findIndex((e) => e.id === entryId);
-    if (pos >= 0) {
-      return scanTurnReply(path, pos + 1, viewIndex, index);
-    }
-
-    // Locate the latest branch_summary on this path that carries entryId verbatim, then trace its fromId source branch.
-    // Only attribute post-graft replies immediately after that summary to entryId when entryId was the active turn at fromId.
+    // Check carrying summaries newest-first so mid-turn grafts anchored on a same-turn ancestor (where entryId
+    // is still physically on path) or repeated references (where an earlier summary still carries the reply)
+    // resolve post-graft continuations and full source-branch replies before falling back to direct scan.
     for (let i = path.length - 1; i >= 0; i--) {
       const e = path[i]!;
       if (e.type !== "branch_summary" || viewIndex.hiddenIds.has(e.id) || index.hiddenIds.has(e.id)) continue;
@@ -281,7 +285,7 @@ function extractDroppedTurnReply(
         if (sourcePath.length > 0) {
           const sourceView = createBranchIndexView(index, sourcePath);
           const sourceEffective = sliceEffectiveBranch(sourcePath);
-          if (findActiveUserIdAtTail(sourceEffective, sourceView) === entryId) {
+          if (findActiveUserIdAtTail(sourceEffective, sourceView, index) === entryId) {
             const postGraftReply = scanTurnReply(path, i + 1, viewIndex, index);
             if (postGraftReply) return postGraftReply;
           }
@@ -289,7 +293,11 @@ function extractDroppedTurnReply(
           if (found) return found;
         }
       }
-      break;
+    }
+
+    const pos = path.findIndex((e) => e.id === entryId);
+    if (pos >= 0) {
+      return scanTurnReply(path, pos + 1, viewIndex, index);
     }
     return "";
   };
@@ -629,6 +637,7 @@ interface SessionAmbientState {
   turnTags: Map<string, TurnTagRecord>;
   departedBranches: Map<string, DepartedBranchIndexEntry>;
   slot2ByBoundary: Map<string, string | null>;
+  extensionUserIds: Set<string>;
   saveTimer: ReturnType<typeof setTimeout> | null;
   dirty: boolean;
 }
@@ -673,6 +682,7 @@ export class AmbientJevCoordinator {
         turnTags: new Map(),
         departedBranches: new Map(),
         slot2ByBoundary: new Map(),
+        extensionUserIds: new Set(),
         saveTimer: null,
         dirty: false,
       };
@@ -904,6 +914,10 @@ export class AmbientJevCoordinator {
   }
 
   /** Builds a synchronous ViewportAmbientContext snapshot for <acm_view> rendering (0ms). */
+  markExtensionUserEntry(smKey: object, sessionId: string, persisted: boolean, entryId: string): void {
+    this.getState(smKey, sessionId, persisted).extensionUserIds.add(entryId);
+  }
+
   getViewportAmbientContext(
     smKey: object,
     sessionId: string,
@@ -1243,6 +1257,7 @@ export class AmbientJevCoordinator {
       params.prepared.blocks,
     );
     const humanDropped = rawDropped.filter((d) => {
+      if (st.extensionUserIds.has(d.entryId)) return false;
       const txt = extractNodeText(d.entry, params.index.replacements);
       return txt.trim().length > 0 && !isSyntheticUserPrompt(txt);
     });
@@ -1345,7 +1360,7 @@ export class AmbientJevCoordinator {
     const effectiveBranch = sliceEffectiveBranch(params.activeBranch);
     const timelineUsersByLine = new Map<number, { ref: string; line: number; text: string }>();
     const addTimelineUser = (entry: SessionEntry) => {
-      if (params.index.hiddenIds.has(entry.id)) return;
+      if (params.index.hiddenIds.has(entry.id) || st.extensionUserIds.has(entry.id)) return;
       const txt = extractNodeText(entry, params.index.replacements).trim();
       if (!txt || isSyntheticUserPrompt(txt)) return;
       const ln = params.index.lineById.get(entry.id);
