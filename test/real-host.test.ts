@@ -16,7 +16,12 @@ import { buildSessionIndex, createAcmExtension } from "../src/index.js";
 import type { AcmMetricRecord } from "../src/metrics.js";
 
 type ScriptedReply =
-  | { text: string; delayMs?: number; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }
+  | {
+      text: string;
+      streamError?: boolean;
+      delayMs?: number;
+      usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+    }
   | {
       tool: string;
       id?: string;
@@ -117,6 +122,12 @@ async function startLoopbackLlm(
             choices: [{ index: 0, delta: d, finish_reason: fr }],
             ...(usage ? { usage } : {}),
           })}\n\n`;
+        if ("streamError" in next && next.streamError) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(pkt(delta, null));
+          res.end("data: [DONE]\n\n");
+          return;
+        }
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(pkt(delta, null));
         res.write(pkt({}, finish, next.usage));
@@ -155,6 +166,7 @@ interface HostHarnessOptions {
   };
   onSystemOne?: SystemOneHandler;
   sessionManager?: SessionManager;
+  retry?: boolean;
   allowWarnings?: boolean;
 }
 
@@ -204,7 +216,7 @@ async function createRealPiHost(opts: HostHarnessOptions) {
   }
   const settingsManager = SettingsManager.inMemory({
     compaction: { enabled: false, keepRecentTokens: 200 },
-    retry: { enabled: false },
+    retry: opts.retry ? { enabled: true, maxRetries: 1, baseDelayMs: 5 } : { enabled: false },
     cacheWarming: "off",
     enableAnalytics: false,
     enableInstallTelemetry: false,
@@ -1776,6 +1788,268 @@ describe("pi-context real Pi host integration regressions", () => {
       expect(afterRow?.hasOpenAsk).toBeUndefined();
     } finally {
       await host.dispose();
+    }
+  });
+
+  test("R2 A1/A4/A5/A6/INC2/INC3/INC4 (real host): auto-retry aux message, mixed summary handoff, pure codemode barrier error, outgoing ref edit invalidation, grafted reminder, shared settlement, and steered tool anchor", async () => {
+    const waitUntil = async (fn: () => boolean, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!fn()) {
+        if (Date.now() > deadline) throw new Error("waitUntil timed out");
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+    const makeAnswers = (body: Record<string, unknown>) => {
+      const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+      const st = (body.state ?? {}) as Record<string, unknown>;
+      const errs = ((st.errors ?? []) as string[]).join(" ");
+      const carried = JSON.stringify(st.graft_carried_user_refs ?? {});
+      const out: Record<string, unknown> = {};
+      for (const [k, q] of Object.entries(qs)) {
+        if (q.type === "choice") {
+          const ks = Object.keys(q.criteria ?? {});
+          let chosen = ks[0]!;
+          if (k === "turn_outcome") chosen = "completed";
+          if (k === "branch_status") {
+            if (errs.includes("r2-diag-missing")) chosen = "dead_end_failed";
+            else if (carried.includes("release") || String(st.user_asks ?? "").includes("PARKED_INV")) chosen = "paused_unfinished";
+            else chosen = "completed";
+          }
+          out[k] = { type: "choice", choice: chosen, probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.96 : 0.02])), confidence: 0.96 };
+        } else if (q.type === "noul") {
+          let p = 0.04;
+          if (k === "dropped_has_open_obligation" && JSON.stringify(st.dropped_user_turns ?? {}).includes("MUST_KEEP")) p = 0.96;
+          if (k.startsWith("missed_") && JSON.stringify(st.dropped_user_turns ?? {}).includes("MUST_KEEP")) p = 0.96;
+          if (k === "payload_covers_dropped" && String(st.graft_synthesis ?? "").includes("covers-all")) p = 0.96;
+          if (k === "has_uncarried_open_ask" && carried.includes("release")) p = 0.96;
+          out[k] = { type: "noul", noul: p };
+        }
+      }
+      return out;
+    };
+
+    // Part 1: A1 (auto-retry hides error + aux custom_message -> still captures terminal reply), A4, A6, INC2, INC3, INC4
+    {
+      let extPi: Parameters<ExtensionFactory>[0] | null = null;
+      let sendAuxOnError = false;
+      let steerAfterRead = false;
+      const helperExt: ExtensionFactory = (pi) => {
+        extPi = pi;
+        pi.on("message_end", (ev) => {
+          const msg = (ev as { message?: { role?: string; stopReason?: string } }).message;
+          if (sendAuxOnError && msg?.role === "assistant" && msg.stopReason === "error") {
+            sendAuxOnError = false;
+            pi.sendMessage({ customType: "note_hint_live", content: "In-run hint during retry.", display: false }, { triggerTurn: false });
+          }
+        });
+        pi.on("tool_result", () => {
+          if (steerAfterRead) {
+            steerAfterRead = false;
+            pi.sendMessage({ customType: "steer_hint", content: "In-turn steered note.", display: false }, { deliverAs: "steer" });
+          }
+        });
+      };
+
+      const q: ScriptedReply[] = [];
+      const host = await createRealPiHost({
+        queue: q,
+        extraFactories: [helperExt],
+        retry: true,
+        ambientJev: { enabled: true },
+        onSystemOne: makeAnswers,
+      });
+      try {
+        const refOf = (id: string) => `L${buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId()).lineById.get(id)!}`;
+        const depReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status));
+        const readTreeRow = async (tipId: string) => {
+          q.push({ tool: "acm_tree", id: `r2-tree-${host.llm.requests.length}`, args: {} }, { text: "Tree ok." });
+          await host.session.prompt("Show tree.");
+          const tr = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "acm_tree") as {
+            message: { content: Array<{ text: string }> };
+          };
+          const rows = JSON.parse(tr.message.content[0]!.text).branches as Array<{ tip: string; status?: string; hasOpenAsk?: boolean }>;
+          return rows.find((b) => b.tip === refOf(tipId));
+        };
+
+        // Base settled turn
+        q.push({ text: "Base settled." });
+        await host.session.prompt("Base setup.");
+        const baseLeaf = host.sm.getLeafId()!;
+        const baseRef = refOf(baseLeaf);
+
+        // A1: broken SSE stream triggers Pi auto-retry with hidden error + in-run custom_message -> terminal reply still captured by turn_tag & preflight
+        sendAuxOnError = true;
+        const a1Ask = "A1 retry task MUST_KEEP check.";
+        q.push({ text: "partial stream before retry", streamError: true }, { text: "A1_RETRY_FINAL_OK" });
+        await host.session.prompt(a1Ask);
+        await waitUntil(() =>
+          host.llm.systemOneRequests.some(
+            (r) =>
+              Boolean((r.questions as Record<string, unknown>)?.turn_outcome) &&
+              String((r.state as Record<string, unknown>)?.turn_user_ask ?? "").includes(a1Ask),
+          ),
+        );
+        const a1Tag = [...host.llm.systemOneRequests]
+          .reverse()
+          .find(
+            (r) =>
+              Boolean((r.questions as Record<string, unknown>)?.turn_outcome) &&
+              String((r.state as Record<string, unknown>)?.turn_user_ask ?? "").includes(a1Ask),
+          );
+        expect((a1Tag?.state as Record<string, unknown>)?.turn_assistant_reply).toBe("A1_RETRY_FINAL_OK");
+        const a1User = host.sm.getEntries().find((e) => e.type === "message" && e.message.role === "user" && JSON.stringify(e.message.content).includes(a1Ask))!;
+        const a1Ref = refOf(a1User.id);
+        const sysBeforeA1Drop = host.llm.systemOneRequests.length;
+        q.push(
+          { tool: "acm_graft", id: "r2-a1-drop", args: { to: baseRef, headline: "drop-a1", payload: [{ ref: "current_user" }, { text: "covers-all" }] } },
+          { text: "A1 dropped." },
+        );
+        await host.session.prompt("Next after A1.");
+        const a1Pre = host.llm.systemOneRequests.slice(sysBeforeA1Drop).find((r) => Boolean((r.state as Record<string, unknown>)?.dropped_user_turns));
+        expect(((a1Pre?.state as Record<string, unknown>)?.dropped_user_turns as Record<string, Record<string, string>>)?.[a1Ref]?.assistant_reply_end).toBe("A1_RETRY_FINAL_OK");
+
+        // INC2: independent reminder that executes its own synthesis-only graft onto human stop must NOT overwrite human conclusion
+        q.push({ tool: "read", id: "inc2-r-miss", args: { path: "r2-diag-missing.txt" } }, { text: "HUMAN_FINAL_NOTE_OK" });
+        await host.session.prompt("Check note for INC2.");
+        const inc2HumanStop = host.sm.getLeafId()!;
+        q.push(
+          { tool: "acm_graft", id: "inc2-rem-g", args: { to: refOf(inc2HumanStop), headline: "rem-fold", payload: [{ text: "Reminder fold" }] } },
+          { text: "INDEPENDENT_REMINDER_REPLY" },
+        );
+        await host.session.sendCustomMessage(
+          { customType: "daily_reminder", content: "Run reminder only.", display: false },
+          { deliverAs: "followUp", triggerTurn: true },
+        );
+        const beforeInc2 = depReqs().length;
+        await host.session.navigateTree(baseLeaf, { summarize: false });
+        await waitUntil(() => depReqs().length > beforeInc2);
+        const inc2State = depReqs()[beforeInc2]!.state as { last_conclusion?: string; errors?: string[] };
+        expect(inc2State.last_conclusion).toBe("HUMAN_FINAL_NOTE_OK");
+        expect(inc2State.errors?.some((e) => e.includes("r2-diag-missing.txt"))).toBe(true);
+
+        // INC4: steered custom_message right after shared safe tool anchor must preserve in-flight human turn conclusion
+        steerAfterRead = true;
+        q.push(
+          { tool: "read", id: "inc4-rd", args: { path: "note.txt" } },
+          { text: "SETTLED_LOCAL_NOTE_REVIEW" },
+        );
+        await host.session.prompt("Review local note with steered hint.");
+        const inc4ToolResult = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "toolResult")!;
+        const beforeInc4 = depReqs().length;
+        q.push(
+          { tool: "acm_graft", id: "inc4-rej", args: { to: "root", forceRoot: true, headline: "bad", payload: "Bare" } },
+          { tool: "acm_graft", id: "inc4-ok", args: { to: refOf(inc4ToolResult.id), headline: "anchor-tool", payload: [{ ref: "current_user" }, { text: "covers-all" }] } },
+          { text: "Anchored on tool." },
+        );
+        await host.session.prompt("MUST_KEEP next task after tool anchor.");
+        await waitUntil(() => depReqs().length > beforeInc4);
+        const inc4State = depReqs()[beforeInc4]!.state as { last_conclusion?: string; errors?: string[] };
+        expect(inc4State.last_conclusion).toBe("SETTLED_LOCAL_NOTE_REVIEW");
+        expect(inc4State.errors).toBeUndefined();
+
+        // INC3 (shared carried summary) & A4 (summary with parked ask + handed-off current_user)
+        await host.session.navigateTree(baseLeaf, { summarize: false });
+        const parkedAsk = "PARKED_INV: defer inventory for later.";
+        q.push({ text: "Parked noted." });
+        await host.session.prompt(parkedAsk);
+        const parkedUser = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+        const parkedRef = refOf(parkedUser.id);
+        const settledBeforeHandoff = host.sm.getLeafId()!;
+
+        // A4: first graft carries [parkedRef, current_user] onto before_current_turn; second graft onto same anchor carries ONLY current_user -> departed must retain parkedAsk and drop rejection
+        const beforeA4 = depReqs().length;
+        q.push(
+          { tool: "acm_graft", id: "a4-1", args: { to: "before_current_turn", headline: "a4-carry-both", payload: [{ ref: parkedRef }, { ref: "current_user" }, { text: "covers-all" }] } },
+          { tool: "acm_graft", id: "a4-rej", args: { to: "root", forceRoot: true, headline: "a4-bad", payload: "Bare" } },
+          { tool: "acm_graft", id: "a4-2", args: { to: refOf(settledBeforeHandoff), headline: "a4-carry-cur-only", payload: [{ ref: "current_user" }, { text: "covers-all" }] } },
+          { text: "A4 settled." },
+        );
+        await host.session.prompt("MUST_KEEP A4 active handoff.");
+        await waitUntil(() => depReqs().length > beforeA4);
+        const a4State = depReqs()[beforeA4]!.state as { user_asks?: string[]; errors?: string[]; last_conclusion?: string };
+        expect(a4State.user_asks).toEqual([parkedAsk]);
+        expect(a4State.errors).toBeUndefined();
+        expect(a4State.last_conclusion).toBeUndefined();
+
+        // INC3: shared carried summary anchor followed by rejected root + before_current_turn retry -> 0 departed requests
+        const beforeInc3 = depReqs().length;
+        q.push(
+          { tool: "acm_graft", id: "inc3-s1", args: { to: "before_current_turn", headline: "inc3-s1", payload: [{ ref: "current_user" }, { text: "covers-all" }] } },
+          { tool: "acm_graft", id: "inc3-rej", args: { to: "root", forceRoot: true, headline: "inc3-bad", payload: "Bare" } },
+          { tool: "acm_graft", id: "inc3-s2", args: { to: "before_current_turn", headline: "inc3-s2", payload: [{ ref: "current_user" }, { text: "covers-all" }] } },
+          { text: "INC3 done." },
+        );
+        await host.session.prompt("MUST_KEEP INC3 shared carried summary.");
+        await new Promise((r) => setTimeout(r, 80));
+        expect(depReqs().length).toBe(beforeInc3);
+
+        // A6: outgoing graft_carried_user_refs edited via appendContextEdit must invalidate cached departed card
+        await host.session.navigateTree(baseLeaf, { summarize: false });
+        const outAsk = "Keep release checklist pending on outgoing ref.";
+        q.push({ text: "Release checklist recorded." });
+        await host.session.prompt(outAsk);
+        const outSourceTip = host.sm.getLeafId()!;
+        const outUser = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+        const outRef = refOf(outUser.id);
+        await host.session.navigateTree(baseLeaf, { summarize: false });
+        q.push({ text: "Separate branch ready." });
+        await host.session.prompt("Work on separate branch.");
+        const beforeA6 = depReqs().length;
+        q.push(
+          { tool: "acm_graft", id: "a6-g", args: { to: "root", forceRoot: true, headline: "a6-out", payload: [{ ref: outRef }, { text: "covers-all" }] } },
+          { text: "Outgoing ref carried." },
+        );
+        await host.session.prompt("Carry outgoing release checklist.");
+        await waitUntil(() => depReqs().length > beforeA6);
+        const a6DepTip = ([...host.sm.getBranch()].reverse().find((e) => e.type === "branch_summary") as { fromId: string }).fromId;
+        const a6Before = await readTreeRow(a6DepTip);
+        expect(a6Before?.status).toBe("paused_unfinished");
+        expect(a6Before?.hasOpenAsk).toBe(true);
+        await host.session.navigateTree(outSourceTip, { summarize: false });
+        host.sm.appendContextEdit(outUser.id, { content: "Keep staging checklist pending on outgoing ref." });
+        const a6After = await readTreeRow(a6DepTip);
+        expect(a6After?.status).toBeUndefined();
+        expect(a6After?.hasOpenAsk).toBeUndefined();
+        expect(extPi).toBeTruthy();
+      } finally {
+        await host.dispose();
+      }
+    }
+
+    // Part 2: A5 (pure Codemode acm.graft barrier must NOT clear prior failed read error)
+    {
+      const cmRelPath = ["..", "..", "pi-codemode", "src", "index.js"].join("/");
+      const cmMod = await import(cmRelPath).catch(() => null);
+      if (cmMod && typeof cmMod.createPiCodemodeExtension === "function") {
+        const { ACM_CODEMODE_TOOL_ADAPTERS } = await import("../src/guidance.js");
+        const q: ScriptedReply[] = [
+          { text: "Codemode anchor." },
+          { tool: "read", id: "a5-rd", args: { path: "r2-diag-missing.txt" } },
+          {
+            tool: "codemode",
+            id: "a5-cm",
+            args: { code: 'await acm.graft("root", "pure-cm-barrier", [{ text: "No file retry after read." }], { forceRoot: true });' },
+          },
+          { text: "Switched via codemode." },
+        ];
+        const host = await createRealPiHost({
+          queue: q,
+          extraFactories: [cmMod.createPiCodemodeExtension({ toolAdapters: ACM_CODEMODE_TOOL_ADAPTERS })],
+          ambientJev: { enabled: true },
+          onSystemOne: makeAnswers,
+        });
+        try {
+          await host.session.prompt("Anchor for A5.");
+          const depReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status));
+          const beforeA5 = depReqs().length;
+          await host.session.prompt("Check r2-diag-missing.txt before switching.");
+          await waitUntil(() => depReqs().length > beforeA5);
+          const a5State = depReqs()[beforeA5]!.state as { errors?: string[] };
+          expect(a5State.errors?.some((e) => e.includes("r2-diag-missing.txt"))).toBe(true);
+        } finally {
+          await host.dispose();
+        }
+      }
     }
   });
 });
