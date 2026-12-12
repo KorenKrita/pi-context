@@ -896,8 +896,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_path",
       label: "ACM Path",
       description:
-        'Walk causal ancestry by node (default) or turn ({ view: "turns" }), 1-based offset -> { view: "nodes", nodes, nextOffset? } | { view: "turns", turns, nextOffset? } (with L<n> refs, tokens, effects, @pN pages, grafts).',
-      promptSnippet: 'Walk ancestry (1-based offset) -> { view: "nodes", nodes } | { view: "turns", turns }',
+        'Walk causal ancestry by node (default) or turn ({ view: "turns" }), with 1-based or negative tail offset (e.g. -20) -> { view, nodes | turns, nextOffset? }. Includes L<n> refs, tokens, effects, @pN pages, and grafts.',
+      promptSnippet: 'Walk ancestry (1-based offset, negative from tail) -> { view: "nodes", nodes } | { view: "turns", turns }',
       parameters: PathParams,
       outputSchema: PathOutputSchema,
       prepareArguments(args: unknown) {
@@ -984,8 +984,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_read",
       label: "ACM Read",
       description:
-        'Read verbatim text & images from node "L<n>" (full text by default up to 512k chars; optional 1-based offset/limit/lineNumbers and 0-based charOffset/maxChars) -> { ref, role, totalLines, truncated, next?, text }.',
-      promptSnippet: 'Read node "L<n>" (1-based line offset, 0-based charOffset) -> { text, truncated, next? }',
+        'Read verbatim text (including toolCall code/args) & images from node "L<n>" -> { ref, role, callRef?, nonContent?, adjacent?, text, next? }. Full text by default up to 512k chars; supports 1-based offset/limit/lineNumbers and 0-based charOffset/maxChars.',
+      promptSnippet: 'Read node "L<n>" incl. toolCall code/args (1-based offset, 0-based charOffset) -> { text, callRef?, nonContent?, adjacent?, next? }',
       parameters: ReadParams,
       outputSchema: ReadOutputSchema,
       prepareArguments(args: unknown) {
@@ -1003,7 +1003,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
-        const res = buildReadPayload(index, params);
+        const res = buildReadPayload(index, params, activeBranch);
         const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
         const envOpts = {
           entries,
@@ -1084,8 +1084,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_search",
       label: "ACM Search",
       description:
-        'Search active and archived session branches (default: literal, case-insensitive; supports regex/literal, ignoreCase/caseSensitive, scope, role, limit) -> { pattern, count, truncated, matches: [{ ref, role, onActivePath, snippet }] }.',
-      promptSnippet: "Search branches -> { pattern, count, truncated, matches: [{ ref, snippet }] }",
+        'Search active and archived branches including toolCall code/args -> { pattern, count, truncated, matches: [{ ref, role, onActivePath, snippet }] }. Default: literal, case-insensitive; supports regex/literal, ignoreCase/caseSensitive, scope, role, limit.',
+      promptSnippet: "Search branches incl. toolCall code/args -> { pattern, count, truncated, matches: [{ ref, snippet }] }",
       parameters: SearchParams,
       outputSchema: SearchOutputSchema,
       prepareArguments(args: unknown) {

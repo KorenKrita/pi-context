@@ -21,9 +21,9 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
 
 **Primitives** (\`acm.*\` in \`codemode\`; \`help("acm")\`):
 - \`acm.tree()\` -> \`{ branches: [{ tip, forkFrom, tokens }] }\`
-- \`acm.path({ from?, view?: "nodes" | "turns" })\` -> \`{ view, nodes | turns }\` (1-based \`offset\`)
-- \`acm.search(pattern, opts?)\` -> \`{ matches, truncated }\`; \`acm.read("L<n>", opts?)\` -> \`{ text, next? }\` (\`offset\` 1-based, \`charOffset\` 0-based)
-- \`await acm.graft(to, headline, payload, { preserveVm? }?)\` — barrier (\`headline\` = departed branch): string or \`[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
+- \`acm.path({ from?, view?: "nodes" | "turns", offset? })\` -> \`nodes | turns\` (1-based \`offset\`; negative=tail)
+- \`acm.search(pattern, opts?)\` & \`acm.read("L<n>", opts?)\` incl. toolCall code/args (\`callRef?\`, \`nonContent?\`, \`adjacent?\`)
+- \`await acm.graft(to, headline, payload, { preserveVm? }?)\` — barrier: string or \`[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
 
 /** Thin declarative codemode.toolAdapters configuration for exposing acm_* as `acm.*`. */
 export const ACM_CODEMODE_TOOL_ADAPTERS = [

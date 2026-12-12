@@ -331,7 +331,52 @@ export function isContentBearingEntry(entry: SessionEntry): boolean {
   return false;
 }
 
-function contentToText(raw: unknown): string {
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatToolCallBlock(name: string, args: unknown, includeToolArgs: boolean): string {
+  const rec = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
+  const rawDesc = rec && typeof rec.description === "string" ? rec.description.trim() : "";
+  const desc = rawDesc ? ` (${rawDesc})` : "";
+  const header = `[toolCall: ${name}${desc}]`;
+  if (!includeToolArgs || args === undefined || args === null) return header;
+
+  if (typeof args === "string") {
+    return args.trim() ? `${header}\n${args}` : header;
+  }
+  if (!rec) {
+    return `${header}\n${safeJsonStringify(args)}`;
+  }
+
+  const otherEntries = Object.entries(rec).filter(([k, v]) => k !== "description" && v !== undefined);
+  if (otherEntries.length === 0) return header;
+
+  // Render code-carrying tool calls (e.g. codemode) as verbatim multi-line code so line paging and search stay natural.
+  if (typeof rec.code === "string") {
+    const extraEntries = otherEntries.filter(([k]) => k !== "code");
+    const extraLine = extraEntries.length > 0 ? safeJsonStringify(Object.fromEntries(extraEntries)) : "";
+    const parts = [header];
+    if (extraLine) parts.push(extraLine);
+    if (rec.code.length > 0) parts.push(rec.code);
+    return parts.join("\n");
+  }
+
+  if (otherEntries.length === 1) {
+    const [k, v] = otherEntries[0]!;
+    if (typeof v === "string" && v.includes("\n")) {
+      return `${header}\n${k}:\n${v}`;
+    }
+  }
+
+  return `${header}\n${safeJsonStringify(Object.fromEntries(otherEntries))}`;
+}
+
+function contentToText(raw: unknown, includeToolArgs = false): string {
   if (typeof raw === "string") return raw;
   if (!Array.isArray(raw)) return "";
   const parts: string[] = [];
@@ -341,11 +386,7 @@ function contentToText(raw: unknown): string {
     if (b.type === "text" && typeof b.text === "string") {
       parts.push(b.text);
     } else if (b.type === "toolCall" && typeof b.name === "string") {
-      const desc =
-        b.arguments && typeof b.arguments === "object" && typeof (b.arguments as { description?: unknown }).description === "string"
-          ? ` (${(b.arguments as { description: string }).description.trim()})`
-          : "";
-      parts.push(`[toolCall: ${b.name}${desc}]`);
+      parts.push(formatToolCallBlock(b.name, b.arguments, includeToolArgs));
     } else if (b.type === "image") {
       parts.push("[image]");
     }
@@ -353,9 +394,19 @@ function contentToText(raw: unknown): string {
   return parts.join("\n");
 }
 
-export function extractNodeText(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): string {
+export interface ExtractNodeTextOptions {
+  /** Include serialized toolCall arguments/code (used by acm.read / acm.search; kept off for previews/summaries). */
+  includeToolArgs?: boolean;
+}
+
+export function extractNodeText(
+  entry: SessionEntry,
+  replacements?: ReadonlyMap<string, unknown>,
+  options?: ExtractNodeTextOptions,
+): string {
+  const includeToolArgs = options?.includeToolArgs === true;
   if (replacements?.has(entry.id)) {
-    return contentToText(replacements.get(entry.id));
+    return contentToText(replacements.get(entry.id), includeToolArgs);
   }
   if (entry.type === "label") {
     const label = (entry as { label?: unknown }).label;
@@ -365,14 +416,14 @@ export function extractNodeText(entry: SessionEntry, replacements?: ReadonlyMap<
     return entry.summary ?? "";
   }
   if (entry.type === "custom_message") {
-    return contentToText(entry.content);
+    return contentToText(entry.content, includeToolArgs);
   }
   if (entry.type === "message") {
     const msg = entry.message as { role?: string; content?: unknown; command?: string; output?: string };
     if (msg.role === "bashExecution") {
       return [msg.command ? `$ ${msg.command}` : "", msg.output ?? ""].filter(Boolean).join("\n");
     }
-    return contentToText(msg.content);
+    return contentToText(msg.content, includeToolArgs);
   }
   return "";
 }

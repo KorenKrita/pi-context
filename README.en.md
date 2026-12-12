@@ -76,9 +76,9 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
 | Pi tool | `codemode` call | Purpose |
 | :--- | :--- | :--- |
 | `acm_tree` | `acm.tree()` | Map all branches, tips (`L<n>`), `forkFrom`, departed-branch `headline`, effective entry/turn/`tokens` (estimated), and `lastGraftOrigin`. |
-| `acm_path` | `acm.path(opts?)` | Walk causal `parentId` ancestry (1-based `offset`; default `view: "nodes"` returns `nodes`, `view: "turns"` returns `turns`, with `effects`, `@pN` pages, and `nextOffset`). |
-| `acm_read` | `acm.read(ref, opts?)` | Read verbatim text and attached images from any `L<n>` (full text by default up to 512k chars, `maxChars: 0` unlimited; optional 1-based `offset`/`limit`/`lineNumbers` and 0-based `charOffset`/`maxChars`; truncated reads return `next`). |
-| `acm_search` | `acm.search(pattern, opts?)` | Search active and archived branches (default: literal, case-insensitive; supports `scope`, `regex`/`literal`, `ignoreCase`/`caseSensitive`, `role`, `limit`), returning `{ pattern, scope, count, truncated, matches }`. |
+| `acm_path` | `acm.path(opts?)` | Walk causal `parentId` ancestry (1-based `offset`, negative counts from tail e.g. `-20`; default `view: "nodes"` returns `nodes`, `view: "turns"` returns `turns`, with `effects`, `@pN` pages, and `nextOffset`). |
+| `acm_read` | `acm.read(ref, opts?)` | Read verbatim text (including `toolCall` code/args) and attached images from any `L<n>` (full text by default up to 512k chars, `maxChars: 0` unlimited; includes `callRef` on `toolResult` and `nonContent`/`adjacent` previews on metadata entries; optional 1-based `offset`/`limit`/`lineNumbers` and 0-based `charOffset`/`maxChars`). |
+| `acm_search` | `acm.search(pattern, opts?)` | Search active and archived branches including `toolCall` code/args (default: literal, case-insensitive; supports `scope`, `regex`/`literal`, `ignoreCase`/`caseSensitive`, `role`, `limit`), returning `{ pattern, scope, count, truncated, matches }`. |
 | `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | Mid-cell barrier graft onto `"root"`, `"before_current_turn"`, or any safe `"L<n>"` with a required departed-branch `headline` and a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload (supports `"current_user"` and range `"leaf"`, preserving meaningful leading/trailing whitespace in synthesis text after non-empty validation); clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
 
 ### Examples
@@ -137,8 +137,8 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 
 **Primitives** (`acm.*` in `codemode`; `help("acm")`):
 - `acm.tree()` -> `{ branches: [{ tip, forkFrom, tokens }] }`
-- `acm.path({ from?, view?: "nodes" | "turns" })` -> `{ view, nodes | turns }` (1-based `offset`)
-- `acm.search(pattern, opts?)` -> `{ matches, truncated }`; `acm.read("L<n>", opts?)` -> `{ text, next? }` (`offset` 1-based, `charOffset` 0-based)
+- `acm.path({ from?, view?: "nodes" | "turns", offset?, limit? })` -> `{ view, nodes | turns }` (1-based `offset`, negative counts from tail e.g. `-20`)
+- `acm.search(pattern, opts?)` -> `{ matches, truncated }` (searches dialogue & toolCall code/args); `acm.read("L<n>", opts?)` -> `{ text, callRef?, nonContent?, adjacent?, next? }` (includes toolCall code/args; `offset` 1-based, `charOffset` 0-based)
 - `await acm.graft(to, headline, payload, { preserveVm? }?)` — barrier (`headline` = departed branch): string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 

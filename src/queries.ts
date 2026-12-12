@@ -55,7 +55,7 @@ export const PathParams = Type.Object({
       { description: 'Role filter for view="nodes" ("all", "user", "assistant", "toolResult", "summary").' },
     ),
   ),
-  offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based node or turn offset (default 1)." })),
+  offset: Type.Optional(Type.Integer({ description: "1-based node or turn offset (default 1); negative offset counts from tail (e.g. -20 for last 20)." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Max nodes or turns to return (default 100)." })),
   includeText: Type.Optional(Type.Boolean({ description: "Include full text instead of compact previews (default false)." })),
 });
@@ -74,7 +74,7 @@ export const ReadParams = Type.Object({
 });
 
 export const SearchParams = Type.Object({
-  pattern: Type.String({ minLength: 1, description: "Literal substring or regex pattern to search (default: literal, case-insensitive)." }),
+  pattern: Type.String({ minLength: 1, description: "Literal substring or regex pattern to search dialogue text and toolCall arguments/code (default: literal, case-insensitive)." }),
   scope: Type.Optional(
     Type.Union([Type.Literal("all"), Type.Literal("active"), Type.Literal("archive")], {
       description: 'Search scope: "all" (default), "active", or "archive".',
@@ -170,9 +170,23 @@ export const PathOutputSchema = Type.Union([
   }),
 ]);
 
+const AdjacentNodePreviewSchema = Type.Object({
+  ref: Type.String(),
+  role: Type.String(),
+  preview: Type.String(),
+});
+
 export const ReadOutputSchema = Type.Object({
   ref: Type.String(),
   role: Type.String(),
+  callRef: Type.Optional(Type.String()),
+  nonContent: Type.Optional(Type.Boolean()),
+  adjacent: Type.Optional(
+    Type.Object({
+      prev: Type.Optional(AdjacentNodePreviewSchema),
+      next: Type.Optional(AdjacentNodePreviewSchema),
+    }),
+  ),
   totalLines: Type.Integer(),
   offset: Type.Integer(),
   returnedLines: Type.Integer(),
@@ -402,7 +416,7 @@ export function buildPathPayload(
     }
 
     const line = pathIndex.lineById.get(entry.id)!;
-    const rawText = cleanText(extractNodeText(entry, pathIndex.replacements));
+    const rawText = cleanText(extractNodeText(entry, pathIndex.replacements, { includeToolArgs: includeText }));
     const images = extractNodeImages(entry, pathIndex.replacements);
     const effects = extractNodeEffects(entry);
     const pages = extractNodePageIds(entry);
@@ -460,12 +474,10 @@ export function buildPathPayload(
     allItems.push(item);
   }
 
-  if (params.offset !== undefined && (!Number.isInteger(params.offset) || params.offset < 1)) {
-    return { error: `Invalid offset ${JSON.stringify(params.offset)}; offset is 1-based (must be integer >= 1).` };
-  }
-  const offset = params.offset ?? 1;
+  const resolvedOffset = resolvePathOffset(params.offset, allItems.length);
+  if ("error" in resolvedOffset) return resolvedOffset;
+  const { startIdx, offset } = resolvedOffset;
   const limit = params.limit ?? 100;
-  const startIdx = offset - 1;
   const nodes = allItems.slice(startIdx, startIdx + limit);
   const truncated = startIdx + nodes.length < allItems.length;
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
@@ -548,7 +560,7 @@ export function buildTurnsPathPayload(
     totalTokens += tok;
 
     if (role === "user" || role === "summary" || role === "compaction" || current === null) {
-      const rawText = cleanText(extractNodeText(entry, index.replacements));
+      const rawText = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: includeText }));
       const kind: TurnAccumulator["kind"] =
         role === "user"
           ? "turn"
@@ -674,12 +686,10 @@ export function buildTurnsPathPayload(
     };
   });
 
-  if (params.offset !== undefined && (!Number.isInteger(params.offset) || params.offset < 1)) {
-    return { error: `Invalid offset ${JSON.stringify(params.offset)}; offset is 1-based (must be integer >= 1).` };
-  }
-  const offset = params.offset ?? 1;
+  const resolvedOffset = resolvePathOffset(params.offset, allTurns.length);
+  if ("error" in resolvedOffset) return resolvedOffset;
+  const { startIdx, offset } = resolvedOffset;
   const limit = params.limit ?? 100;
-  const startIdx = offset - 1;
   const turns = allTurns.slice(startIdx, startIdx + limit);
   const truncated = startIdx + turns.length < allTurns.length;
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
@@ -696,7 +706,136 @@ export function buildTurnsPathPayload(
   };
 }
 
-export function buildReadPayload(index: SessionIndex, params: Static<typeof ReadParams>) {
+function resolvePathOffset(
+  rawOffset: number | undefined,
+  total: number,
+): { startIdx: number; offset: number } | { error: string } {
+  if (rawOffset === undefined) return { startIdx: 0, offset: 1 };
+  if (!Number.isInteger(rawOffset) || rawOffset === 0) {
+    return {
+      error: `Invalid offset ${JSON.stringify(rawOffset)}; offset must be a non-zero integer (1-based from start, or negative from tail e.g. -20).`,
+    };
+  }
+  if (rawOffset > 0) {
+    return { startIdx: rawOffset - 1, offset: rawOffset };
+  }
+  const startIdx = Math.max(0, total + rawOffset);
+  return { startIdx, offset: total === 0 ? 1 : startIdx + 1 };
+}
+
+interface AdjacentNodePreview {
+  ref: string;
+  role: string;
+  preview: string;
+}
+
+function makeAdjacentPreview(index: SessionIndex, entry: SessionEntry): AdjacentNodePreview {
+  const line = index.lineById.get(entry.id)!;
+  const text = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: true }));
+  return {
+    ref: formatLine(line),
+    role: entryRole(entry),
+    preview: previewText(text, 80),
+  };
+}
+
+function findAdjacentContentNodes(
+  index: SessionIndex,
+  entry: SessionEntry,
+  activeSet?: ReadonlySet<string>,
+): { prev?: AdjacentNodePreview; next?: AdjacentNodePreview } | undefined {
+  let prev: AdjacentNodePreview | undefined;
+  let curParentId = entry.parentId;
+  const seenUp = new Set<string>([entry.id]);
+  while (curParentId && !seenUp.has(curParentId)) {
+    seenUp.add(curParentId);
+    const parent = index.byId.get(curParentId);
+    if (!parent) break;
+    if (!index.hiddenIds.has(parent.id) && isContentBearingEntry(parent)) {
+      prev = makeAdjacentPreview(index, parent);
+      break;
+    }
+    curParentId = parent.parentId;
+  }
+
+  let next: AdjacentNodePreview | undefined;
+  const queue: string[] = [];
+  const seenDown = new Set<string>([entry.id]);
+  const enqueueChildren = (parentId: string) => {
+    const kids = index.childrenByParent.get(parentId);
+    if (!kids || kids.length === 0) return;
+    if (activeSet && kids.length > 1) {
+      for (const k of kids) {
+        if (activeSet.has(k.id) && !seenDown.has(k.id)) {
+          seenDown.add(k.id);
+          queue.push(k.id);
+        }
+      }
+      for (const k of kids) {
+        if (!activeSet.has(k.id) && !seenDown.has(k.id)) {
+          seenDown.add(k.id);
+          queue.push(k.id);
+        }
+      }
+    } else {
+      for (const k of kids) {
+        if (!seenDown.has(k.id)) {
+          seenDown.add(k.id);
+          queue.push(k.id);
+        }
+      }
+    }
+  };
+  enqueueChildren(entry.id);
+  while (queue.length > 0) {
+    const cid = queue.shift()!;
+    const child = index.byId.get(cid);
+    if (!child) continue;
+    if (!index.hiddenIds.has(child.id) && isContentBearingEntry(child)) {
+      next = makeAdjacentPreview(index, child);
+      break;
+    }
+    enqueueChildren(child.id);
+  }
+
+  if (!prev && !next) return undefined;
+  return {
+    ...(prev ? { prev } : {}),
+    ...(next ? { next } : {}),
+  };
+}
+
+function findToolCallRefForResult(index: SessionIndex, entry: SessionEntry): string | undefined {
+  if (entry.type !== "message" || entry.message.role !== "toolResult") return undefined;
+  const callId = (entry.message as { toolCallId?: unknown }).toolCallId;
+  if (typeof callId !== "string" || !callId) return undefined;
+  let curParentId = entry.parentId;
+  const seen = new Set<string>([entry.id]);
+  while (curParentId && !seen.has(curParentId)) {
+    seen.add(curParentId);
+    const parent = index.byId.get(curParentId);
+    if (!parent) break;
+    if (parent.type === "branch_summary" || parent.type === "compaction") break;
+    if (parent.type === "message") {
+      const role = parent.message.role;
+      if (role === "user") break;
+      if (role === "assistant" && !index.hiddenIds.has(parent.id)) {
+        if (getAssistantToolCallIds(parent, index.replacements).includes(callId)) {
+          const line = index.lineById.get(parent.id);
+          return line !== undefined ? formatLine(line) : undefined;
+        }
+      }
+    }
+    curParentId = parent.parentId;
+  }
+  return undefined;
+}
+
+export function buildReadPayload(
+  index: SessionIndex,
+  params: Static<typeof ReadParams>,
+  activeBranch?: readonly SessionEntry[],
+) {
   const line = parseLineRef(params.ref);
   if (line === null) {
     const headerHint = /^L[01]$/i.test(params.ref.trim())
@@ -721,7 +860,42 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
   if (params.maxChars !== undefined && (!Number.isInteger(params.maxChars) || params.maxChars < 0)) {
     return { error: `Invalid maxChars ${JSON.stringify(params.maxChars)}; must be integer >= 0 (0 for unlimited).` };
   }
-  const fullText = cleanText(extractNodeText(entry, index.replacements));
+  const fullText = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: true }));
+  if (!isContentBearingEntry(entry) && fullText === "") {
+    const customType =
+      entry.type === "custom" && typeof (entry as { customType?: unknown }).customType === "string"
+        ? (entry as { customType: string }).customType.trim()
+        : "";
+    const displayRole = customType ? `custom:${customType}` : entryRole(entry);
+    const activeSet = activeBranch ? new Set(activeBranch.map((e) => e.id)) : undefined;
+    const adjacent = findAdjacentContentNodes(index, entry, activeSet);
+    const adjParts: string[] = [];
+    if (adjacent?.prev) adjParts.push(`prev ${adjacent.prev.ref} (${adjacent.prev.role})`);
+    if (adjacent?.next) adjParts.push(`next ${adjacent.next.ref} (${adjacent.next.role})`);
+    const hint =
+      adjParts.length > 0
+        ? `Non-content metadata entry (${displayRole}). Adjacent content: ${adjParts.join(", ")}.`
+        : `Non-content metadata entry (${displayRole}) with no adjacent content nodes.`;
+    return {
+      data: {
+        ref: formatLine(line),
+        role: displayRole,
+        nonContent: true as const,
+        ...(adjacent ? { adjacent } : {}),
+        totalLines: 0,
+        offset: params.offset ?? 1,
+        returnedLines: 0,
+        totalChars: 0,
+        charOffset: params.charOffset ?? 0,
+        returnedChars: 0,
+        truncated: false,
+        hint,
+        imageCount: 0,
+        text: "",
+      },
+      images: [] as ReturnType<typeof extractNodeImages>,
+    };
+  }
   const allLines = fullText.split("\n");
   const offset = params.offset ?? 1;
   const limit = params.limit !== undefined && params.limit > 0 ? params.limit : undefined;
@@ -800,11 +974,13 @@ export function buildReadPayload(index: SessionIndex, params: Static<typeof Read
   const images = offset === 1 && charOffset === 0 ? extractNodeImages(entry, index.replacements) : [];
   const effects = extractNodeEffects(entry);
   const pages = extractNodePageIds(entry);
+  const callRef = findToolCallRefForResult(index, entry);
 
   return {
     data: {
       ref: formatLine(line),
       role: entryRole(entry),
+      ...(callRef ? { callRef } : {}),
       totalLines: allLines.length,
       offset,
       returnedLines: sliced.length,
@@ -1014,7 +1190,7 @@ export function buildSearchPayload(
       }
     }
 
-    const text = cleanText(extractNodeText(entry, index.replacements));
+    const text = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: true }));
     const idx = matcher(text);
     if (idx < 0) continue;
 

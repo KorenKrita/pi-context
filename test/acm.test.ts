@@ -6574,4 +6574,232 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(activeNodes.find((n) => n.ref === sharedARef)?.text).toContain("Active branch replacement for A");
     expect(activeNodes.map((n) => n.ref)).not.toContain(sharedBRef);
   });
+
+  test("52. acm_read and acm_search include toolCall code/args while keeping previews compact, plus callRef and nonContent adjacent previews", async () => {
+    const sm = createFakeSession("sess-toolcall-read-search");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "Check template URL on staging" } } as any);
+    const a1 = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking now." },
+          {
+            type: "toolCall",
+            id: "tc-code-1",
+            name: "codemode",
+            arguments: {
+              description: "Curl staging endpoint",
+              code: 'const url = "http://10.231.95.209:8410/api/v4/poi/search";\nconst r = await $`curl -s ${url}`.text();\nreturn r.slice(0, 200);',
+            },
+          },
+          {
+            type: "toolCall",
+            id: "tc-read-1",
+            name: "read",
+            arguments: { path: "/tmp/staging-resp.json", offset: 1, limit: 20 },
+          },
+        ],
+      },
+    } as any);
+    const dur = sm.append({
+      type: "custom",
+      customType: "pi-tool-duration",
+      data: { toolCallId: "tc-code-1", duration: "1.2s" },
+    } as any);
+    const tr1 = sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-code-1",
+        toolName: "codemode",
+        content: [{ type: "text", text: '{"http":200,"cards":7}' }],
+        isError: false,
+      },
+    } as any);
+    const tr2 = sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-read-1",
+        toolName: "read",
+        content: [{ type: "text", text: '{"ok":true}' }],
+        isError: false,
+      },
+    } as any);
+
+    // Archive this branch so we test archived search/read as well
+    sm.branchWithSummary(null, "Archived staging check", { kind: "acm_graft", version: 1, blocks: [] });
+    sm.append({ type: "message", message: { role: "user", content: "New topic" } } as any);
+
+    const h = createHarness();
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const a1Ref = `L${idx.lineById.get(a1.id)!}`;
+    const durRef = `L${idx.lineById.get(dur.id)!}`;
+    const tr1Ref = `L${idx.lineById.get(tr1.id)!}`;
+    const tr2Ref = `L${idx.lineById.get(tr2.id)!}`;
+    const call = (name: string, params: Record<string, unknown>) =>
+      h.tools.get(name)!.execute(`t-${name}`, params, undefined, undefined, { sessionManager: sm });
+
+    // acm_search finds the URL inside archived codemode toolCall.arguments.code and read path
+    const sUrl = (await call("acm_search", { pattern: "10.231.95.209:8410", scope: "archive" })).structuredContent as {
+      count: number;
+      matches: Array<{ ref: string; role: string; snippet: string }>;
+    };
+    expect(sUrl.count).toBe(1);
+    expect(sUrl.matches[0]!.ref).toBe(a1Ref);
+    expect(sUrl.matches[0]!.role).toBe("assistant");
+    expect(sUrl.matches[0]!.snippet).toContain("10.231.95.209:8410");
+
+    const sPath = (await call("acm_search", { pattern: "staging-resp.json", scope: "archive" })).structuredContent as {
+      count: number;
+      matches: Array<{ ref: string }>;
+    };
+    expect(sPath.count).toBe(1);
+    expect(sPath.matches[0]!.ref).toBe(a1Ref);
+
+    // acm_read on assistant returns multi-line code and JSON args, supporting lineNumbers/paging
+    const readAsst = (await call("acm_read", { ref: a1Ref, lineNumbers: true })).structuredContent as {
+      text: string;
+      totalLines: number;
+      callRef?: string;
+    };
+    expect(readAsst.callRef).toBeUndefined();
+    expect(readAsst.text).toContain("[toolCall: codemode (Curl staging endpoint)]");
+    expect(readAsst.text).toContain('const url = "http://10.231.95.209:8410/api/v4/poi/search";');
+    expect(readAsst.text).toContain("[toolCall: read]");
+    expect(readAsst.text).toContain('"/tmp/staging-resp.json"');
+    expect(readAsst.totalLines).toBeGreaterThanOrEqual(6);
+
+    // acm_read on both chained toolResults resolves callRef across intervening custom entry
+    const readTr1 = (await call("acm_read", { ref: tr1Ref })).structuredContent as { callRef?: string };
+    const readTr2 = (await call("acm_read", { ref: tr2Ref })).structuredContent as { callRef?: string };
+    expect(readTr1.callRef).toBe(a1Ref);
+    expect(readTr2.callRef).toBe(a1Ref);
+
+    // acm_path preview stays compact (no code arg), while includeText: true includes toolCall code
+    const pathPreview = (await call("acm_path", { from: tr2Ref, view: "nodes" })).structuredContent as {
+      nodes: Array<{ ref: string; preview?: string }>;
+    };
+    const asstPreviewNode = pathPreview.nodes.find((n) => n.ref === a1Ref);
+    expect(asstPreviewNode?.preview).toContain("[toolCall: codemode (Curl staging endpoint)]");
+    expect(asstPreviewNode?.preview).not.toContain("10.231.95.209:8410");
+
+    const pathFull = (await call("acm_path", { from: tr2Ref, view: "nodes", includeText: true })).structuredContent as {
+      nodes: Array<{ ref: string; text?: string }>;
+    };
+    const asstFullNode = pathFull.nodes.find((n) => n.ref === a1Ref);
+    expect(asstFullNode?.text).toContain("10.231.95.209:8410");
+
+    // Non-content custom entry returns nonContent: true + adjacent prev/next short previews without throwing
+    const readDurRes = await call("acm_read", { ref: durRef });
+    expect(readDurRes.isError).not.toBe(true);
+    const readDur = readDurRes.structuredContent as {
+      ref: string;
+      role: string;
+      nonContent?: boolean;
+      text: string;
+      hint?: string;
+      adjacent?: {
+        prev?: { ref: string; role: string; preview: string };
+        next?: { ref: string; role: string; preview: string };
+      };
+    };
+    expect(readDur.role).toBe("custom:pi-tool-duration");
+    expect(readDur.nonContent).toBe(true);
+    expect(readDur.text).toBe("");
+    expect(readDur.adjacent?.prev?.ref).toBe(a1Ref);
+    expect(readDur.adjacent?.prev?.role).toBe("assistant");
+    expect(readDur.adjacent?.prev?.preview.length).toBeLessThanOrEqual(81);
+    expect(readDur.adjacent?.next?.ref).toBe(tr1Ref);
+    expect(readDur.adjacent?.next?.role).toBe("toolResult");
+    expect(readDur.hint).toContain(a1Ref);
+    expect(readDur.hint).toContain(tr1Ref);
+    expect(u1.id).toBeTruthy();
+  });
+
+  test("53. acm_path supports negative tail offset (nodes & turns) and acm_read adjacent follows tree across forks", async () => {
+    const sm = createFakeSession("sess-neg-offset-and-fork");
+    const entryIds: string[] = [];
+    for (let i = 1; i <= 6; i++) {
+      const u = sm.append({ type: "message", message: { role: "user", content: `Question ${i}` } } as any);
+      const a = sm.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: `Answer ${i}` }] },
+      } as any);
+      entryIds.push(u.id, a.id);
+    }
+
+    const h = createHarness();
+    const idx0 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const refs = entryIds.map((id) => `L${idx0.lineById.get(id)!}`);
+    const call = (name: string, params: Record<string, unknown>) =>
+      h.tools.get(name)!.execute(`t-${name}`, params, undefined, undefined, { sessionManager: sm });
+
+    // Negative offset on nodes: last 4 of 12 nodes -> offset 9, nodes 9..12
+    const tailNodes = (await call("acm_path", { view: "nodes", offset: -4 })).structuredContent as {
+      total: number;
+      offset: number;
+      truncated: boolean;
+      nextOffset?: number;
+      nodes: Array<{ ref: string }>;
+    };
+    expect(tailNodes.total).toBe(12);
+    expect(tailNodes.offset).toBe(9);
+    expect(tailNodes.truncated).toBe(false);
+    expect(tailNodes.nextOffset).toBeUndefined();
+    expect(tailNodes.nodes.map((n) => n.ref)).toEqual(refs.slice(-4));
+
+    // Negative offset with smaller limit paginates forward cleanly
+    const tailPaged = (await call("acm_path", { view: "nodes", offset: -5, limit: 2 })).structuredContent as {
+      offset: number;
+      truncated: boolean;
+      nextOffset?: number;
+      nodes: Array<{ ref: string }>;
+    };
+    expect(tailPaged.offset).toBe(8);
+    expect(tailPaged.truncated).toBe(true);
+    expect(tailPaged.nextOffset).toBe(10);
+    expect(tailPaged.nodes.map((n) => n.ref)).toEqual(refs.slice(7, 9));
+
+    // Negative offset larger than total clamps to 1
+    const tailClamp = (await call("acm_path", { view: "turns", offset: -99 })).structuredContent as {
+      total: number;
+      offset: number;
+      turns: Array<{ turn?: number }>;
+    };
+    expect(tailClamp.total).toBe(6);
+    expect(tailClamp.offset).toBe(1);
+    expect(tailClamp.turns.length).toBe(6);
+
+    // Negative offset on turns: last 2 turns
+    const tailTurns = (await call("acm_path", { view: "turns", offset: -2 })).structuredContent as {
+      offset: number;
+      truncated: boolean;
+      turns: Array<{ turn?: number }>;
+    };
+    expect(tailTurns.offset).toBe(5);
+    expect(tailTurns.truncated).toBe(false);
+    expect(tailTurns.turns.map((t) => t.turn)).toEqual([5, 6]);
+
+    // offset: 0 is rejected
+    const zeroErr = await call("acm_path", { view: "nodes", offset: 0 });
+    expect(zeroErr.isError).toBe(true);
+
+    // Fork test for non-content adjacent: create custom entry at fork point, ensure next prefers active branch child
+    const forkParentId = sm.getLeafId()!;
+    const meta = sm.append({ type: "custom", customType: "token-stats", data: { tokens: 123 } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Archived fork child" } } as any);
+    sm.leafId = meta.id;
+    const activeChild = sm.append({ type: "message", message: { role: "user", content: "Active fork child" } } as any);
+
+    const idx1 = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const readMeta = (await call("acm_read", { ref: `L${idx1.lineById.get(meta.id)!}` })).structuredContent as {
+      nonContent?: boolean;
+      adjacent?: { prev?: { ref: string }; next?: { ref: string } };
+    };
+    expect(readMeta.nonContent).toBe(true);
+    expect(readMeta.adjacent?.prev?.ref).toBe(`L${idx1.lineById.get(forkParentId)!}`);
+    expect(readMeta.adjacent?.next?.ref).toBe(`L${idx1.lineById.get(activeChild.id)!}`);
+  });
 });
