@@ -1409,4 +1409,146 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     expect(rootU.id).toBeTruthy();
   });
 
+  test("R2 INC1 & INC2: hidden auto-retry entry in carried sourceEntryIds still fast-passes, and redacted terminal reply anchor blocks subsequent custom run bleed across re-anchor recursion", async () => {
+    const coord = new AmbientJevCoordinator({ enabled: true, cacheDir: null });
+    const makeCtx = (fn: (req: { state: any; questions: any }) => Record<string, any>): any => ({
+      model: { contextWindow: 400_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, req: { state: any; questions: any }) => ({
+          stopReason: "stop",
+          model: "jev-latest",
+          answers: fn(req),
+        }),
+      },
+    });
+
+    // INC1: hidden auto-retry failed assistant entry stays in editFingerprint but does not block carried source verification
+    const sm1 = createFakeSession("sess-r2-inc1");
+    const u1 = sm1.append({ type: "message", message: { role: "user", content: "Generate migration script." } } as any);
+    const a1Fail = sm1.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "error", content: [{ type: "text", text: "stream interrupted" }] },
+    } as any);
+    sm1.append({ type: "context_edit", targetId: a1Fail.id, replacement: null } as any);
+    const a1Ok = sm1.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Migration script completed." }] },
+    } as any);
+
+    coord.scheduleTurnTagging({
+      smKey: sm1 as object,
+      sm: sm1,
+      ctx: makeCtx(() => ({
+        turn_outcome: { type: "choice", choice: "completed", probabilities: { completed: 0.96, partial_ongoing: 0.02, failed_or_blocked: 0.01, chat_or_ack: 0.01 }, confidence: 0.96 },
+        pivots_from_prev: { type: "bool", probability: 0.05 },
+        opens_unresolved_ask: { type: "bool", probability: 0.02 },
+        opens_deferred_topic: { type: "bool", probability: 0.02 },
+        opens_standing_constraint: { type: "bool", probability: 0.02 },
+      })),
+      sessionId: sm1.getSessionId(),
+      persisted: false,
+      allEntries: sm1.getEntries(),
+      activeBranch: sm1.getBranch(),
+    });
+    await coord.waitForIdle(sm1 as object);
+
+    // Graft to root carrying u1 verbatim (fromId = a1Ok.id), then switch topic dropping u1 -> must fast_pass
+    const idxBeforeCarry = buildSessionIndex(sm1.getEntries(), sm1.getSessionId(), sm1.getBranch());
+    const u1Ref = `L${idxBeforeCarry.lineById.get(u1.id)!}`;
+    sm1.branchWithSummary(null, "Carried u1", {
+      kind: "acm_graft",
+      version: 1,
+      headline: "carry-u1",
+      blocks: [{ kind: "verbatim", ref: { sessionId: sm1.getSessionId(), entryId: u1.id, line: idxBeforeCarry.lineById.get(u1.id)! } }],
+      origin: { sessionId: sm1.getSessionId(), entryId: a1Ok.id, line: idxBeforeCarry.lineById.get(a1Ok.id)! },
+    });
+    sm1.append({ type: "message", message: { role: "user", content: "Switch to completely unrelated topic." } } as any);
+
+    const idxInc1 = buildSessionIndex(sm1.getEntries(), sm1.getSessionId(), sm1.getBranch());
+    const prepInc1 = prepareGraft(idxInc1, sm1.getBranch(), "root", "unrelated", [{ ref: "current_user" }, { text: "Start fresh." }]);
+    expect(prepInc1.ok).toBe(true);
+    if (!prepInc1.ok) throw new Error(prepInc1.message);
+
+    let inc1Called = false;
+    const preInc1 = await coord.evaluateGraftPreflight({
+      smKey: sm1 as object,
+      ctx: makeCtx(() => {
+        inc1Called = true;
+        return { dropped_has_open_obligation: { type: "bool", probability: 0.9 }, payload_covers_dropped: { type: "bool", probability: 0.1 } };
+      }),
+      sessionId: sm1.getSessionId(),
+      persisted: false,
+      index: idxInc1,
+      activeBranch: sm1.getBranch(),
+      prepared: prepInc1.prepared,
+      targetKind: "root",
+      forceRoot: true,
+      pastRedline: false,
+      eligibleAnchors: [],
+      disableTelemetry: false,
+    });
+    expect(inc1Called).toBe(false);
+    expect(preInc1.allowed).toBe(true);
+    expect(preInc1.diagnostics.outcome).toBe("fast_pass");
+    expect(u1Ref).toBeTruthy();
+
+    // INC2: legacy session (no acm_custom_run_start marker) where an independent custom_message ran after a human
+    // terminal reply, a later graft re-anchored on that terminal reply, and the terminal reply was subsequently redacted
+    const sm2 = createFakeSession("sess-r2-inc2");
+    const u2 = sm2.append({ type: "message", message: { role: "user", content: "Deploy checklist status?" } } as any);
+    const a2Term = sm2.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "HUMAN_TERMINAL_AT_ANCHOR" }] },
+    } as any);
+    sm2.append({
+      type: "custom_message",
+      customType: "nightly_job",
+      content: "Nightly audit tick",
+      display: false,
+    } as any);
+    const a2Bg = sm2.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "UNRELATED_NIGHTLY_AFTER_HUMAN_STOP" }] },
+    } as any);
+
+    // Re-anchor graft on a2Term (parentId = a2Term.id, fromId = a2Bg.id), then redact a2Term
+    sm2.branchWithSummary(a2Term.id, "Re-anchored on terminal reply", {
+      kind: "acm_graft",
+      version: 1,
+      headline: "reanchor-terminal",
+      blocks: [{ kind: "synthesis", text: "Continue cleanly." }],
+      origin: { sessionId: sm2.getSessionId(), entryId: a2Bg.id, line: 5 },
+    });
+    sm2.append({ type: "context_edit", targetId: a2Term.id, replacement: null } as any);
+    sm2.append({ type: "message", message: { role: "user", content: "Drop old checklist turn." } } as any);
+
+    const idxInc2 = buildSessionIndex(sm2.getEntries(), sm2.getSessionId(), sm2.getBranch());
+    const u2Ref = `L${idxInc2.lineById.get(u2.id)!}`;
+    const prepInc2 = prepareGraft(idxInc2, sm2.getBranch(), "root", "drop-u2", [{ text: "New task." }]);
+    expect(prepInc2.ok).toBe(true);
+    if (!prepInc2.ok) throw new Error(prepInc2.message);
+
+    let capturedReplyEnd: string | undefined;
+    await coord.evaluateGraftPreflight({
+      smKey: sm2 as object,
+      ctx: makeCtx((req) => {
+        const dropped = (req.state as { dropped_user_turns?: Record<string, { assistant_reply_end?: string }> }).dropped_user_turns;
+        capturedReplyEnd = dropped?.[u2Ref]?.assistant_reply_end;
+        return { dropped_has_open_obligation: { type: "bool", probability: 0.1 }, payload_covers_dropped: { type: "bool", probability: 0.9 } };
+      }),
+      sessionId: sm2.getSessionId(),
+      persisted: false,
+      index: idxInc2,
+      activeBranch: sm2.getBranch(),
+      prepared: prepInc2.prepared,
+      targetKind: "root",
+      forceRoot: true,
+      pastRedline: false,
+      eligibleAnchors: [],
+      disableTelemetry: false,
+    });
+    expect(capturedReplyEnd).toBe("(no assistant reply yet)");
+  });
+
 });

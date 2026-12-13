@@ -1613,7 +1613,8 @@ function renderWirePayload(
 
 function fitCandidatesToBudget(
   rawUserAsk: string,
-  activeData: ActiveBranchData,
+  richActiveData: ActiveBranchData,
+  standardActiveData: ActiveBranchData,
   candidates: readonly InternalArchiveCandidate[],
 ): {
   state: JsonObject;
@@ -1639,7 +1640,7 @@ function fitCandidatesToBudget(
   if (candidates.length > 0) {
     const allFull = candidates.map((cand) => ({ cand, compact: false }));
     for (const tier of [L1_TIER_RICH, L1_TIER_MEDIUM]) {
-      const trial = renderWirePayload(rawUserAsk, activeData, allFull, tier);
+      const trial = renderWirePayload(rawUserAsk, richActiveData, allFull, tier);
       const m = measure(trial);
       if (m.fits) {
         const keptTips = trial.kept.map((cand) => ({
@@ -1670,7 +1671,7 @@ function fitCandidatesToBudget(
 
   for (const cand of newestFirst) {
     const fullSelected = [...selected, { cand, compact: false }];
-    const fullTrial = renderWirePayload(rawUserAsk, activeData, fullSelected, L1_TIER_STANDARD);
+    const fullTrial = renderWirePayload(rawUserAsk, standardActiveData, fullSelected, L1_TIER_STANDARD);
     const fullM = measure(fullTrial);
     if (fullM.fits) {
       selected.push({ cand, compact: false });
@@ -1681,7 +1682,7 @@ function fitCandidatesToBudget(
     }
 
     const compactSelected = [...selected, { cand, compact: true }];
-    const compactTrial = renderWirePayload(rawUserAsk, activeData, compactSelected, L1_TIER_STANDARD);
+    const compactTrial = renderWirePayload(rawUserAsk, standardActiveData, compactSelected, L1_TIER_STANDARD);
     const compactM = measure(compactTrial);
     if (compactM.fits) {
       selected.push({ cand, compact: true });
@@ -1693,7 +1694,7 @@ function fitCandidatesToBudget(
     break;
   }
 
-  const finalPayload = best ?? renderWirePayload(rawUserAsk, activeData, [], L1_TIER_STANDARD);
+  const finalPayload = best ?? renderWirePayload(rawUserAsk, standardActiveData, [], L1_TIER_STANDARD);
   if (!best) {
     const m = measure(finalPayload);
     bestChars = m.chars;
@@ -1840,9 +1841,10 @@ export async function evaluateArchiveHintsWithDiagnostics(
     });
   }
 
-  const activeData = extractActiveBranchData(index, input.activeBranch, L1_TIER_RICH, true);
+  const richActiveData = extractActiveBranchData(index, input.activeBranch, L1_TIER_RICH, true);
+  const standardActiveData = extractActiveBranchData(index, input.activeBranch, L1_TIER_STANDARD, false);
   const { state, questions, kept, keptFull, keptCompact, droppedByBudget, wireStateChars, estJevTokens, keptTips } =
-    fitCandidatesToBudget(rawUserAsk, activeData, candidates);
+    fitCandidatesToBudget(rawUserAsk, richActiveData, standardActiveData, candidates);
   const packDiag = {
     totalArchivedTips,
     validCandidates: candidates.length,

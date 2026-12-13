@@ -7612,4 +7612,111 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(injectedText).toContain(oldestCand.tip);
     expect(rootU.id).toBeTruthy();
   });
+
+  test("65. R2 A7 regression: L1 standard fallback uses baseline 600-char synthesis block & baseline conclusion extraction so 60 branches fit full", async () => {
+    const h = createHarness({ archiveHints: { enabled: true } });
+    const sm = createFakeSession("sess-r2-a7");
+    const rootU = sm.append({ type: "message", message: { role: "user", content: "系统迁移架构总览" } } as any);
+    const rootA = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "总览建立完成。" }] } } as any);
+
+    for (let i = 0; i < 60; i++) {
+      sm.leafId = rootA.id;
+      sm.append({
+        type: "message",
+        message: {
+          role: "user",
+          content: `分析模块 ${i} 的数据库事务、重试预算与降级边界条件，核对慢查询日志、连接池上限与幂等键冲突策略，并核查灰度切流开关、回滚预案及核心监控告警阈值是否完整覆盖。`,
+        },
+      } as any);
+      sm.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            {
+              type: "text",
+              text: `第一段分析模块 ${i} 的日志与锁竞争详情：${"核查索引选择性与事务持锁时长及死锁回滚路径。".repeat(20)}
+
+第二段结论：模块 ${i} 已确认幂等键与超时阈值配置完整，连接池水位、慢查询回归指标与告警阈值均核对稳定，压测未出现死锁或超时抖动，暂无额外上线风险。`,
+            },
+          ],
+        },
+      } as any);
+    }
+
+    // Active branch: single long >1000-char CJK synthesis block + 3 multi-paragraph turns (where rich extraction would inflate active_branch by ~1000 tokens)
+    sm.leafId = rootA.id;
+    const longSingleSynth = `中文交接核心背景与阶段约束。`.repeat(90); // >1200 chars in one block; baseline clips single block to 600
+    sm.branchWithSummary(rootA.id, "Active handoff", {
+      kind: "acm_graft",
+      version: 1,
+      headline: "active-handoff",
+      blocks: [{ kind: "synthesis", text: longSingleSynth }],
+    });
+    for (let t = 0; t < 3; t++) {
+      sm.append({ type: "message", message: { role: "user", content: `当前分支第 ${t + 1} 轮复核：${"请逐项确认迁移清单。".repeat(35)}` } } as any);
+      sm.append({
+        type: "message",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            {
+              type: "text",
+              text: `第一段铺垫细节：${"展开排查每项配置和历史变更。".repeat(25)}
+
+第二段中间过程：${"中间核验数据一致性。".repeat(15)}
+
+第三段简短收尾：第 ${t + 1} 轮核验全部通过。`,
+            },
+          ],
+        },
+      } as any);
+    }
+
+    let l1State: any = null;
+    let l1Questions: any = null;
+    const l1Ctx: any = {
+      sessionManager: sm,
+      model: { contextWindow: 200_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, ctx: any) => {
+          l1State = ctx.state;
+          l1Questions = ctx.questions;
+          const ks = Object.keys(ctx.questions.which_archived_branch?.criteria ?? {});
+          return {
+            stopReason: "stop",
+            model: "jev-latest",
+            answers: {
+              resumes_archived: { type: "bool", probability: 0.9 },
+              recalls_archived: { type: "bool", probability: 0.8 },
+              repeats_dead_end: { type: "bool", probability: 0.05 },
+              which_archived_branch: {
+                type: "choice",
+                choice: ks[0]!,
+                probabilities: Object.fromEntries(ks.map((k, idx) => [k, idx === 0 ? 0.9 : 0.001])),
+                confidence: 0.9,
+              },
+            },
+          };
+        },
+      },
+    };
+
+    const longPrompt = `回查模块0到模块59的历史事务核验结论，重点对照迁移预算与连接池水位：${"请逐项确认数据库索引与锁竞争排查记录。".repeat(60)}`;
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: longPrompt, systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      l1Ctx,
+    );
+    expect(l1State).not.toBeNull();
+    expect(Object.keys(l1State.archived_branches).length).toBe(60);
+    // Standard fallback must use baseline 600-char single-block synthesis cap (not 1200-char rich re-clip)
+    expect(l1State.active_branch.carried_from_last_graft.length).toBeLessThanOrEqual(600);
+    expect(estimateJevRequestTokens(l1State, l1Questions)).toBeLessThanOrEqual(27_000);
+    expect(JSON.stringify(l1State).length).toBeLessThanOrEqual(72_000);
+    expect(rootU.id).toBeTruthy();
+  });
 });

@@ -57,6 +57,7 @@ import {
   TreeParams,
 } from "./queries.js";
 import {
+  ACM_CUSTOM_RUN_START_ENTRY_TYPE,
   AmbientJevCoordinator,
   type AmbientJevConfig,
 } from "./ambient-jev.js";
@@ -1638,6 +1639,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       });
 
       const leafIdBeforeUser = sm.getLeafId();
+      if (ev.messageType === "custom" && typeof sm.appendCustomEntry === "function") {
+        sm.appendCustomEntry(ACM_CUSTOM_RUN_START_ENTRY_TYPE);
+      }
       const rawPrompt = typeof ev.prompt === "string" ? ev.prompt : "";
       const isRealHumanUserTrigger =
         ev.messageType === "user" &&

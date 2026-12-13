@@ -44,10 +44,13 @@ import {
 
 export type DepartedBranchStatus = "completed" | "paused_unfinished" | "dead_end_failed";
 
+export const ACM_CUSTOM_RUN_START_ENTRY_TYPE = "acm_custom_run_start";
+
 export interface DepartedBranchIndexEntry {
   tipId: string;
   editFingerprint: string;
-  extraDepIds?: string[];
+  carriedRefDepIds?: string[];
+  carriedRefFingerprint?: string;
   status?: DepartedBranchStatus;
   hasOpenAsk?: boolean;
   updatedAt: number;
@@ -387,14 +390,18 @@ function scanTurnReply(
   activeIndex: SessionIndex,
   continuationUserId?: string,
   seenDepartedSummaries = new Set<string>(),
+  initialTurnEnded = false,
 ): string {
   let reply = "";
-  let turnEnded = false;
+  let turnEnded = initialTurnEnded;
   for (let i = startIdx; i < path.length; i++) {
     const e = path[i]!;
-    // Check turn boundaries BEFORE visibility filtering so a hidden user turn or hidden terminal reply
-    // never lets a subsequent turn or independent extension run bleed into the prior turn.
+    // Check turn boundaries BEFORE visibility filtering so a hidden user turn, independent custom run,
+    // or hidden terminal reply never lets a subsequent turn or background run bleed into the prior turn.
     if (e.type === "message" && e.message.role === "user") {
+      break;
+    }
+    if (e.type === "custom" && (e as { customType?: unknown }).customType === ACM_CUSTOM_RUN_START_ENTRY_TYPE) {
       break;
     }
     if (e.type === "branch_summary") {
@@ -435,6 +442,7 @@ function scanTurnReply(
                 activeIndex,
                 continuationUserId,
                 seenDepartedSummaries,
+                turnEnded,
               );
               if (departedReply) reply = departedReply;
             }
@@ -695,7 +703,6 @@ function collectRawCarriedRefIdsInGraft(
 function computeDepartedBranchFingerprint(
   branchView: SessionIndex,
   path: readonly SessionEntry[],
-  extraDepIds?: readonly string[],
 ): string {
   const depIds = new Set<string>();
   for (const e of path) {
@@ -703,9 +710,6 @@ function computeDepartedBranchFingerprint(
     if (e.type === "branch_summary") {
       collectRawCarriedRefIdsInGraft(branchView, e, depIds);
     }
-  }
-  if (extraDepIds) {
-    for (const id of extraDepIds) depIds.add(id);
   }
   return computeEntriesEditFingerprint(branchView, [...depIds]);
 }
@@ -774,7 +778,12 @@ function isCarriedTurnTagSettledOnSource(
           visibleSourceIds.add(se.id);
         }
       }
-      if (evidenceIds.every((id) => visibleSourceIds.has(id))) {
+      // Entries already hidden in both current and source views (e.g. Pi auto-retry hidden failures)
+      // stay in editFingerprint but are not required to be visible settlement evidence.
+      const requiredEvidenceIds = evidenceIds.filter(
+        (id) => !(index.hiddenIds.has(id) && sourceView.hiddenIds.has(id)),
+      );
+      if (requiredEvidenceIds.length > 0 && requiredEvidenceIds.every((id) => visibleSourceIds.has(id))) {
         return true;
       }
       if (hasVisibleEvidenceOnSource(sourceEffective, sourceView)) {
@@ -952,7 +961,9 @@ function extractLatestSettledHumanTurn(
     if (index.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
     const role = entryRole(e);
     if (role === "assistant") {
-      const content = (e as { message?: { content?: unknown } }).message?.content;
+      const content = index.replacements.has(e.id)
+        ? index.replacements.get(e.id)
+        : (e as { message?: { content?: unknown } }).message?.content;
       if (Array.isArray(content)) {
         const calls = content.filter(
           (p): p is { type: "toolCall"; id?: unknown; name?: unknown; arguments?: unknown } =>
@@ -1381,8 +1392,16 @@ export class AmbientJevCoordinator {
       if (path.length === 0) continue;
       const branchView = createBranchIndexView(index, path);
       if (branchView.hiddenIds.has(tipId)) continue;
-      const fp = computeDepartedBranchFingerprint(branchView, path, rec.extraDepIds);
+      const fp = computeDepartedBranchFingerprint(branchView, path);
       if (fp !== rec.editFingerprint) continue;
+      if (rec.carriedRefDepIds && rec.carriedRefDepIds.length > 0) {
+        if (
+          typeof rec.carriedRefFingerprint !== "string" ||
+          computeEntriesEditFingerprint(index, rec.carriedRefDepIds) !== rec.carriedRefFingerprint
+        ) {
+          continue;
+        }
+      }
       if (rec.status !== undefined || rec.hasOpenAsk !== undefined) {
         out.set(tipId, {
           ...(rec.status ? { status: rec.status } : {}),
@@ -1740,14 +1759,13 @@ export class AmbientJevCoordinator {
       if (activeOpenIds.has(d.entryId)) return true;
       const tag = st.turnTags.get(d.entryId);
       if (!tag) return true;
-      if (isTurnTagValidForIndex(tag, params.index, directEffectiveIds, true)) return false;
-      if (
-        !directEffectiveIds.has(d.entryId) &&
-        isCarriedTurnTagSettledOnSource(tag, effectiveBranchForTrust, params.index)
-      ) {
-        return false;
+      if (directEffectiveIds.has(d.entryId)) {
+        return !isTurnTagValidForIndex(tag, params.index, directEffectiveIds, true);
       }
-      return true;
+      if (tag.outcome !== "completed" && tag.outcome !== "chat_or_ack") return true;
+      if (extractOpenKinds(tag).length > 0) return true;
+      if (isTurnTagValidForIndex(tag, params.index, directEffectiveIds, true)) return false;
+      return !isCarriedTurnTagSettledOnSource(tag, effectiveBranchForTrust, params.index);
     });
 
     const checkSameThread =
@@ -2365,20 +2383,30 @@ export class AmbientJevCoordinator {
       const other = allCarried.filter((item) => !tierAskRefSet.has(item.ref));
       return [...matching, ...other].slice(0, maxRefs);
     };
-    // Cover all carried user refs that any tier could select in the edit-invalidation fingerprint.
-    const extraDepIds: string[] = [];
+    // Cover all carried user refs that any tier could select in a separate carrying-side edit fingerprint.
+    const carriedRefDepIds: string[] = [];
     for (const tier of DEPARTED_BRANCH_TIERS) {
       const tierAskRefSet = new Set(userAskEntries.slice(-tier.userAsksMax).map((a) => a.ref));
       for (const item of selectCarriedForTier(tierAskRefSet, tier.carriedRefsMax)) {
         const ln = parseLineRef(item.ref);
         const id = ln !== null ? index.idByLine.get(ln) : undefined;
-        if (id && !extraDepIds.includes(id)) extraDepIds.push(id);
+        if (id && !carriedRefDepIds.includes(id)) carriedRefDepIds.push(id);
       }
     }
 
-    const editFingerprint = computeDepartedBranchFingerprint(branchView, path, extraDepIds);
+    const editFingerprint = computeDepartedBranchFingerprint(branchView, path);
+    const carriedTargetPath = params.forkAncestorId ? getPathToEntry(index.byId, params.forkAncestorId) : [];
+    const carriedView = createBranchIndexView(index, carriedTargetPath);
+    const carriedRefFingerprint =
+      carriedRefDepIds.length > 0 ? computeEntriesEditFingerprint(carriedView, carriedRefDepIds) : undefined;
     const existing = st.departedBranches.get(params.departedTipId);
-    if (existing && existing.editFingerprint === editFingerprint) return;
+    if (
+      existing &&
+      existing.editFingerprint === editFingerprint &&
+      existing.carriedRefFingerprint === carriedRefFingerprint
+    ) {
+      return;
+    }
 
     const tipLine = index.lineById.get(params.departedTipId);
     const tipRef = tipLine !== undefined ? formatLine(tipLine) : params.departedTipId;
@@ -2518,7 +2546,7 @@ export class AmbientJevCoordinator {
       const entry: DepartedBranchIndexEntry = {
         tipId: params.departedTipId,
         editFingerprint,
-        ...(extraDepIds.length > 0 ? { extraDepIds } : {}),
+        ...(carriedRefDepIds.length > 0 && carriedRefFingerprint !== undefined ? { carriedRefDepIds, carriedRefFingerprint } : {}),
         ...(status ? { status } : {}),
         hasOpenAsk,
         updatedAt: Date.now(),

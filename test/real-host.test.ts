@@ -2258,4 +2258,244 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+
+  test("R2 A1/A2/A3/A4 (real host): replaced toolCall keeps unresolved error, carried partial_ongoing on safe reply anchor stays reviewed, independent custom run after rewind is bounded, and carrying-side edit invalidates departed branch meta", async () => {
+    const waitUntil = async (pred: () => boolean, ms = 2000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const q: ScriptedReply[] = [];
+    let forcePartialTurnTag = false;
+    let blockPreflight = false;
+    const host = await createRealPiHost({
+      queue: q,
+      ambientJev: { enabled: true },
+      archiveHints: { enabled: true },
+      onSystemOne: (body) => {
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const out: Record<string, unknown> = {};
+        for (const [k, qd] of Object.entries(qs)) {
+          if (qd.type === "choice") {
+            const ks = Object.keys(qd.criteria ?? {});
+            const chosen =
+              k === "turn_outcome" && forcePartialTurnTag && ks.includes("partial_ongoing")
+                ? "partial_ongoing"
+                : k === "branch_status" && ks.includes("paused_unfinished")
+                  ? "paused_unfinished"
+                  : ks.includes("completed")
+                    ? "completed"
+                    : ks[0]!;
+            out[k] = {
+              type: "choice",
+              choice: chosen,
+              probabilities: Object.fromEntries(ks.map((c) => [c, c === chosen ? 0.94 : 0.02])),
+              confidence: 0.94,
+            };
+          } else if (qd.type === "noul") {
+            let p = 0.05;
+            if (k === "has_uncarried_open_ask" || k === "has_unfinished_ask") {
+              p = 0.92;
+            }
+            if (k === "dropped_has_open_obligation" || k.startsWith("missed_")) {
+              p = blockPreflight ? 0.92 : 0.05;
+            }
+            if (k === "payload_covers_dropped") p = blockPreflight ? 0.05 : 0.92;
+            if (k === "resumes_archived" || k === "recalls_archived") p = 0.92;
+            out[k] = { type: "noul", noul: p };
+          }
+        }
+        return out;
+      },
+    });
+
+    const refOf = (id: string) => {
+      const idx = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      return `L${idx.lineById.get(id)!}`;
+    };
+    const tagReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.turn_outcome));
+    const preReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.dropped_has_open_obligation));
+    const depReqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.branch_status));
+    const l1Reqs = () => host.llm.systemOneRequests.filter((r) => Boolean((r.questions as Record<string, unknown>)?.which_archived_branch));
+
+    try {
+      // A1: context_edit replacing the retry assistant toolCall removes visible pairing -> unresolved error stays 1
+      const a1Target = join(host.cwd, "a1-missing.txt");
+      q.push(
+        { tool: "read", id: "a1-r1", args: { path: a1Target } },
+        { tool: "write", id: "a1-w1", args: { path: a1Target, content: "created" } },
+        { tool: "read", id: "a1-r2", args: { path: a1Target } },
+        { text: "A1 finished retry." },
+      );
+      const tagsBeforeA1 = tagReqs().length;
+      await host.session.prompt("A1 read create retry.");
+      await waitUntil(() => tagReqs().length > tagsBeforeA1);
+      expect((tagReqs()[tagsBeforeA1]!.state as { turn_effects?: string }).turn_effects).toContain("0 unresolved errors");
+
+      // Replace the second read's assistant toolCall with a text note and re-evaluate on a fresh copy via context_edit
+      const retryAsst = host.sm.getBranch().find(
+        (e) =>
+          e.type === "message" &&
+          e.message.role === "assistant" &&
+          Array.isArray(e.message.content) &&
+          e.message.content.some((p: any) => p?.type === "toolCall" && p?.id === "a1-r2"),
+      )!;
+      host.sm.appendContextEdit(retryAsst.id, { content: [{ type: "text", text: "Tool call removed from context." }] });
+      // Trigger a tiny follow-up edit+graft? Even simpler: verify Call Site A directly by tagging a second turn where
+      // a context_edit replaces the retry toolCall before agent_settled (via turn_end edit? No: edit between prompt steps
+      // using onToolEnd? We can test via session.prompt + navigateTree? No: test direct second turn where edit happens on retry).
+      const a1Target2 = join(host.cwd, "a1-missing-2.txt");
+      const unsub = host.session.subscribe((ev: any) => {
+        if (ev?.type === "tool_execution_end" && ev?.toolCallId === "a1b-r2") {
+          const asst = host.sm.getBranch().find(
+            (e) =>
+              e.type === "message" &&
+              e.message.role === "assistant" &&
+              Array.isArray(e.message.content) &&
+              e.message.content.some((p: any) => p?.type === "toolCall" && p?.id === "a1b-r2"),
+          );
+          if (asst) {
+            host.sm.appendContextEdit(asst.id, { content: [{ type: "text", text: "Tool call details removed." }] });
+          }
+        }
+      });
+      q.push(
+        { tool: "read", id: "a1b-r1", args: { path: a1Target2 } },
+        { tool: "write", id: "a1b-w1", args: { path: a1Target2, content: "ok" } },
+        { tool: "read", id: "a1b-r2", args: { path: a1Target2 } },
+        { text: "A1b finished after edited retry." },
+      );
+      const tagsBeforeA1b = tagReqs().length;
+      await host.session.prompt("A1b edited retry call.");
+      unsub();
+      await waitUntil(() => tagReqs().length > tagsBeforeA1b);
+      expect((tagReqs()[tagsBeforeA1b]!.state as { turn_effects?: string }).turn_effects).toContain("1 unresolved errors");
+
+      // A2: carried partial_ongoing (0 open kinds) on a retained safe reply anchor MUST still be reviewed by Call Site C
+      forcePartialTurnTag = true;
+      q.push({ text: "Initial backup step noted." });
+      await host.session.prompt("A2 backup request.");
+      const a2User = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const a2UserRef = refOf(a2User.id);
+      const tagsBeforeA2Carry = tagReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "a2-g1", args: { to: "root", forceRoot: true, headline: "a2-carry", payload: [{ ref: a2UserRef }, { text: "Carry backup." }] } },
+        { text: "Backup partial progress done; restore still pending." },
+      );
+      await host.session.prompt("Carry A2 backup.");
+      await waitUntil(() => tagReqs().length > tagsBeforeA2Carry);
+      forcePartialTurnTag = false;
+      const a2Reply = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+      const a2ReplyRef = refOf(a2Reply.id);
+
+      // Re-anchor on the safe reply anchor while continuing to carry a2UserRef
+      q.push(
+        { tool: "acm_graft", id: "a2-g2", args: { to: a2ReplyRef, headline: "a2-keep-anchor", payload: [{ ref: a2UserRef }, { text: "Keep backup." }] } },
+        { text: "Anchored on safe reply." },
+      );
+      await host.session.prompt("Keep safe reply anchor.");
+
+      // Now switch topic and try dropping a2UserRef — MUST invoke Call Site C (blocked_dropped_open), never fast_pass
+      blockPreflight = true;
+      const preBeforeA2 = preReqs().length;
+      const metricsBeforeA2 = host.metrics.length;
+      q.push(
+        { tool: "acm_graft", id: "a2-drop", args: { to: "root", forceRoot: true, headline: "a2-switch", payload: [{ ref: "current_user" }, { text: "New unrelated topic." }] } },
+        { text: "Blocked drop." },
+      );
+      await host.session.prompt("Switch away from A2 backup.");
+      blockPreflight = false;
+      expect(preReqs().length).toBeGreaterThan(preBeforeA2);
+      const a2PreMetric = host.metrics.slice(metricsBeforeA2).find((m) => m.event === "graft_preflight");
+      expect(a2PreMetric?.outcome).toBe("blocked_dropped_open");
+      expect(a2PreMetric?.candidateDroppedRefs).toContain(a2UserRef);
+
+      // A3: /tree rewind to toolResult anchor -> idle independent sendCustomMessage({ triggerTurn: true }) ->
+      // re-anchor graft on that toolResult -> dropping human turn must NOT attribute automation reply
+      const a3File = join(host.cwd, "a3.txt");
+      writeFileSync(a3File, "hello a3");
+      q.push(
+        { tool: "read", id: "a3-r1", args: { path: a3File } },
+        { text: "A3_ORIGINAL_HUMAN_FINAL" },
+      );
+      await host.session.prompt("A3 inspect file.");
+      const branchA3 = host.sm.getBranch();
+      const a3User = [...branchA3].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const a3ReadRes = [...branchA3].reverse().find((e) => e.type === "message" && e.message.role === "toolResult")!;
+      const a3UserRef = refOf(a3User.id);
+      const a3AnchorRef = refOf(a3ReadRes.id);
+
+      await host.session.navigateTree(a3ReadRes.id, { summarize: false });
+      q.push({ text: "INDEPENDENT_AUTOMATION_FINAL" });
+      await host.session.sendCustomMessage(
+        { customType: "ext_bg_tick", content: "Background reminder", display: false },
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+      q.push(
+        { tool: "acm_graft", id: "a3-reanchor", args: { to: a3AnchorRef, headline: "a3-reanchor", payload: "Re-anchored cleanly." } },
+        { text: "Re-anchored." },
+      );
+      await host.session.prompt("Re-anchor on read receipt.");
+      const preBeforeA3 = preReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "a3-drop", args: { to: "root", forceRoot: true, headline: "a3-drop", payload: "Unrelated." } },
+        { text: "Dropped A3." },
+      );
+      await host.session.prompt("Drop A3 human turn.");
+      expect(preReqs().length).toBeGreaterThan(preBeforeA3);
+      const a3Dropped = (preReqs()[preBeforeA3]!.state as { dropped_user_turns?: Record<string, { assistant_reply_end?: string }> }).dropped_user_turns?.[a3UserRef];
+      expect(a3Dropped?.assistant_reply_end).toBe("(no assistant reply yet)");
+
+      // A4: shared ancestor carried ref edited on the new carrying branch invalidates old departed branch metadata in acm_tree & L1
+      q.push({ text: "Shared prefix done." });
+      await host.session.prompt("A4_SHARED_ANCESTOR_ASK");
+      const a4SharedUser = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "user")!;
+      const a4SharedAsst = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+      const a4SharedUserRef = refOf(a4SharedUser.id);
+      const a4AnchorRef = refOf(a4SharedAsst.id);
+
+      q.push({ text: "Old branch work." });
+      await host.session.prompt("A4_OLD_BRANCH_WORK");
+      const depBeforeA4 = depReqs().length;
+      q.push(
+        { tool: "acm_graft", id: "a4-g", args: { to: a4AnchorRef, headline: "a4-departed", payload: [{ ref: a4SharedUserRef }, { text: "Carry shared ask." }] } },
+        { text: "On new carrying branch." },
+      );
+      await host.session.prompt("Fork from shared ancestor carrying shared ask.");
+      await waitUntil(() => depReqs().length > depBeforeA4);
+      await waitUntil(() => host.metrics.some((m) => m.event === "ambient_jev_eval" && m.trigger === "departed_branch" && m.outcome === "indexed"));
+
+      // Before edit: acm_tree shows paused_unfinished + hasOpenAsk=true on departed branch
+      q.push({ tool: "acm_tree", id: "a4-t1", args: {} }, { text: "Tree before edit." });
+      await host.session.prompt("Check tree before edit.");
+      const treeBeforeEntry = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "toolResult" && (e.message as any).toolName === "acm_tree")!;
+      const treeBeforeJson = JSON.parse(((treeBeforeEntry as any).message).content[0].text);
+      const depBranchBefore = treeBeforeJson.branches.find((b: any) => b.headline === "a4-departed");
+      expect(depBranchBefore?.status).toBe("paused_unfinished");
+      expect(depBranchBefore?.hasOpenAsk).toBe(true);
+
+      // Edit shared ancestor on the NEW carrying branch -> both acm_tree and L1 must invalidate & omit stale status/hasOpenAsk
+      host.sm.appendContextEdit(a4SharedUser.id, { content: [{ type: "text", text: "A4_SHARED_ANCESTOR_EDITED" }] });
+      const l1BeforeA4Edit = l1Reqs().length;
+      q.push({ tool: "acm_tree", id: "a4-t2", args: {} }, { text: "Tree after edit." });
+      await host.session.prompt("Check historical branch after editing shared ask.");
+      const treeAfterEntry = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "toolResult" && (e.message as any).toolName === "acm_tree")!;
+      const treeAfterJson = JSON.parse(((treeAfterEntry as any).message).content[0].text);
+      const depBranchAfter = treeAfterJson.branches.find((b: any) => b.headline === "a4-departed");
+      expect(depBranchAfter?.status).toBeUndefined();
+      expect(depBranchAfter?.hasOpenAsk).toBeUndefined();
+
+      expect(l1Reqs().length).toBeGreaterThan(l1BeforeA4Edit);
+      const l1Cards = (l1Reqs()[l1BeforeA4Edit]!.state as { archived_branches?: Record<string, { headline?: string; status?: string; has_open_ask?: boolean }> }).archived_branches ?? {};
+      const a4L1Card = Object.values(l1Cards).find((c) => c.headline === "a4-departed");
+      expect(a4L1Card).toBeDefined();
+      expect(a4L1Card?.status).toBeUndefined();
+      expect(a4L1Card?.has_open_ask).toBeUndefined();
+    } finally {
+      await host.dispose();
+    }
+  });
 });
