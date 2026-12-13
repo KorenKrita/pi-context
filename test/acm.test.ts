@@ -7719,4 +7719,204 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(JSON.stringify(l1State).length).toBeLessThanOrEqual(72_000);
     expect(rootU.id).toBeTruthy();
   });
+
+  test("66. Graft-started archived branch recovers carried verbatim userAsk while honoring inheritance, zero-work, and redaction boundaries", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-l1-carried-user-ask");
+
+    // Shared setup ancestor (inherited across branches)
+    const setupU = sm.append({ type: "message", message: { role: "user", content: "Inherited standing rule: Node server side only." } } as any);
+    const setupA = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Understood." }] } } as any);
+
+    // Departed source branch where user sent the real CSS HMR prompt, then agent immediately grafted onto setupA
+    const olderConstraintU = sm.append({ type: "message", message: { role: "user", content: "Earlier unrelated constraint from old branch." } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Checklist completed." }] } } as any);
+    const cssAskU = sm.append({
+      type: "message",
+      message: {
+        role: "user",
+        content: "顺着清单深挖 css.ts / importAnalysis.ts / hmr.ts 的 CSS 热更新退化成 full-reload 逻辑，给一份「CSS 热更新退化诊断方案」详细草稿，先别改代码。".repeat(3),
+      },
+    } as any);
+    const idxBefore = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const setupLine = idxBefore.lineById.get(setupA.id)!;
+    const olderLine = idxBefore.lineById.get(olderConstraintU.id)!;
+    const cssAskLine = idxBefore.lineById.get(cssAskU.id)!;
+
+    // 1. Paused graft-started branch (departed via /tree, no raw user entry after branch_summary):
+    //    fromId stays at cssAskU.id (matching real acm.graft) so the departed source branch gets the headline,
+    //    while the new branch carries setupU (inherited), olderConstraintU (older), and cssAskU (newest).
+    sm.branchWithSummary(setupA.id, "Carry CSS HMR ask", {
+      kind: "acm_graft",
+      version: 1,
+      headline: "Prior checklist completed",
+      target: `L${setupLine}`,
+      targetId: setupA.id,
+      blocks: [
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: setupU.id, line: idxBefore.lineById.get(setupU.id)! } },
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: olderConstraintU.id, line: olderLine } },
+        { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: cssAskU.id, line: cssAskLine } },
+      ],
+    });
+    const cssTip = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: "下面是 CSS 热更新退化诊断方案草稿：Phase 1 只读埋点，Phase 2 定点修复。" }],
+      },
+    } as any);
+
+    // 2. Zero-work graft-started stub (only branch_summary, no exclusive assistant/tool work) -> must NOT attach carried userAsk
+    sm.leafId = setupA.id;
+    const zeroWorkTipId = sm.branchWithSummary(setupA.id, "Empty carry stub", {
+      kind: "acm_graft",
+      version: 1,
+      target: `L${setupLine}`,
+      targetId: setupA.id,
+      blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: cssAskU.id, line: cssAskLine } }],
+    });
+
+    // 3. Graft-started branch where carried user entry is redacted via context_edit(null) -> must NOT leak redacted text
+    sm.leafId = setupA.id;
+    const secretU = sm.append({ type: "message", message: { role: "user", content: "TOP_SECRET_CREDENTIAL_ASK" } } as any);
+    const secretLine = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch()).lineById.get(secretU.id)!;
+    sm.leafId = setupA.id;
+    sm.branchWithSummary(setupA.id, "Carry secret ask", {
+      kind: "acm_graft",
+      version: 1,
+      target: `L${setupLine}`,
+      targetId: setupA.id,
+      blocks: [{ kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: secretU.id, line: secretLine } }],
+    });
+    sm.appendContextEdit(secretU.id, null);
+    const redactedTip = sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Redacted branch visible conclusion." }] },
+    } as any);
+
+    // Active branch forked from setupA via /tree
+    sm.leafId = setupA.id;
+    sm.append({ type: "message", message: { role: "user", content: "检查 ws.ts 断连与重启逻辑" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ws.ts 断连检查完毕。" }] } } as any);
+
+    const { index, candidates } = buildArchiveCandidates(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.getLeafId());
+    const cssTipRef = `L${index.lineById.get(cssTip.id)!}`;
+    const zeroTipRef = `L${index.lineById.get(zeroWorkTipId)!}`;
+    const redactedTipRef = `L${index.lineById.get(redactedTip.id)!}`;
+
+    const cssCand = candidates.find((c) => c.tip === cssTipRef);
+    expect(cssCand).toBeDefined();
+    expect(cssCand!.userAsk).toContain("CSS 热更新退化诊断方案");
+    expect(cssCand!.userAsk!.length).toBeLessThanOrEqual(240);
+    expect(cssCand!.displayLabel).toContain("顺着清单深挖");
+    expect(cssCand!.semanticKey).toContain("css");
+
+    // Zero-work branch has no work and no headline -> omitted
+    expect(candidates.find((c) => c.tip === zeroTipRef)).toBeUndefined();
+
+    // Redacted carried user ref must not leak
+    const redactedCand = candidates.find((c) => c.tip === redactedTipRef);
+    expect(redactedCand).toBeDefined();
+    expect(redactedCand!.userAsk).toBeUndefined();
+    expect(JSON.stringify(redactedCand)).not.toContain("TOP_SECRET_CREDENTIAL_ASK");
+
+    // Live L1 wire payload must carry full rich user_ask (>240 chars) and clean choice criterion for cssCand
+    let capturedState: any = null;
+    let capturedQuestions: any = null;
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "回到刚才的 CSS 热更新退化诊断方案草稿继续", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: sm,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            capturedState = ctx.state;
+            capturedQuestions = ctx.questions;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+    expect(capturedState).not.toBeNull();
+    const cssWireCard = capturedState.archived_branches[cssCand!.semanticKey];
+    expect(cssWireCard).toBeDefined();
+    expect(cssWireCard.user_ask.length).toBeGreaterThan(240);
+    expect(capturedQuestions.which_archived_branch.criteria[cssCand!.semanticKey]).toContain("顺着清单深挖");
+  });
+
+  test("67. Headline-less, userAsk-less long assistant branch uses clean opening label and token-boundary tail clipping", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-l1-clean-tail-and-label");
+
+    const rootU = sm.append({ type: "message", message: { role: "user", content: "Root topic" } } as any);
+    const rootA = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Root done." }] } } as any);
+
+    // Branch with no headline and no userAsk (assistant-only fork after rootA), long multi-paragraph reply
+    // where an ASCII identifier sits across the 240-char tail boundary of the last two paragraphs.
+    const filler = "前期排查过程说明，补充节点依赖与缓存状态。".repeat(8);
+    const longParaWithIdent = `${filler} 请补齐 SPECIAL_QUERY_RE.test(importer) 守卫，消除 SSR 无 @import CSS 的 isSelfAccepting 覆写不一致；4. 去掉 LightningCSS glob 冗余遍历。`;
+    const shortClosing = "你看这份核实结果和诊断方案草稿是否符合你的预期？如果确认，我可以按 Phase 1 或 Phase 1 + Phase 2 来推进。";
+    const longAsstText = `好的，我看一下：
+
+## 一、Dev 侧 CSS 热更新退化诊断方案
+
+${longParaWithIdent}
+
+${shortClosing}`;
+
+    sm.leafId = rootA.id;
+    const longTip = sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: longAsstText }] },
+    } as any);
+
+    // Active branch forked from rootA
+    sm.leafId = rootA.id;
+    sm.append({ type: "message", message: { role: "user", content: "Switch to active task" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Active done." }] } } as any);
+
+    const { index, candidates } = buildArchiveCandidates(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.getLeafId());
+    const longTipRef = `L${index.lineById.get(longTip.id)!}`;
+    const cand = candidates.find((c) => c.tip === longTipRef);
+    expect(cand).toBeDefined();
+
+    // displayLabel & semanticKey must skip short preamble ("好的，我看一下：") and use the clean heading, NOT a leading "…" tail fragment
+    expect(cand!.displayLabel).toBe("一、Dev 侧 CSS 热更新退化诊断方案");
+    expect(cand!.displayLabel.startsWith("…")).toBe(false);
+    expect(cand!.semanticKey).toContain("css");
+    expect(cand!.semanticKey).not.toContain("cial_query_re");
+
+    // conclusion must be <= 240 chars and must NOT start with a mid-identifier slice like "…CIAL_QUERY_RE"
+    expect(cand!.conclusion).toBeDefined();
+    expect(cand!.conclusion!.length).toBeLessThanOrEqual(240);
+    expect(cand!.conclusion!.startsWith("…")).toBe(true);
+    expect(cand!.conclusion).not.toMatch(/^…[A-Za-z0-9_]*QUERY_RE/);
+
+    // Add a second sibling branch so which_archived_branch choice criteria are emitted and verify criterion uses clean displayLabel
+    sm.leafId = rootA.id;
+    sm.append({ type: "message", message: { role: "user", content: "Sibling task" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Sibling done." }] } } as any);
+
+    let capturedQuestions: any = null;
+    await h.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "回到 CSS 热更新诊断方案", systemPrompt: "base", systemPromptOptions: { sections: {} } },
+      {
+        sessionManager: sm,
+        model: { contextWindow: 200_000 },
+        modelRegistry: {
+          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+          classify: async (_m: any, ctx: any) => {
+            capturedQuestions = ctx.questions;
+            return { stopReason: "stop", model: "jev-latest", answers: {} };
+          },
+        },
+      },
+    );
+    expect(capturedQuestions?.which_archived_branch?.criteria[cand!.semanticKey]).toBe("一、Dev 侧 CSS 热更新退化诊断方案");
+    expect(rootU.id).toBeTruthy();
+  });
 });

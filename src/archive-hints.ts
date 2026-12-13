@@ -3,6 +3,7 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import {
   buildSessionIndex,
   cleanText,
+  collectCarriedUserIdsInGraft,
   createBranchIndexView,
   entryRole,
   extractNodeEffects,
@@ -378,10 +379,28 @@ export function clipFlex(raw: string, maxChars: number): string {
   return `${cleaned.slice(0, head)} … ${cleaned.slice(-tail)}`;
 }
 
+function sliceTailClean(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const rawStart = text.length - Math.max(1, maxChars - 1);
+  let start = rawStart;
+  const tokenCharRe = /[A-Za-z0-9_.\-`()[\]]/;
+  if (start > 0 && tokenCharRe.test(text[start - 1]!) && tokenCharRe.test(text[start]!)) {
+    const maxAdvance = Math.min(text.length - 1, start + 32);
+    while (start < maxAdvance && tokenCharRe.test(text[start]!)) {
+      start++;
+    }
+    if (start < maxAdvance) {
+      while (start < maxAdvance && /\s/.test(text[start]!)) start++;
+    } else {
+      start = rawStart;
+    }
+  }
+  return `…${text.slice(start)}`;
+}
+
 function clipTail(raw: string, maxChars: number): string {
   const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  return `…${cleaned.slice(cleaned.length - Math.max(1, maxChars - 1))}`;
+  return sliceTailClean(cleaned, maxChars);
 }
 
 function extractTextOnlyContent(content: unknown): string {
@@ -451,8 +470,26 @@ function extractTailConclusion(raw: string, maxChars: number, accumulateMultiPar
   } else if (acc.length < maxChars * 0.5 && paras.length >= 3) {
     acc = `${paras[paras.length - 2]} | ${acc}`;
   }
-  if (acc.length <= maxChars) return acc;
-  return `…${acc.slice(acc.length - Math.max(1, maxChars - 1))}`;
+  return sliceTailClean(acc, maxChars);
+}
+
+/**
+ * Extracts a clean topic-oriented label from the opening of an assistant reply when neither a
+ * departed headline nor a user ask is available, avoiding tail-clipped fragments as display labels.
+ */
+function extractAssistantLabel(raw: string): string {
+  const cleaned = cleanText(raw).trim();
+  if (!cleaned) return "";
+  const paras = cleaned
+    .split(/\n{2,}/)
+    .map((p) => p.replace(/\s+/g, " ").trim())
+    .filter((p) => p.length > 0 && !/^```/.test(p) && !/^[-*_]{3,}$/.test(p));
+  if (paras.length === 0) return cleaned.replace(/\s+/g, " ").trim();
+  let chosen = paras[0]!;
+  if (paras.length >= 2 && chosen.length < 40 && !/^#{1,6}\s/.test(chosen)) {
+    chosen = paras[1]!;
+  }
+  return chosen.replace(/^#{1,6}\s+/, "").trim();
 }
 
 function buildSlugFromLabel(label: string, maxChars = 36): string {
@@ -1206,7 +1243,41 @@ function buildArchiveCandidatesInternal(
       .map((e) => extractAssistantVisibleProse(e, branchIndex.replacements))
       .filter(Boolean);
 
-    const lastUserRaw = exclUserRawTexts.length > 0 ? exclUserRawTexts[exclUserRawTexts.length - 1] : undefined;
+    let lastUserRaw = exclUserRawTexts.length > 0 ? exclUserRawTexts[exclUserRawTexts.length - 1] : undefined;
+    if (!lastUserRaw && (contentExcl.length > 0 || touchedPaths.length > 0 || extractedErrors.length > 0)) {
+      const inheritedIds = new Set(path.slice(0, Math.max(0, forkIdx + 1)).map((e) => e.id));
+      for (let i = effective.length - 1; i >= 0; i--) {
+        const e = effective[i]!;
+        if (
+          e.type !== "branch_summary" ||
+          !exclusiveIds.has(e.id) ||
+          branchIndex.hiddenIds.has(e.id) ||
+          branchIndex.replacements.has(e.id)
+        ) {
+          continue;
+        }
+        const carriedUserIds = new Set<string>();
+        collectCarriedUserIdsInGraft(branchIndex, e, carriedUserIds);
+        let bestLine = -1;
+        let bestText: string | undefined;
+        for (const uid of carriedUserIds) {
+          if (inheritedIds.has(uid) || branchIndex.hiddenIds.has(uid)) continue;
+          const target = branchIndex.byId.get(uid);
+          if (!target) continue;
+          const rawText = extractNodeText(target, branchIndex.replacements);
+          if (cleanText(rawText).replace(/\s+/g, " ").trim().length === 0) continue;
+          const line = branchIndex.lineById.get(uid) ?? -1;
+          if (line > bestLine) {
+            bestLine = line;
+            bestText = rawText;
+          }
+        }
+        if (bestText) {
+          lastUserRaw = bestText;
+          break;
+        }
+      }
+    }
     const lastAsstRaw = exclAsstProses.length > 0 ? exclAsstProses[exclAsstProses.length - 1] : undefined;
 
     // Public ArchiveCandidate fields always preserve standard 240-char / 3-error baseline defaults.
@@ -1247,7 +1318,8 @@ function buildArchiveCandidatesInternal(
     }
 
     const tipStr = formatLine(tipLine);
-    const labelSource = headline ?? userAsk ?? conclusion ?? excerpt ?? touchedPaths[0] ?? "";
+    const asstLabel = !headline && !userAsk && lastAsstRaw ? (extractAssistantLabel(lastAsstRaw) || undefined) : undefined;
+    const labelSource = headline ?? userAsk ?? asstLabel ?? conclusion ?? excerpt ?? touchedPaths[0] ?? "";
     const displayLabel = previewText(labelSource, 72);
     if (!displayLabel) {
       redactedOmitted++;
@@ -1287,7 +1359,7 @@ function buildArchiveCandidatesInternal(
   const usedKeys = new Set<string>();
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i]!;
-    const primary = c.headline ?? c.userAsk ?? c.conclusion ?? c.excerpt ?? c.touchedPaths[0] ?? "";
+    const primary = c.headline ?? c.userAsk ?? c.displayLabel ?? c.conclusion ?? c.excerpt ?? c.touchedPaths[0] ?? "";
     const norm = (c.headline ?? c.displayLabel).trim().toLowerCase();
     const isDuplicate = (labelCounts.get(norm) ?? 0) > 1;
     const disambig = isDuplicate ? (c.userAsk ?? c.touchedPaths[0] ?? c.conclusion ?? c.excerpt) : undefined;
@@ -1310,6 +1382,8 @@ function buildChoiceCriterion(cand: ArchiveCandidate, isDuplicateTitle: boolean,
       parts.push(clipText(cand.conclusion, CHOICE_CRITERION_PART_MAX_CHARS));
     } else if (cand.userAsk) {
       parts.push(clipText(cand.userAsk, CHOICE_CRITERION_PART_MAX_CHARS));
+    } else if (!cand.headline && cand.displayLabel && cand.conclusion?.startsWith("…")) {
+      parts.push(clipText(cand.displayLabel, CHOICE_CRITERION_PART_MAX_CHARS));
     } else if (cand.conclusion) {
       parts.push(clipText(cand.conclusion, CHOICE_CRITERION_PART_MAX_CHARS));
     } else if (!cand.headline && cand.excerpt) {
