@@ -291,7 +291,7 @@ const GraftParams = Type.Object({
   to: Type.String({
     minLength: 1,
     description:
-      'Preferred: "before_current_turn" (mid-turn: keep prior lineage/summary cached and shed this turn) or a safe "L<n>" anchor from <acm_view> / acm.path(). Use "root" only when pivoting to an unrelated topic (blocked on the same thread unless forceRoot: true).',
+      'Preferred: "before_current_turn" (mid-turn: keep prior lineage/summary cached and shed this turn) or a safe "L<n>" anchor from <acm_view> / acm.path(). Use "root" for a topic pivot or deliberate clean slate (same-thread calls confirm with forceRoot: true if prompted).',
   }),
   headline: Type.String({
     minLength: 1,

@@ -1540,7 +1540,7 @@ function formatSafeAnchorsLines(
   const rootShed = Math.max(0, totalTokens - overheadTokens);
   const rootNote = pastRedline
     ? `0% cached · redline bypass`
-    : `0% cached · topic reset only (needs { forceRoot: true } on same thread)`;
+    : `0% cached · clean-slate reset (topic pivot, or confirm { forceRoot: true } if prompted)`;
   lines.push(`  root  resets ancestry -> ~${fmtK(overheadTokens)} tok (sheds ~${fmtK(rootShed)} · ${rootNote})`);
   return lines;
 }
