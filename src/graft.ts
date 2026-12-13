@@ -1201,6 +1201,35 @@ export interface ProjectAcmContextDiagnostics {
   missingRefs: ProjectionMissingRef[];
 }
 
+interface CachedGraftProjection {
+  key: string;
+  firstEntry: SessionEntry | undefined;
+  projected: AgentMessage;
+}
+
+// Preserves projected custom-message object identity across turns so Pi-Bolt's request-cache
+// Checkpoint can continue past grafted summaries; invalidated by any context_edit or session change.
+const projectedGraftCache = new WeakMap<AgentMessage, CachedGraftProjection>();
+
+function computeContextEditStamp(
+  allEntries: readonly SessionEntry[],
+  branch: readonly SessionEntry[],
+): string {
+  let stamp = "";
+  for (const entry of allEntries) {
+    if ((entry as { type?: unknown }).type === "context_edit") {
+      stamp += `${entry.id},`;
+    }
+  }
+  stamp += "|";
+  for (const entry of branch) {
+    if ((entry as { type?: unknown }).type === "context_edit") {
+      stamp += `${entry.id},`;
+    }
+  }
+  return stamp;
+}
+
 export function projectAcmContextWithDiagnostics(
   messages: readonly AgentMessage[],
   branch: readonly SessionEntry[],
@@ -1224,7 +1253,9 @@ export function projectAcmContextWithDiagnostics(
     };
   }
 
-  const index = buildSessionIndex(allEntries, sessionId, branch);
+  const editStamp = computeContextEditStamp(allEntries, branch);
+  const firstEntry = allEntries[0];
+  let index: SessionIndex | undefined;
   const out: AgentMessage[] = [];
   const missingRefs: ProjectionMissingRef[] = [];
   let projectedCount = 0;
@@ -1233,10 +1264,18 @@ export function projectAcmContextWithDiagnostics(
       const matched = graftByKey.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
       if (matched) {
         projectedCount++;
-        out.push({
+        const cacheKey = `${sessionId}\0${matched.entryId}\0${editStamp}`;
+        const cached = projectedGraftCache.get(msg);
+        if (cached && cached.key === cacheKey && cached.firstEntry === firstEntry) {
+          out.push(cached.projected);
+          continue;
+        }
+        index ??= buildSessionIndex(allEntries, sessionId, branch);
+        const localMissing: ProjectionMissingRef[] = [];
+        const projected: AgentMessage = {
           role: "custom",
           customType: "acm:graft",
-          content: buildProjectedContent(matched.details, index, missingRefs, matched.entryId),
+          content: buildProjectedContent(matched.details, index, localMissing, matched.entryId),
           display: false,
           details: {
             kind: "acm_graft_projected",
@@ -1244,7 +1283,13 @@ export function projectAcmContextWithDiagnostics(
             origin: matched.details.origin,
           },
           timestamp: msg.timestamp,
-        });
+        };
+        if (localMissing.length > 0) {
+          missingRefs.push(...localMissing);
+        } else {
+          projectedGraftCache.set(msg, { key: cacheKey, firstEntry, projected });
+        }
+        out.push(projected);
         continue;
       }
     }

@@ -2177,21 +2177,27 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(sumItem.graft.blocks[2]).toEqual({ range: [lTail1, lTrTail2], count: 3 });
     expect(sumItem.tokens).toBeGreaterThan(500); // includes image (1600) + text tokens
 
-    // Post-graft context_edit(null) redacting one node inside the range immediately blocks it on next projection and reports missingCount
+    // Repeated projection of the same branchSummary object across normal appended turns preserves object identity (===)
+    const stableSummaryMsg = {
+      role: "branchSummary",
+      summary: summaryEntry.summary,
+      fromId: summaryEntry.fromId,
+      timestamp: new Date(summaryEntry.timestamp).getTime(),
+    } as any;
+    const projStable1 = projectAcmContext([stableSummaryMsg], sm.getBranch(), sm.getEntries(), sm.getSessionId());
+    sm.append({ type: "message", message: { role: "user", content: "follow-up turn", timestamp: Date.now() } } as any);
+    const projStable2 = projectAcmContext([stableSummaryMsg], sm.getBranch(), sm.getEntries(), sm.getSessionId());
+    expect(projStable2[0]).toBe(projStable1[0]);
+
+    // Post-graft context_edit(null) redacting one node inside the range immediately invalidates cache, blocks it on next projection and reports missingCount
     sm.append({ type: "context_edit", targetId: trTail1.id, replacement: null } as any);
     const projAfterRedact = projectAcmContext(
-      [
-        {
-          role: "branchSummary",
-          summary: summaryEntry.summary,
-          fromId: summaryEntry.fromId,
-          timestamp: new Date(summaryEntry.timestamp).getTime(),
-        } as any,
-      ],
+      [stableSummaryMsg],
       sm.getBranch(),
       sm.getEntries(),
       sm.getSessionId(),
     );
+    expect(projAfterRedact[0]).not.toBe(projStable1[0]);
     const redactedText = JSON.stringify(projAfterRedact);
     expect(redactedText).not.toContain("TAIL-RESULT-1-BEFORE-IMG");
     expect(redactedText).not.toContain("ZmFrZS1wbmc=");

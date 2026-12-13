@@ -37,7 +37,8 @@
   "pi": {
     "extensions": [
       "./src/index.ts"
-    ]
+    ],
+    "messages": "read-only"
   },
   "repository": {
     "type": "git",
