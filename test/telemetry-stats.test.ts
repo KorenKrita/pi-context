@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -728,6 +728,35 @@ describe("scripts/telemetry-stats", () => {
       const { grafts } = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
       expect({ name, pairs: grafts.actualPairCount, pre: grafts.volumeAndLatency.actualPreTokens?.count ?? 0,
         post: grafts.volumeAndLatency.actualPostTokens?.count ?? 0 }).toEqual({ name, pairs: 0, pre: preCount, post: postCount });
+    }
+  });
+
+  it("recovers only the unique same-batch staged tool call in the CLI (SC1)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "acm-stats-sc1-"));
+    try {
+      const records = ["same", "other", "absent", "duplicate"].flatMap((sessionId) => {
+        const stage = (toolCallId: string, monoMs: number, preTokens: number, batchEntryId?: string) =>
+          makeRecord({ event: "acm_graft_attempt", stage: "staged", ok: true, preTokens },
+            { sessionId, toolCallId, monoMs, ...(batchEntryId ? { batchEntryId } : {}) });
+        const alternatives = [stage("first", 1000, 800, "batch"), stage("second", 1100, 600, "batch")];
+        if (sessionId !== "same") {
+          alternatives.push(stage(sessionId === "duplicate" ? "second" : "selected", 1150, 400,
+            sessionId === "absent" ? undefined : "different-batch"));
+        }
+        return [...alternatives, makeRecord({ event: "acm_graft_outcome", outcome: "committed" },
+          { sessionId, toolCallId: sessionId === "same" || sessionId === "duplicate" ? "second" : "selected",
+            batchEntryId: "batch", monoMs: 1500 })];
+      });
+      writeFileSync(join(dir, "events-2026-12.jsonl"), records.map((record) => JSON.stringify(record)).join("\n"));
+      const cli = spawnSync(process.execPath, ["--no-env-file", "--no-install", "scripts/telemetry-stats.ts", "--all", "--dir", dir, "--json"],
+        { cwd: process.cwd(), env: { HOME: dir, PI_CODING_AGENT_DIR: dir }, encoding: "utf8", timeout: 5000 });
+      expect(cli.status).toBe(0);
+      const { grafts } = JSON.parse(cli.stdout) as ReturnType<typeof summarizeAcmTelemetry>;
+      expect(grafts.committedCount).toBe(4);
+      expect(grafts.volumeAndLatency.stagedToOutcomeMs).toMatchObject({ count: 1, avg: 400 });
+      expect(grafts.attemptEstimates.estimatedPreTokens).toMatchObject({ count: 1, avg: 600 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

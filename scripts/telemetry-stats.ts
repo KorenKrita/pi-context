@@ -720,7 +720,8 @@ export function summarizeAcmTelemetry(
 
       const byBatch = ev.batchEntryId ? stagedByBatch.get(ev.batchEntryId) : undefined;
       const byToolCall = ev.toolCallId ? stagedByToolCall.get(ev.toolCallId) : undefined;
-      const staged = byBatch !== undefined ? byBatch : byToolCall;
+      const staged = byBatch === undefined ||
+        (byBatch === null && byToolCall?.batchEntryId === ev.batchEntryId) ? byToolCall : byBatch;
       const attempt = staged && ev.sessionId && !consumedStaged.has(staged) &&
         (!ev.batchEntryId || outcomeByBatch.get(ev.batchEntryId) === ev) &&
         !(ev.batchEntryId && staged.batchEntryId && ev.batchEntryId !== staged.batchEntryId) &&
