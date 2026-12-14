@@ -1551,4 +1551,189 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     expect(capturedReplyEnd).toBe("(no assistant reply yet)");
   });
 
+  test("Call Site C departed-branch indexing retains unresolved errors after unrelated tool successes and clears only exact subsequent retries", async () => {
+    const coord = new AmbientJevCoordinator({ cacheDir: null });
+    const sm = createFakeSession("sess-departed-unrelated-read");
+    sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Anchor turn" } } as any);
+    const anchor = sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Ready." }] },
+    } as any);
+
+    const makeCtx = (onState: (s: any) => void): any => ({
+      sessionManager: sm,
+      model: { contextWindow: 200_000 },
+      modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_m: any, req: any) => {
+          onState(req.state);
+          return {
+            stopReason: "stop",
+            answers: {
+              branch_status: { type: "choice", choice: "dead_end", probabilities: { dead_end: 0.9 } },
+              has_uncarried_open_ask: { type: "bool", probability: 0.8 },
+              has_unfinished_ask: { type: "bool", probability: 0.8 },
+            },
+          };
+        },
+      },
+    });
+
+    // Case 1 (G3-1): ENOENT on release-manifest.txt followed by an unrelated successful read(README.md) must retain the ENOENT.
+    sm.append({ type: "message", message: { role: "user", content: "Read the release manifest and verify its checksums." } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "tc-manifest-miss", name: "read", arguments: { path: "release-manifest.txt" } }],
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-manifest-miss",
+        toolName: "read",
+        isError: true,
+        content: [{ type: "text", text: "ENOENT: no such file or directory, access 'release-manifest.txt'" }],
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "tc-readme-ok", name: "read", arguments: { path: "README.md" } }],
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-readme-ok",
+        toolName: "read",
+        isError: false,
+        content: [{ type: "text", text: "Release notes only, no checksums." }],
+      },
+    } as any);
+    const tipUnrelated = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: "I could not verify the checksums: the release manifest is missing." }],
+      },
+    } as any);
+
+    let capturedUnrelated: any = null;
+    coord.scheduleDepartedBranchIndexing({
+      smKey: sm as object,
+      sm,
+      ctx: makeCtx((s) => { capturedUnrelated = s; }),
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      allEntries: sm.getEntries(),
+      departedTipId: tipUnrelated.id,
+      forkAncestorId: anchor.id,
+      headline: "Manifest check failed",
+    });
+    await coord.waitForIdle(sm as object);
+
+    expect(capturedUnrelated?.errors).toHaveLength(1);
+    expect(capturedUnrelated?.errors?.[0]).toContain("release-manifest.txt");
+
+    // Case 2: Selective exact retry clears only the retried op, while same-batch siblings and unretried errors stay.
+    sm.leafId = anchor.id;
+    sm.append({ type: "message", message: { role: "user", content: "Load config and required note." } } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [
+          { type: "toolCall", id: "tc-note-err", name: "read", arguments: { path: "required-note.txt" } },
+          { type: "toolCall", id: "tc-cfg-err", name: "read", arguments: { path: "config.json" } },
+          { type: "toolCall", id: "tc-same-batch-dup", name: "read", arguments: { path: "required-note.txt" } },
+        ],
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-note-err",
+        toolName: "read",
+        isError: true,
+        content: [{ type: "text", text: "ENOENT: required-note.txt" }],
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-cfg-err",
+        toolName: "read",
+        isError: true,
+        content: [{ type: "text", text: "EACCES: config.json" }],
+      },
+    } as any);
+    // Same-batch success must NOT clear tc-note-err
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-same-batch-dup",
+        toolName: "read",
+        isError: false,
+        content: [{ type: "text", text: "stale sibling" }],
+      },
+    } as any);
+    // Subsequent-batch exact retry of config.json clears only config.json
+    sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "tc-cfg-ok", name: "read", arguments: { path: "config.json" } }],
+      },
+    } as any);
+    sm.append({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-cfg-ok",
+        toolName: "read",
+        isError: false,
+        content: [{ type: "text", text: '{"ok":true}' }],
+      },
+    } as any);
+    const tipSelective = sm.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: "Loaded config.json, but required-note.txt is still missing." }],
+      },
+    } as any);
+
+    let capturedSelective: any = null;
+    coord.scheduleDepartedBranchIndexing({
+      smKey: sm as object,
+      sm,
+      ctx: makeCtx((s) => { capturedSelective = s; }),
+      sessionId: sm.getSessionId(),
+      persisted: false,
+      allEntries: sm.getEntries(),
+      departedTipId: tipSelective.id,
+      forkAncestorId: anchor.id,
+      headline: "Selective retry",
+    });
+    await coord.waitForIdle(sm as object);
+
+    expect(capturedSelective?.errors).toHaveLength(1);
+    expect(capturedSelective?.errors?.[0]).toContain("required-note.txt");
+  });
+
 });

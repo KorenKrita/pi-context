@@ -810,6 +810,75 @@ function exactToolOperationKey(toolName: string, args: unknown): string {
   return `${toolName}:${canonicalJson(args ?? {})}`;
 }
 
+interface TrackedToolError<T> {
+  batchIdx: number;
+  key: string | null;
+  payload: T;
+}
+
+function createToolErrorTracker<T>() {
+  let batchIdx = 0;
+  const callMetaById = new Map<string, { batchIdx: number; key: string }>();
+  let unresolved: Array<TrackedToolError<T>> = [];
+
+  return {
+    recordAssistantEntry(entry: SessionEntry, replacements: ReadonlyMap<string, unknown>): void {
+      const content = replacements.has(entry.id)
+        ? replacements.get(entry.id)
+        : (entry as { message?: { content?: unknown } }).message?.content;
+      if (!Array.isArray(content)) return;
+      const calls = content.filter(
+        (p): p is { type: "toolCall"; id?: unknown; name?: unknown; arguments?: unknown } =>
+          Boolean(p && typeof p === "object" && (p as { type?: unknown }).type === "toolCall"),
+      );
+      if (calls.length === 0) return;
+      batchIdx++;
+      for (const c of calls) {
+        if (typeof c.id === "string" && typeof c.name === "string") {
+          callMetaById.set(c.id, { batchIdx, key: exactToolOperationKey(c.name, c.arguments) });
+        }
+      }
+    },
+    recordToolResult(
+      entry: SessionEntry,
+      replacements: ReadonlyMap<string, unknown>,
+      onErrorPayload: () => T | null,
+    ): void {
+      const msg = (
+        entry as {
+          message?: {
+            toolCallId?: unknown;
+            toolName?: unknown;
+            isError?: unknown;
+            details?: { postBarrier?: { tool?: unknown; hasContent?: unknown } };
+          };
+        }
+      ).message;
+      const meta = typeof msg?.toolCallId === "string" ? callMetaById.get(msg.toolCallId) : undefined;
+      const opKey = meta?.key ?? null;
+      const resultBatchIdx = meta?.batchIdx ?? batchIdx;
+      if (msg?.isError === true) {
+        const payload = onErrorPayload();
+        if (payload !== null) unresolved.push({ batchIdx: resultBatchIdx, key: opKey, payload });
+        return;
+      }
+      const isPureGraftBarrier =
+        msg?.toolName === "acm_graft" ||
+        isGraftStagedToolResult(entry, replacements) ||
+        (msg?.details?.postBarrier?.tool === "acm_graft" && msg?.details?.postBarrier?.hasContent === false);
+      // Only a subsequent batch with a verified identical toolCall (name + args) clears an earlier failure.
+      if (!isPureGraftBarrier && opKey !== null) {
+        unresolved = unresolved.filter(
+          (err) => !(err.key !== null && err.key === opKey && err.batchIdx < resultBatchIdx),
+        );
+      }
+    },
+    getUnresolved(): ReadonlyArray<TrackedToolError<T>> {
+      return unresolved;
+    },
+  };
+}
+
 function sanitizeSessionIdForFile(sessionId: string): string {
   const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 128);
   return safe.length > 0 ? safe : "session";
@@ -952,9 +1021,7 @@ function extractLatestSettledHumanTurn(
   let replyText = "";
   let writes = 0;
   let commits = 0;
-  let batchIdx = 0;
-  const callMetaById = new Map<string, { batchIdx: number; key: string }>();
-  let unresolvedErrors: Array<{ batchIdx: number; key: string | null }> = [];
+  const errTracker = createToolErrorTracker<true>();
   const turnEntryIds: string[] = target.isGrafted ? [target.entry.id] : [];
 
   for (const e of turnEntries) {
@@ -962,55 +1029,13 @@ function extractLatestSettledHumanTurn(
     if (index.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
     const role = entryRole(e);
     if (role === "assistant") {
-      const content = index.replacements.has(e.id)
-        ? index.replacements.get(e.id)
-        : (e as { message?: { content?: unknown } }).message?.content;
-      if (Array.isArray(content)) {
-        const calls = content.filter(
-          (p): p is { type: "toolCall"; id?: unknown; name?: unknown; arguments?: unknown } =>
-            Boolean(p && typeof p === "object" && (p as { type?: unknown }).type === "toolCall"),
-        );
-        if (calls.length > 0) {
-          batchIdx++;
-          for (const c of calls) {
-            if (typeof c.id === "string" && typeof c.name === "string") {
-              callMetaById.set(c.id, { batchIdx, key: exactToolOperationKey(c.name, c.arguments) });
-            }
-          }
-        }
-      }
+      errTracker.recordAssistantEntry(e, index.replacements);
       const stopReason = (e as { message?: { stopReason?: unknown } }).message?.stopReason;
       if (stopReason === "error" || stopReason === "aborted" || isAssistantToolUse(e)) continue;
       const t = extractAssistantText(e, index.replacements).trim();
       if (t) replyText = t;
     } else if (role === "toolResult") {
-      const msg = (
-        e as {
-          message?: {
-            toolCallId?: unknown;
-            toolName?: unknown;
-            isError?: unknown;
-            details?: { postBarrier?: { tool?: unknown; hasContent?: unknown } };
-          };
-        }
-      ).message;
-      const meta = typeof msg?.toolCallId === "string" ? callMetaById.get(msg.toolCallId) : undefined;
-      const opKey = meta?.key ?? null;
-      const resultBatchIdx = meta?.batchIdx ?? batchIdx;
-      if (msg?.isError === true) {
-        unresolvedErrors.push({ batchIdx: resultBatchIdx, key: opKey });
-      } else {
-        const isPureGraftBarrier =
-          msg?.toolName === "acm_graft" ||
-          isGraftStagedToolResult(e, index.replacements) ||
-          (msg?.details?.postBarrier?.tool === "acm_graft" && msg?.details?.postBarrier?.hasContent === false);
-        // Only a subsequent batch with a verified identical toolCall (name + args) clears an earlier failure.
-        if (!isPureGraftBarrier && opKey !== null) {
-          unresolvedErrors = unresolvedErrors.filter(
-            (err) => !(err.key !== null && err.key === opKey && err.batchIdx < resultBatchIdx),
-          );
-        }
-      }
+      errTracker.recordToolResult(e, index.replacements, () => true);
     }
     const eff = extractNodeEffects(e);
     if (eff) {
@@ -1026,7 +1051,7 @@ function extractLatestSettledHumanTurn(
   if (line === undefined) return null;
 
   const prevUser = targetPosIdx > 0 ? userPositions[targetPosIdx - 1] : undefined;
-  const effectsSummary = `${writes} writes, ${commits} commits, ${unresolvedErrors.length} unresolved errors`;
+  const effectsSummary = `${writes} writes, ${commits} commits, ${errTracker.getUnresolved().length} unresolved errors`;
   const editFingerprint = computeEntriesEditFingerprint(index, turnEntryIds);
 
   return {
@@ -2304,7 +2329,13 @@ export class AmbientJevCoordinator {
       const segAsks: Array<{ uid: string; entry: SessionEntry }> = [];
       let segSettled = "";
       let segFallback = "";
-      let segErrors: string[] = [];
+      const segErrTracker = createToolErrorTracker<string>();
+      if (seg.inheritedUserId !== null) {
+        for (const pe of sharedPrefix) {
+          if (branchView.hiddenIds.has(pe.id) || isExcludedBashExecution(pe)) continue;
+          if (entryRole(pe) === "assistant") segErrTracker.recordAssistantEntry(pe, branchView.replacements);
+        }
+      }
       let handedOffId: string | null =
         seg.inheritedUserId && carriedUserRefSet.has(formatEntryRef(seg.inheritedUserId)) ? seg.inheritedUserId : null;
 
@@ -2339,25 +2370,17 @@ export class AmbientJevCoordinator {
         if (!isContentBearingEntry(e)) continue;
         const role = entryRole(e);
         if (role === "assistant") {
+          segErrTracker.recordAssistantEntry(e, branchView.replacements);
           const txt = getVisibleAssistantText(e);
           if (txt) {
             segFallback = txt;
             if (isEffectiveAssistantRunEnding(e, branchView)) segSettled = txt;
           }
         } else if (role === "toolResult") {
-          const msg = (e as { message?: { toolName?: unknown; isError?: unknown; details?: { postBarrier?: { tool?: unknown; hasContent?: unknown } } } }).message;
-          if (msg?.isError === true) {
+          segErrTracker.recordToolResult(e, branchView.replacements, () => {
             const txt = cleanText(extractNodeText(e, branchView.replacements)).trim();
-            if (txt) segErrors.push(txt);
-          } else {
-            const isPureGraftBarrier =
-              msg?.toolName === "acm_graft" ||
-              isGraftStagedToolResult(e, branchView.replacements) ||
-              (msg?.details?.postBarrier?.tool === "acm_graft" && msg?.details?.postBarrier?.hasContent === false);
-            if (!isPureGraftBarrier) {
-              segErrors = [];
-            }
-          }
+            return txt || null;
+          });
         }
       }
 
@@ -2370,7 +2393,7 @@ export class AmbientJevCoordinator {
         continue;
       }
       for (const a of segAsks) addUserAsk(a.uid, a.entry);
-      if (segErrors.length > 0) rawErrors.push(...segErrors);
+      for (const err of segErrTracker.getUnresolved()) rawErrors.push(err.payload);
       if (segFallback) fallbackConclusion = segFallback;
       if (segSettled) {
         lastSettledConclusion = segSettled;
