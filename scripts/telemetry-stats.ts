@@ -286,6 +286,7 @@ export interface AcmTelemetrySummary {
     hitRateWhenCandidates: number | null;
     hitWithCandidatesCount: number;
     elapsedMs: NumericSummary | null;
+    classifierAuthMissingCount: number;
     candidateWaitCount: number;
     candidateWaitByOutcome: Array<[string, number]>;
     candidateWaitElapsedMs: NumericSummary | null;
@@ -300,6 +301,7 @@ export interface AcmTelemetrySummary {
     forceRootCount: number;
     sameThreadRequestedCount: number;
     sameThreadScoredCount: number;
+    classifierAuthMissingCount: number;
     classifierResultElapsedMs: NumericSummary | null;
   };
   ambientJev: {
@@ -1041,12 +1043,14 @@ export function summarizeAcmTelemetry(
   );
   const evalsWithCandidates = hintEvals.filter((e) => finiteNumber(e.validCandidates) && e.validCandidates > 0);
   const candidateWaits = evalsWithCandidates.filter((e) =>
+    e.classifierAuthMissing !== true &&
     ["hit", "below_threshold", "timeout", "error", "bad_response", "stale_dropped"].includes(e.outcome),
   );
   const hitsWithCandidates = evalsWithCandidates.filter((e) => e.outcome === "hit").length;
   const preflights = events.filter((e) => e.event === "graft_preflight");
   // The generic error outcome may be a local budget failure, not a classifier result.
   const preflightClassifierResults = preflights.filter((e) =>
+    e.classifierAuthMissing !== true &&
     ["allowed", "blocked_dropped_open", "blocked_prefer_anchor", "timeout", "bad_response"].includes(e.outcome),
   );
   const ambientEvals = events.filter((e) => e.event === "ambient_jev_eval");
@@ -1239,6 +1243,7 @@ export function summarizeAcmTelemetry(
       hitRateWhenCandidates: evalsWithCandidates.length > 0 ? hitsWithCandidates / evalsWithCandidates.length : null,
       hitWithCandidatesCount: hitsWithCandidates,
       elapsedMs: summarizeNumbers(hintEvals.map((e) => nonnegativeNumber(e.elapsedMs))),
+      classifierAuthMissingCount: hintEvals.filter((e) => e.classifierAuthMissing === true).length,
       candidateWaitCount: candidateWaits.length,
       candidateWaitByOutcome: topCounts(candidateWaits.map((e) => e.outcome), Infinity),
       candidateWaitElapsedMs: summarizeNumbers(candidateWaits.map((e) => nonnegativeNumber(e.elapsedMs))),
@@ -1255,6 +1260,7 @@ export function summarizeAcmTelemetry(
       forceRootCount: preflights.filter((e) => e.forceRoot === true).length,
       sameThreadRequestedCount: preflights.filter((e) => e.checkedSameThread === true).length,
       sameThreadScoredCount: preflights.filter((e) => e.checkedSameThread === true && finiteNumber(e.continuesAnchorProb)).length,
+      classifierAuthMissingCount: preflights.filter((e) => e.classifierAuthMissing === true).length,
       classifierResultElapsedMs: summarizeNumbers(preflightClassifierResults.map((e) => nonnegativeNumber(e.elapsedMs))),
     },
     ambientJev: {
@@ -1533,7 +1539,7 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
   const ah = s.archiveHints;
   out.push(`\n[5] Archive Hints: ${ah.evalTotal} evals | ${ah.deliveryTotal} deliveries`);
   if (ah.evalTotal > 0) {
-    out.push(`    Eval outcomes: ${fmtPairs(ah.byOutcome)}`);
+    out.push(`    Eval outcomes: ${fmtPairs(ah.byOutcome)} | classifier auth missing=${ah.classifierAuthMissingCount}`);
     const parts: string[] = [];
     if (ah.hitRateWhenCandidates !== null) {
       parts.push(`hitRate(with candidates)=${ah.hitWithCandidatesCount}/${ah.candidatesPresentCount} (${fmtPct(ah.hitRateWhenCandidates)})`);
@@ -1554,7 +1560,7 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
   const aj = s.ambientJev;
   out.push(`\n[6] Jev: ${pf.total} graft preflights | ${aj.total} background evals`);
   if (pf.total > 0) {
-    out.push(`    Preflight outcomes: ${fmtPairs(pf.byOutcome)} | forceRoot=${pf.forceRootCount}/${pf.total} | same-thread requested=${pf.sameThreadRequestedCount}/${pf.total}, scored=${pf.sameThreadScoredCount}/${pf.total}`);
+    out.push(`    Preflight outcomes: ${fmtPairs(pf.byOutcome)} | forceRoot=${pf.forceRootCount}/${pf.total} | same-thread requested=${pf.sameThreadRequestedCount}/${pf.total}, scored=${pf.sameThreadScoredCount}/${pf.total} | classifier auth missing=${pf.classifierAuthMissingCount}`);
     out.push(`    ${fmtTimingSummary("all preflight elapsed", pf.elapsedMs)} | ${fmtTimingSummary("preflight with known classifier outcome", pf.classifierResultElapsedMs)}`);
   }
   if (aj.total > 0) {

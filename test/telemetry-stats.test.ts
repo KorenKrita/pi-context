@@ -760,6 +760,86 @@ describe("scripts/telemetry-stats", () => {
     }
   });
 
+  it("retains SDK auth failures but excludes them from classifier timings (A6)", () => {
+    const home = mkdtempSync(join(tmpdir(), "acm-stats-a6-"));
+    const dir = join(home, "telemetry");
+    const env = { HOME: home, PI_CODING_AGENT_DIR: join(home, "agent"), TMPDIR: home,
+      XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, XDG_DATA_HOME: home, CI: "1" };
+    try {
+      const fixture = spawnSync(process.execPath, ["--no-env-file", "--no-install", "-e", `
+        let networkCalls = 0;
+        globalThis.fetch = () => { networkCalls++; throw new Error("network forbidden in A6 fixture"); };
+        const { equal, deepStrictEqual, ok } = await import("node:assert/strict");
+        const { mkdirSync } = await import("node:fs");
+        const { join } = await import("node:path");
+        const { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager } =
+          await import("@earendil-works/pi-coding-agent");
+        const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+        const { createAcmExtension } = await import("./src/index.ts");
+        const { loadTelemetryEvents } = await import("./scripts/telemetry-stats.ts");
+        const agentDir = process.env.PI_CODING_AGENT_DIR, cwd = join(process.env.HOME, "work");
+        const sessions = join(process.env.HOME, "sessions"), dir = join(process.env.HOME, "telemetry");
+        for (const path of [agentDir, cwd, sessions, dir]) mkdirSync(path, { recursive: true });
+        const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null,
+          modelsStorePath: join(agentDir, "models-store.json"), allowModelNetwork: false, refreshOnCreate: false });
+        const classifier = new ModelRegistry(modelRuntime).findOfType("classifier", "typesafe", "jev-latest");
+        ok(classifier);
+        equal(await modelRuntime.getAuth(classifier), undefined);
+        const faux = fauxProvider();
+        modelRuntime.registerNativeProvider(faux.provider);
+        faux.setResponses([
+          fauxAssistantMessage("The sample contains two findings."),
+          fauxAssistantMessage(fauxToolCall("acm_graft", { to: "root", headline: "Fixture handoff",
+            payload: "Carry synthetic findings.", forceRoot: true })),
+          fauxAssistantMessage("Handoff complete."),
+          fauxAssistantMessage("Here are the findings."),
+        ]);
+        const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false },
+          cacheWarming: "off", enableAnalytics: false, enableInstallTelemetry: false });
+        const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true,
+          noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+          extensionFactories: [createAcmExtension({ metrics: { enabled: true, dir }, ambientJev: { cacheDir: null } })] });
+        await resourceLoader.reload();
+        const { session, extensionsResult } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader,
+          modelRuntime, sessionManager: SessionManager.create(cwd, sessions), model: faux.getModel(), thinkingLevel: "off" });
+        const errors = [...extensionsResult.errors];
+        try {
+          await session.bindExtensions({ onError: (error) => errors.push(error), uiContext: { notify() {} } });
+          await session.prompt("Investigate fixture results and preserve the explanation.");
+          await session.prompt("Fold this synthetic branch into a handoff.");
+          await session.prompt("What was in the earlier discussion?");
+          equal(faux.getPendingResponseCount(), 0);
+          deepStrictEqual(errors, []);
+        } finally {
+          session.dispose();
+        }
+        for (let i = 0; i < 100; i++) {
+          const { events } = loadTelemetryEvents(dir, null);
+          if (events.some((e) => e.event === "archive_hints_eval" && e.outcome === "bad_response" && e.validCandidates > 0) &&
+              events.some((e) => e.event === "graft_preflight" && e.outcome === "bad_response")) break;
+          if (i === 99) throw new Error("missing SDK auth failure telemetry");
+          await Bun.sleep(10);
+        }
+        equal(networkCalls, 0);
+      `], { cwd: process.cwd(), env, encoding: "utf8", timeout: 5000 });
+      if (fixture.status !== 0) throw new Error(fixture.stderr || String(fixture.error));
+      const cli = (flags: string[]) => {
+        const result = spawnSync(process.execPath, ["--no-env-file", "--no-install", "scripts/telemetry-stats.ts", "--all", "--dir", dir, ...flags],
+          { cwd: process.cwd(), env, encoding: "utf8", timeout: 5000 });
+        if (result.status !== 0) throw new Error(result.stderr || String(result.error));
+        return result.stdout;
+      };
+      const { archiveHints, graftPreflight } = JSON.parse(cli(["--json"])) as ReturnType<typeof summarizeAcmTelemetry>;
+      expect(archiveHints.candidateWaitCount).toBe(0);
+      expect(graftPreflight.classifierResultElapsedMs).toBeNull();
+      expect(archiveHints).toMatchObject({ evalTotal: 3, elapsedMs: { count: 3 }, classifierAuthMissingCount: 1 });
+      expect(archiveHints.byOutcome.some(([outcome, count]) => outcome === "bad_response" && count === 1)).toBe(true);
+      expect(graftPreflight).toMatchObject({ byOutcome: [["bad_response", 1]], elapsedMs: { count: 1 }, classifierAuthMissingCount: 1 });
+      expect(cli([]).match(/classifier auth missing=1/g)).toHaveLength(2);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 15000);
   it("distinguishes archive waits, synchronous preflight, and background work", () => {
     const hint = (outcome: Extract<AcmMetricEvent, { event: "archive_hints_eval" }>["outcome"],
       elapsedMs: number, validCandidates?: number) => makeRecord({ event: "archive_hints_eval", outcome,

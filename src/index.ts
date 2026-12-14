@@ -1796,6 +1796,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         classifierProvider: diagnostics.classifierProvider,
         classifierModel: diagnostics.classifierModel,
         ...(diagnostics.stopReason !== undefined ? { stopReason: diagnostics.stopReason } : {}),
+        ...(diagnostics.classifierAuthMissing ? { classifierAuthMissing: true } : {}),
         threshold: diagnostics.threshold,
         ...(diagnostics.boolProbs !== undefined ? { boolProbs: diagnostics.boolProbs } : {}),
         ...(diagnostics.gateScore !== undefined ? { gateScore: diagnostics.gateScore } : {}),

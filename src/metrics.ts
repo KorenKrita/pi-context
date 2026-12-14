@@ -150,6 +150,7 @@ export type AcmMetricEvent =
       classifierProvider?: string;
       classifierModel?: string;
       stopReason?: string;
+      classifierAuthMissing?: true;
       threshold?: number;
       boolProbs?: {
         resumes_archived: number;
@@ -368,6 +369,7 @@ export type AcmMetricEvent =
       payloadCoversProb?: number;
       continuesAnchorProb?: number;
       recommendedAnchorRef?: string;
+      classifierAuthMissing?: true;
       errorMessage?: string;
     }
   | {

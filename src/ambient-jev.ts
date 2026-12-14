@@ -139,6 +139,7 @@ export interface GraftPreflightDiagnostics {
   payloadCoversProb?: number;
   continuesAnchorProb?: number;
   recommendedAnchorRef?: string;
+  classifierAuthMissing?: true;
   errorMessage?: string;
 }
 
@@ -2005,6 +2006,11 @@ export class AmbientJevCoordinator {
           checkedSameThread: checkSameThread,
           forceRoot: params.forceRoot,
           estJevTokens: estTokens,
+          ...(res.kind === "bad_response" &&
+          res.stopReason === "error" &&
+          res.errorMessage === `Provider is not configured: ${this.cfg.provider}`
+            ? { classifierAuthMissing: true }
+            : {}),
           ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
         },
       };

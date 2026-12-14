@@ -95,6 +95,7 @@ interface ClassifierRegistryLike {
   ) => Promise<{
     stopReason?: string;
     model?: string;
+    errorMessage?: string;
     answers?: Record<string, ClassifierAnswer | undefined>;
   }>;
 }
@@ -1832,6 +1833,7 @@ export interface EvaluateArchiveHintsDiagnostics {
   classifierProvider: string;
   classifierModel: string;
   stopReason?: string;
+  classifierAuthMissing?: true;
   threshold: number;
   boolProbs?: {
     resumes_archived: number;
@@ -1940,7 +1942,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
   type RaceResult =
     | { kind: "timeout" }
     | { kind: "error"; errorMessage: string }
-    | { kind: "bad_response"; stopReason?: string }
+    | { kind: "bad_response"; stopReason?: string; classifierAuthMissing?: true }
     | { kind: "scored"; stopReason: string; selected: SelectArchiveHintsResult };
 
   const deadline = new Promise<RaceResult>((resolve) => {
@@ -1963,6 +1965,9 @@ export async function evaluateArchiveHintsWithDiagnostics(
       return {
         kind: "bad_response",
         ...(typeof res?.stopReason === "string" ? { stopReason: res.stopReason } : {}),
+        ...(res?.stopReason === "error" && res.errorMessage === `Provider is not configured: ${input.config.provider}`
+          ? { classifierAuthMissing: true }
+          : {}),
       };
     }
     return {
@@ -1988,6 +1993,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
         outcome: "bad_response",
         ...packDiag,
         ...(raced.stopReason !== undefined ? { stopReason: raced.stopReason } : {}),
+        ...(raced.classifierAuthMissing ? { classifierAuthMissing: true } : {}),
       });
     }
     const { hints, boolProbs, gateScore, choiceTopK } = raced.selected;
