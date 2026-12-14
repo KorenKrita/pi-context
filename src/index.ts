@@ -2416,6 +2416,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             { toolCallId: pending.toolCallId, batchEntryId: pending.batchEntryId },
           );
         } else {
+          const commitStartedAt = performance.now();
           let entries = sm.getEntries();
           let activeBranch = sm.getBranch();
           let index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
@@ -2479,7 +2480,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             const preCommitEntries = entries;
             const preCommitIndex = index;
             const preCommitLeafId = sm.getLeafId();
-            const departedStats = summarizeDepartedBranch(index, activeBranch, pending.prepared.targetId);
             const safeOriginEntry = findNearestSafeEntry(index.byId, sm.getLeafId(), index.hiddenIds);
             const origin = safeOriginEntry ? makeDurableRef(index, safeOriginEntry.id) : null;
             const handedOffPageIds = collectDepartedPageIds(index, activeBranch, pending.prepared.targetId);
@@ -2503,8 +2503,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               true,
             );
             const postBarrierStats = appendPostBarrierEntries(sm, index, activeBranch, event);
+            const commitMs = Math.round((performance.now() - commitStartedAt) * 100) / 100;
             graftCommitted = true;
 
+            const departedStats = summarizeDepartedBranch(index, activeBranch, pending.prepared.targetId);
             const postCommitEntries = sm.getEntries();
             const committedSummaryLine =
               typeof committedSummaryEntryId === "string" && committedSummaryEntryId
@@ -2527,6 +2529,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               {
                 event: "acm_graft_outcome",
                 outcome: "committed",
+                commitMs,
                 consumedBoundaryDrafts,
                 ...baseOutcomeFields,
                 ...(typeof committedSummaryEntryId === "string" && committedSummaryEntryId

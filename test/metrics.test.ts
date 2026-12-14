@@ -203,8 +203,8 @@ function createGraftMetricsHarness() {
     expect(result.details).toMatchObject({ status: "staged" });
     return batch;
   };
-  const endTurn = async (response: ReturnType<typeof appendAssistant>, outcome = "completed") => {
-    await h.emit("turn_end", { ...response, outcome, toolResults: [] }, ctx);
+  const endTurn = async (response: ReturnType<typeof appendAssistant>, outcome = "completed", toolResults: unknown[] = []) => {
+    await h.emit("turn_end", { ...response, outcome, toolResults }, ctx);
   };
   const flush = async () => {
     await h.emit("session_shutdown", { reason: "quit" }, ctx);
@@ -473,7 +473,46 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
     const { calibration, outcomes } = await f.flush();
     expect(outcomes).toHaveLength(1);
     expect(outcomes[0]).toMatchObject({ outcome: "dropped_batch_mismatch", batchEntryId: first.messageEntryId });
+    expect(Object.hasOwn(outcomes[0]!, "commitMs")).toBe(false);
     expect(calibration).toEqual([]);
+  });
+
+  test("Times only ACM commit preparation and both writes when continuation reports an error", async () => {
+    const f = createGraftMetricsHarness();
+    let now = 100;
+    const originalNow = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+    try {
+      const batch = await f.stage("first", { input: 6_000 });
+      now += 5_000; // continuation/sibling work completes before turn_end
+      const { getEntries, branchWithSummary, appendCustomMessageEntry } = f.sm;
+      f.sm.getEntries = function () {
+        now += 5; // includes pre-commit index input; also used by calibration and later bookkeeping
+        return getEntries.call(this);
+      };
+      f.sm.branchWithSummary = function (...args) {
+        now += 7;
+        return branchWithSummary.apply(this, args);
+      };
+      f.sm.appendCustomMessageEntry = function (...args) {
+        now += 11;
+        return appendCustomMessageEntry.apply(this, args);
+      };
+      await f.endTurn(batch, "completed", [{
+        toolCallId: "first",
+        isError: false,
+        details: { postBarrier: { tool: "acm_graft", ok: false, hasContent: true, text: "continuation failed" } },
+      }]);
+
+      const { outcomes, attempts } = await f.flush();
+      expect(outcomes).toHaveLength(1);
+      expect(outcomes[0]).toMatchObject({ outcome: "committed", postBarrierCount: 1, postBarrierErrorCount: 1 });
+      expect(outcomes[0]!.commitMs).toBe(23);
+      expect(outcomes[0]!.monoMs - attempts[0]!.monoMs).toBeGreaterThan(5_000);
+    } finally {
+      if (originalNow) Object.defineProperty(performance, "now", originalNow);
+      else Reflect.deleteProperty(performance, "now");
+    }
   });
 
   test("2. Records full decision/output trail: L1 delivery states, viewports, batchEntryId, graft commit & calibration isolation, full projection anomalies, and host compaction", async () => {

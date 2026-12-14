@@ -297,6 +297,7 @@ export type AcmMetricEvent =
       resolvedTargetId?: string | null;
       preserveVm?: boolean;
       estimatedResultTokens?: number;
+      commitMs?: number;
       committedSummaryEntryId?: string;
       committedSummaryLine?: number | null;
       afterLeafId?: string | null;
