@@ -406,20 +406,41 @@ function findLineNumber(entries: readonly SessionEntry[], entryId: string | null
 
 function extractMessageUsage(message: unknown): {
   inputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   outputTokens: number;
   totalTokens: number;
 } | null {
   if (!message || typeof message !== "object") return null;
-  const m = message as { role?: unknown; usage?: Record<string, unknown> };
+  const m = message as { role?: unknown; stopReason?: unknown; usage?: Record<string, unknown> };
   if (m.role !== "assistant" || !m.usage || typeof m.usage !== "object") return null;
+  if (m.stopReason !== undefined && m.stopReason !== "stop" && m.stopReason !== "length" && m.stopReason !== "toolUse") {
+    return null;
+  }
   const u = m.usage;
-  const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
-  const inputTokens = num(u.input) + num(u.cacheRead) + num(u.cacheWrite);
-  const outputTokens = num(u.output);
-  const rawTotal = num(u.totalTokens);
-  const totalTokens = rawTotal > 0 ? rawTotal : inputTokens + outputTokens;
-  if (inputTokens <= 0 && totalTokens <= 0) return null;
-  return { inputTokens, outputTokens, totalTokens };
+  const count = (v: unknown): number | undefined =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+  const input = count(u.input);
+  const cacheReadTokens = count(u.cacheRead);
+  const cacheWriteTokens = count(u.cacheWrite);
+  if (
+    input === undefined ||
+    (u.cacheRead !== undefined && cacheReadTokens === undefined) ||
+    (u.cacheWrite !== undefined && cacheWriteTokens === undefined)
+  ) return null;
+  const inputTokens = input + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+  if (!Number.isFinite(inputTokens) || inputTokens <= 0) return null;
+  const outputTokens = count(u.output) ?? 0;
+  const rawTotal = count(u.totalTokens);
+  const totalTokens = rawTotal ? rawTotal : inputTokens + outputTokens;
+  if (!Number.isFinite(totalTokens)) return null;
+  return {
+    inputTokens,
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    outputTokens,
+    totalTokens,
+  };
 }
 
 function extractErrorCodeFromMessage(text: string): string | undefined {
@@ -1623,6 +1644,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const inputSource = state.pendingInputSource;
       state.pendingInputSource = null;
       state.runId = createRunId();
+      state.lastCommittedGraft = null;
       state.turnSeq = 0;
       state.llmCallSeq = 0;
       state.llmCallSeqAssignedInContext = false;
@@ -2295,26 +2317,29 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const stagedRecord = stagedMidViews.get(sm as object);
       if (stagedRecord) stagedMidViews.delete(sm as object);
 
-      // Snapshot prior committed graft (from an earlier turn) before potentially overwriting it with a new graft this turn.
+      // Consume the prior graft on the very next turn, even if that request has no usable measurement.
       const prevCommittedGraft = state.lastCommittedGraft;
+      state.lastCommittedGraft = null;
+      const pending = pendingGrafts.get(sm as object);
       const currentViewport =
         state.lastViewport &&
         state.lastViewport.runId === state.runId &&
         state.lastViewport.llmCallSeq === state.llmCallSeq
           ? state.lastViewport
           : null;
-      const usage = extractMessageUsage(event.message);
-      if (usage && (currentViewport || prevCommittedGraft)) {
+      const usage = event.outcome === "completed" && !aborted ? extractMessageUsage(event.message) : null;
+      const graftingBatch = pending && pending.batchEntryId === event.messageEntryId;
+      if (usage && (currentViewport || prevCommittedGraft || graftingBatch)) {
         const predicted = currentViewport?.totalTokens;
         const errorTokens = predicted !== undefined ? usage.inputTokens - predicted : undefined;
         const errorRatio =
-          predicted !== undefined && usage.inputTokens > 0
+          predicted !== undefined
             ? Math.round(((usage.inputTokens - predicted) / usage.inputTokens) * 10_000) / 10_000
             : undefined;
         const postGraftEst = prevCommittedGraft?.estimatedResultTokens;
         const postGraftErr = postGraftEst !== undefined ? usage.inputTokens - postGraftEst : undefined;
         const postGraftErrRatio =
-          postGraftEst !== undefined && usage.inputTokens > 0
+          postGraftEst !== undefined
             ? Math.round(((usage.inputTokens - postGraftEst) / usage.inputTokens) * 10_000) / 10_000
             : undefined;
 
@@ -2328,6 +2353,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             ...(currentViewport?.totalSource ? { predictedSource: currentViewport.totalSource } : {}),
             ...(currentViewport?.zone ? { predictedZone: currentViewport.zone } : {}),
             actualInputTokens: usage.inputTokens,
+            ...(usage.cacheReadTokens !== undefined ? { actualCacheReadTokens: usage.cacheReadTokens } : {}),
+            ...(usage.cacheWriteTokens !== undefined ? { actualCacheWriteTokens: usage.cacheWriteTokens } : {}),
             actualOutputTokens: usage.outputTokens,
             actualTotalTokens: usage.totalTokens,
             ...(errorTokens !== undefined ? { errorTokens } : {}),
@@ -2340,10 +2367,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { batchEntryId: event.messageEntryId },
         );
-        if (prevCommittedGraft) state.lastCommittedGraft = null;
       }
 
-      const pending = pendingGrafts.get(sm as object);
       let graftCommitted = false;
       let consumedBoundaryDrafts = false;
       if (pending) {
@@ -2718,9 +2743,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         state.pendingInputSource = null;
         state.runRealUserTriggered = false;
         state.runLeafIdBeforeUser = null;
+        state.lastCommittedGraft = null;
         if (cleanupEvent === "session_start" || cleanupEvent === "session_tree") {
           state.lastViewport = null;
-          state.lastCommittedGraft = null;
         }
       }
     };

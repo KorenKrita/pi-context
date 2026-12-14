@@ -9,6 +9,7 @@ export const ACM_METRICS_SCHEMA_VERSION = 1;
 export const DEFAULT_ACM_METRICS_DIR = join(homedir(), ".pi", "agent", "acm", "telemetry");
 export const DEFAULT_MAX_VIEW_CHARS = 3_072;
 export const DEFAULT_MAX_ERROR_CHARS = 400;
+const ACM_METRICS_TRACER_REV = 2;
 const MAX_PENDING_WRITES = 500;
 
 export interface AcmMetricsConfig {
@@ -34,6 +35,7 @@ export interface AcmMetricEnvelope {
   monoMs: number;
   procId: string;
   acmVersion: string;
+  tracerRev?: number;
   sessionId: string;
   sessionFile: string | null;
   sessionFileExists?: boolean;
@@ -381,6 +383,8 @@ export type AcmMetricEvent =
       predictedSource?: "actual" | "projected" | "estimated";
       predictedZone?: "normal" | "fog" | "redline";
       actualInputTokens: number;
+      actualCacheReadTokens?: number;
+      actualCacheWriteTokens?: number;
       actualOutputTokens: number;
       actualTotalTokens: number;
       errorTokens?: number;
@@ -540,7 +544,7 @@ export class AcmMetricsWriter {
     if (this.pendingCount >= MAX_PENDING_WRITES) return;
 
     const clean = this.sanitizeEvent(ev);
-    const fullRecord: AcmMetricRecord = { ...envelope, ...clean };
+    const fullRecord: AcmMetricRecord = { ...envelope, ...clean, tracerRev: ACM_METRICS_TRACER_REV };
 
     const filePath = join(this.dir, monthFileName(new Date(envelope.ts)));
     const resolvedTarget = resolve(filePath);

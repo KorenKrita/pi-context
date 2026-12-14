@@ -173,6 +173,50 @@ function createHarness(opts?: Parameters<typeof createAcmExtension>[0]) {
   };
 }
 
+function createGraftMetricsHarness() {
+  const records: AcmMetricRecord[] = [];
+  const h = createHarness({
+    archiveHints: { enabled: false },
+    metrics: { enabled: true, sink: (r) => { records.push(r); } },
+  });
+  const sm = createFakePersistedSession({ persisted: false });
+  sm.append({ type: "model_change", provider: "local-openai", modelId: "test" } as any);
+  sm.append({ type: "message", message: { role: "user", content: "Continue the task" } } as any);
+  const ctx = {
+    sessionManager: sm,
+    model: { contextWindow: 100_000 },
+    signal: new AbortController().signal,
+  };
+  const appendAssistant = (usage?: Record<string, number>, stopReason = "stop", toolCallId?: string) => {
+    const content = toolCallId ? [{ type: "toolCall", id: toolCallId, name: "acm_graft", arguments: {} }] : [];
+    const message = { role: "assistant", content, usage, stopReason };
+    const entry = sm.append({ type: "message", message } as any);
+    return { message, messageEntryId: entry.id };
+  };
+  const stage = async (toolCallId: string, usage: Record<string, number>) => {
+    await h.emit("turn_start", {}, ctx);
+    await h.emit("context_with_system", { messages: [{ role: "custom", content: "fixture" }] }, ctx);
+    const batch = appendAssistant(usage, "toolUse", toolCallId);
+    const result = await h.tools.get("acm_graft")!.execute(
+      toolCallId, { to: "root", headline: "Resume work", payload: "Carry findings" }, undefined, undefined, ctx as any,
+    );
+    expect(result.details).toMatchObject({ status: "staged" });
+    return batch;
+  };
+  const endTurn = async (response: ReturnType<typeof appendAssistant>, outcome = "completed") => {
+    await h.emit("turn_end", { ...response, outcome, toolResults: [] }, ctx);
+  };
+  const flush = async () => {
+    await h.emit("session_shutdown", { reason: "quit" }, ctx);
+    return {
+      calibration: records.filter((r) => r.event === "turn_calibration_check"),
+      outcomes: records.filter((r) => r.event === "acm_graft_outcome"),
+      attempts: records.filter((r) => r.event === "acm_graft_attempt"),
+    };
+  };
+  return { h, ctx, sm, stage, endTurn, appendAssistant, flush };
+}
+
 describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
   test("1. Persists monthly JSONL with full anchor, honors enable precedence & short limits, isolates async sink, and guards same-path session file", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "acm-metrics-"));
@@ -268,6 +312,7 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
       const startRec = parsed[0]!;
       expect(startRec.v).toBe(ACM_METRICS_SCHEMA_VERSION);
       expect(startRec.acmVersion).toBe(ACM_VERSION);
+      expect(startRec.tracerRev).toBe(2);
       expect(startRec.event).toBe("session_lifecycle");
       if (startRec.event === "session_lifecycle") {
         expect(startRec.phase).toBe("start");
@@ -333,6 +378,102 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("Measures adjacent graft batches with skipped viewports and preserves zero versus absent cache counts", async () => {
+    const f = createGraftMetricsHarness();
+    const first = await f.stage("first", { input: 6_000, cacheRead: 4_000, cacheWrite: 1_000 });
+    await f.endTurn(first);
+    const second = await f.stage("second", { input: 3_000, cacheRead: 0 });
+    await f.endTurn(second);
+    const after = f.appendAssistant({ input: 2_000, cacheWrite: 0 });
+    await f.endTurn(after);
+
+    const { calibration, outcomes, attempts } = await f.flush();
+    expect(outcomes.map((r) => r.outcome)).toEqual(["committed", "committed"]);
+    expect(calibration.map((r) => r.batchEntryId)).toEqual([first.messageEntryId, second.messageEntryId, after.messageEntryId]);
+    expect(calibration[0]).toMatchObject({
+      sessionId: outcomes[0]!.sessionId,
+      batchEntryId: outcomes[0]!.batchEntryId,
+      actualInputTokens: 11_000,
+      actualCacheReadTokens: 4_000,
+      actualCacheWriteTokens: 1_000,
+    });
+    expect(calibration[1]).toMatchObject({
+      sessionId: outcomes[0]!.sessionId,
+      postGraftSummaryEntryId: outcomes[0]!.committedSummaryEntryId,
+      batchEntryId: outcomes[1]!.batchEntryId,
+      actualInputTokens: 3_000,
+      actualCacheReadTokens: 0,
+    });
+    expect(Object.hasOwn(calibration[1]!, "actualCacheWriteTokens")).toBe(false);
+    expect(calibration[2]).toMatchObject({
+      sessionId: outcomes[1]!.sessionId,
+      postGraftSummaryEntryId: outcomes[1]!.committedSummaryEntryId,
+      actualInputTokens: 2_000,
+      actualCacheWriteTokens: 0,
+    });
+    expect(Object.hasOwn(calibration[2]!, "actualCacheReadTokens")).toBe(false);
+    for (const r of calibration) expect(r.predictedTotalTokens).toBeUndefined();
+    for (const r of attempts) expect(r.preTokens).toBeUndefined();
+  });
+
+  const invalidPostTurns: Array<{
+    name: string;
+    usage?: Record<string, number>;
+    outcome?: string;
+    stopReason?: string;
+    aborted?: boolean;
+  }> = [
+    { name: "missing usage" },
+    { name: "output-only usage", usage: { input: 0, output: 4, totalTokens: 4 } },
+    { name: "non-finite total input", usage: { input: Number.MAX_VALUE, cacheRead: Number.MAX_VALUE } },
+    { name: "failed turn", usage: { input: 1_000 }, outcome: "error" },
+    { name: "failed assistant", usage: { input: 1_000 }, stopReason: "error" },
+    { name: "aborted signal", usage: { input: 1_000 }, aborted: true },
+  ];
+  for (const { name, usage, outcome, stopReason, aborted } of invalidPostTurns) {
+    test(`Does not measure or defer POST past a first turn with ${name}`, async () => {
+      const f = createGraftMetricsHarness();
+      const first = await f.stage("first", { input: 6_000 });
+      await f.endTurn(first);
+      if (aborted) f.ctx.signal = AbortSignal.abort();
+      await f.endTurn(f.appendAssistant(usage, stopReason), outcome);
+      if (aborted) f.ctx.signal = new AbortController().signal;
+      await f.endTurn(f.appendAssistant({ input: 2_000 }));
+
+      const { calibration, outcomes } = await f.flush();
+      expect(outcomes.map((r) => r.outcome)).toEqual(["committed"]);
+      expect(calibration.filter((r) => r.postGraftSummaryEntryId !== undefined)).toEqual([]);
+      expect(calibration.map((r) => r.batchEntryId)).toEqual([first.messageEntryId]);
+    });
+  }
+
+  test("Does not carry a graft with no subsequent request into the next run", async () => {
+    const f = createGraftMetricsHarness();
+    const start = () => f.h.emit(
+      "before_agent_start", { messageType: "user", prompt: "Continue work", systemPrompt: "", systemPromptOptions: {} }, f.ctx,
+    );
+    await start();
+    await f.endTurn(await f.stage("first", { input: 6_000 }));
+    await f.h.emit("agent_settled", { aborted: false }, f.ctx);
+    await start();
+    await f.endTurn(f.appendAssistant({ input: 2_000 }));
+
+    const { calibration, outcomes } = await f.flush();
+    expect(outcomes.map((r) => r.outcome)).toEqual(["committed"]);
+    expect(calibration.filter((r) => r.postGraftSummaryEntryId !== undefined)).toEqual([]);
+  });
+
+  test("Does not count a different assistant batch as the staged graft's PRE", async () => {
+    const f = createGraftMetricsHarness();
+    const first = await f.stage("first", { input: 6_000 });
+    await f.endTurn(f.appendAssistant({ input: 2_000 }));
+
+    const { calibration, outcomes } = await f.flush();
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({ outcome: "dropped_batch_mismatch", batchEntryId: first.messageEntryId });
+    expect(calibration).toEqual([]);
   });
 
   test("2. Records full decision/output trail: L1 delivery states, viewports, batchEntryId, graft commit & calibration isolation, full projection anomalies, and host compaction", async () => {
