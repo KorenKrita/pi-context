@@ -9,6 +9,7 @@ import {
   AcmMetricsWriter,
   createAcmExtension,
   sanitizeMetricText,
+  type AcmMetricEnvelope,
   type AcmMetricRecord,
 } from "../src/index.js";
 
@@ -377,6 +378,54 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
       expect(readFileSync(monthlyFile, "utf8")).toBe(bytesBefore);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Redacts and caps classifier errors in preflight and ambient metrics", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "acm-metrics-classifier-"));
+    try {
+      const records: AcmMetricRecord[] = [];
+      const writer = new AcmMetricsWriter({
+        enabled: true,
+        dir,
+        maxErrorChars: 24,
+        sink: (record) => { records.push(record); },
+      });
+      const envelope: AcmMetricEnvelope = {
+        v: ACM_METRICS_SCHEMA_VERSION,
+        ts: "2026-01-15T00:00:00.000Z",
+        monoMs: 1,
+        procId: "p-fixture",
+        acmVersion: ACM_VERSION,
+        sessionId: "s-fixture",
+        sessionFile: null,
+        inT3: false,
+        disableTelemetry: false,
+        entriesCount: 0,
+        leafId: null,
+        leafLine: null,
+      };
+      const errorMessage = `key=sk-fixture-not-a-real-key1234 ${"x".repeat(40)}`;
+      writer.record(envelope, {
+        event: "graft_preflight", outcome: "bad_response", elapsedMs: 5,
+        droppedUserCount: 0, candidateDroppedRefs: [], checkedSameThread: true, forceRoot: false, errorMessage,
+      });
+      writer.record(envelope, {
+        event: "ambient_jev_eval", trigger: "turn_tag", outcome: "bad_response", elapsedMs: 7, errorMessage,
+      });
+      await writer.flush();
+
+      const persisted = readFileSync(join(dir, "events-2026-01.jsonl"), "utf8").trim().split("\n")
+        .map((line) => JSON.parse(line) as AcmMetricRecord);
+      const expected = [
+        ["graft_preflight", "key=[REDACTED] xxxxxxxx…"],
+        ["ambient_jev_eval", "key=[REDACTED] xxxxxxxx…"],
+      ];
+      for (const output of [persisted, records]) {
+        expect(output.map((r) => [r.event, "errorMessage" in r ? r.errorMessage : undefined])).toEqual(expected);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

@@ -511,6 +511,8 @@ export class AcmMetricsWriter {
           ? { ...ev, viewText: sanitizeMetricText(ev.viewText, this.maxViewChars) }
           : ev;
       case "archive_hints_eval":
+      case "graft_preflight":
+      case "ambient_jev_eval":
         return ev.errorMessage !== undefined
           ? { ...ev, errorMessage: sanitizeMetricText(ev.errorMessage, this.maxErrorChars) }
           : ev;
