@@ -2,7 +2,7 @@
 /**
  * Offline content-free telemetry summary for pi-context (ACM).
  * Focuses on graft effectiveness, post-graft archive recall / re-read rates,
- * pre/post token deltas, commit & recall latencies, and query/viewport/calibration health.
+ * observed pre/post request input, commit & recall latencies, and query/viewport/calibration health.
  *
  * Usage:
  *   bun scripts/telemetry-stats.ts [days=7] [telemetryDir] [--json] [--all] [--top=8]
@@ -83,13 +83,18 @@ export interface GraftRecallRecord {
   resolvedTarget: string | null;
   preserveVm: boolean;
   payloadPattern: string;
-  preTokens: number | null;
+  estimatedPreTokens: number | null;
   estimatedResultTokens: number | null;
   estimatedSavings: number | null;
   estimatedReductionRatio: number | null;
+  actualPreTokens: number | null;
   actualPostTokens: number | null;
-  actualSavings: number | null;
-  actualReductionRatio: number | null;
+  actualPreCacheReadTokens: number | null;
+  actualPostCacheReadTokens: number | null;
+  actualPreCacheWriteTokens: number | null;
+  actualPostCacheWriteTokens: number | null;
+  observedInputReductionTokens: number | null;
+  observedInputReductionRatio: number | null;
   postGraftErrorRatio: number | null;
   postGraftAdjustedErrorRatio: number | null;
   departedTokens: number | null;
@@ -97,6 +102,7 @@ export interface GraftRecallRecord {
   departedUserTurns: number | null;
   payloadTokens: number | null;
   commitMs: number | null;
+  stagedToOutcomeMs: number | null;
   postBarrierCount: number;
   postBarrierErrorCount: number;
   postBarrierTokens: number | null;
@@ -130,6 +136,8 @@ export interface GraftBucketStats {
   recentRereadGrafts: number;
   recentRereadRate: number;
   avgExactRereads: number;
+  actualPairCount: number;
+  avgInputReductionTokens: number | null;
   avgPreTokens: number | null;
   avgPostTokens: number | null;
   avgReductionRatio: number | null;
@@ -147,6 +155,7 @@ export interface AcmTelemetrySummary {
     lastTs: string | null;
   };
   eventCounts: Record<string, number>;
+  tracerRevisionCounts: Array<[string, number]>;
   grafts: {
     attemptsTotal: number;
     attemptsByStage: Array<[string, number]>;
@@ -154,6 +163,10 @@ export interface AcmTelemetrySummary {
     outcomesTotal: number;
     outcomesByOutcome: Array<[string, number]>;
     committedCount: number;
+    droppedOutcomeCount: number;
+    committedWithContinuationErrors: number;
+    actualPairCount: number;
+    actualPairUnavailableCount: number;
     preserveVmTrueCount: number;
     postBarrierTotal: number;
     postBarrierErrorTotal: number;
@@ -183,18 +196,28 @@ export interface AcmTelemetrySummary {
       firstRecallAfterMs: NumericSummary | null;
       recallQueryMsPerRecalledGraft: NumericSummary | null;
     };
-    volumeAndLatency: {
-      preTokens: NumericSummary | null;
+    attemptEstimates: {
+      estimatedPreTokens: NumericSummary | null;
       estimatedResultTokens: NumericSummary | null;
       estimatedSavings: NumericSummary | null;
       estimatedReductionRatio: NumericSummary | null;
+    };
+    volumeAndLatency: {
+      actualPreTokens: NumericSummary | null;
       actualPostTokens: NumericSummary | null;
-      actualSavings: NumericSummary | null;
-      actualReductionRatio: NumericSummary | null;
+      pairedPreTokens: NumericSummary | null;
+      pairedPostTokens: NumericSummary | null;
+      observedInputReductionTokens: NumericSummary | null;
+      observedInputReductionRatio: NumericSummary | null;
+      actualPreCacheReadTokens: NumericSummary | null;
+      actualPostCacheReadTokens: NumericSummary | null;
+      actualPreCacheWriteTokens: NumericSummary | null;
+      actualPostCacheWriteTokens: NumericSummary | null;
       departedTokens: NumericSummary | null;
       payloadTokens: NumericSummary | null;
       postBarrierTokens: NumericSummary | null;
       commitMs: NumericSummary | null;
+      stagedToOutcomeMs: NumericSummary | null;
     };
     byTargetKind: GraftBucketStats[];
     byPayloadPattern: GraftBucketStats[];
@@ -261,10 +284,29 @@ export interface AcmTelemetrySummary {
     candidatesPresentCount: number;
     hitCount: number;
     hitRateWhenCandidates: number | null;
+    hitWithCandidatesCount: number;
     elapsedMs: NumericSummary | null;
+    candidateWaitCount: number;
+    candidateWaitByOutcome: Array<[string, number]>;
+    candidateWaitElapsedMs: NumericSummary | null;
     gateScore: NumericSummary | null;
     deliveryTotal: number;
     deliveryByStatus: Array<[string, number]>;
+  };
+  graftPreflight: {
+    total: number;
+    byOutcome: Array<[string, number]>;
+    elapsedMs: NumericSummary | null;
+    forceRootCount: number;
+    sameThreadRequestedCount: number;
+    sameThreadScoredCount: number;
+    classifierResultElapsedMs: NumericSummary | null;
+  };
+  ambientJev: {
+    total: number;
+    byTrigger: Array<[string, number]>;
+    byOutcome: Array<[string, number]>;
+    elapsedMs: NumericSummary | null;
   };
   safetyAndLifecycle: {
     hostCompactionTotal: number;
@@ -380,8 +422,16 @@ function topCounts(items: readonly string[], limit = 8): Array<[string, number]>
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, limit);
 }
 
-function summarizeNumbers(values: readonly number[]): NumericSummary | null {
-  const clean = values.filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+function finiteNumber(n: unknown): n is number {
+  return typeof n === "number" && Number.isFinite(n);
+}
+
+function nonnegativeNumber(n: unknown): number | null {
+  return finiteNumber(n) && n >= 0 ? n : null;
+}
+
+function summarizeNumbers(values: readonly (number | null | undefined)[]): NumericSummary | null {
+  const clean = values.filter(finiteNumber).sort((a, b) => a - b);
   if (clean.length === 0) return null;
   let sum = 0;
   for (const n of clean) sum += n;
@@ -533,17 +583,10 @@ function buildGraftBuckets(
     const exactRereadGrafts = list.filter((r) => r.hadExactReread).length;
     const recentRereadGrafts = list.filter((r) => r.hadRecentReread).length;
     const totalExact = list.reduce((acc, r) => acc + r.exactRereadCalls, 0);
-    const preStats = summarizeNumbers(list.map((r) => r.preTokens).filter((v): v is number => v !== null));
-    const postStats = summarizeNumbers(
-      list
-        .map((r) => r.actualPostTokens ?? r.estimatedResultTokens)
-        .filter((v): v is number => v !== null),
-    );
-    const redStats = summarizeNumbers(
-      list
-        .map((r) => r.actualReductionRatio ?? r.estimatedReductionRatio)
-        .filter((v): v is number => v !== null),
-    );
+    const paired = list.filter((r) => r.observedInputReductionRatio !== null);
+    const preStats = summarizeNumbers(paired.map((r) => r.actualPreTokens));
+    const postStats = summarizeNumbers(paired.map((r) => r.actualPostTokens));
+    const redStats = summarizeNumbers(paired.map((r) => r.observedInputReductionRatio));
     const payloadStats = summarizeNumbers(
       list.map((r) => r.payloadTokens).filter((v): v is number => v !== null),
     );
@@ -557,6 +600,8 @@ function buildGraftBuckets(
       recentRereadGrafts,
       recentRereadRate: grafts > 0 ? recentRereadGrafts / grafts : 0,
       avgExactRereads: grafts > 0 ? totalExact / grafts : 0,
+      actualPairCount: paired.length,
+      avgInputReductionTokens: summarizeNumbers(paired.map((r) => r.observedInputReductionTokens))?.avg ?? null,
       avgPreTokens: preStats ? preStats.avg : null,
       avgPostTokens: postStats ? postStats.avg : null,
       avgReductionRatio: redStats ? redStats.avg : null,
@@ -564,6 +609,27 @@ function buildGraftBuckets(
     });
   }
   return rows.sort((a, b) => b.grafts - a.grafts || b.recallRate - a.recallRate || a.key.localeCompare(b.key));
+}
+
+type GraftAttempt = Extract<AcmMetricRecord, { event: "acm_graft_attempt" }>;
+type GraftOutcome = Extract<AcmMetricRecord, { event: "acm_graft_outcome" }>;
+type Calibration = Extract<AcmMetricRecord, { event: "turn_calibration_check" }>;
+
+function indexUnique<T>(index: Map<string, T | null>, key: string | undefined, event: T): void {
+  if (key) index.set(key, index.has(key) ? null : event);
+}
+
+function isMeasuredCalibration(cal: Calibration): boolean {
+  return cal.turnOutcome === "completed" && finiteNumber(cal.actualInputTokens) && cal.actualInputTokens > 0;
+}
+
+function isMatchingTurn(outcome: GraftOutcome, evidence: GraftAttempt | Calibration, offset: 0 | 1): boolean {
+  if (outcome.procId !== evidence.procId || outcome.runId !== evidence.runId) return false;
+  if (outcome.turnSeq !== undefined && evidence.turnSeq !== undefined &&
+      outcome.turnSeq + offset !== evidence.turnSeq) return false;
+  const dt = finiteNumber(outcome.monoMs) && finiteNumber(evidence.monoMs)
+    ? evidence.monoMs - outcome.monoMs : Date.parse(evidence.ts) - Date.parse(outcome.ts);
+  return offset === 0 ? dt <= 0 : dt >= 0;
 }
 
 export function summarizeAcmTelemetry(
@@ -598,38 +664,41 @@ export function summarizeAcmTelemetry(
   });
 
   const graftRecords: GraftRecallRecord[] = [];
-  const graftAttempts: Array<Extract<AcmMetricRecord, { event: "acm_graft_attempt" }>> = [];
-  const graftOutcomes: Array<Extract<AcmMetricRecord, { event: "acm_graft_outcome" }>> = [];
+  const graftAttempts: GraftAttempt[] = [];
+  const graftOutcomes: GraftOutcome[] = [];
 
   for (const [sid, rawList] of bySession.entries()) {
     const list = rawList.slice().sort((a, b) => a.t - b.t || a.idx - b.idx);
 
-    const stagedByToolCallId = new Map<string, Extract<AcmMetricRecord, { event: "acm_graft_attempt" }>>();
-    const unmatchedStaged: Array<{ pos: number; ev: Extract<AcmMetricRecord, { event: "acm_graft_attempt" }> }> = [];
-    const postGraftCalBySummary = new Map<string, Extract<AcmMetricRecord, { event: "turn_calibration_check" }>>();
+    const stagedByToolCall = new Map<string, GraftAttempt | null>();
+    const stagedByBatch = new Map<string, GraftAttempt | null>();
+    const outcomeByBatch = new Map<string, GraftOutcome | null>();
+    const outcomeBySummary = new Map<string, GraftOutcome | null>();
+    const preCalByBatch = new Map<string, Calibration | null>();
+    const postCalBySummary = new Map<string, Calibration | null>();
 
-    for (let pos = 0; pos < list.length; pos++) {
-      const ev = list[pos]!.ev;
+    for (const { ev } of list) {
       if (ev.event === "acm_graft_attempt") {
         graftAttempts.push(ev);
         if (ev.stage === "staged" && ev.ok) {
-          if (ev.toolCallId) stagedByToolCallId.set(ev.toolCallId, ev);
-          unmatchedStaged.push({ pos, ev });
+          indexUnique(stagedByToolCall, ev.toolCallId, ev);
+          indexUnique(stagedByBatch, ev.batchEntryId, ev);
         }
       } else if (ev.event === "acm_graft_outcome") {
         graftOutcomes.push(ev);
-      } else if (ev.event === "turn_calibration_check" && ev.postGraftSummaryEntryId) {
-        if (!postGraftCalBySummary.has(ev.postGraftSummaryEntryId)) {
-          postGraftCalBySummary.set(ev.postGraftSummaryEntryId, ev);
-        }
+        indexUnique(outcomeByBatch, ev.batchEntryId, ev);
+        indexUnique(outcomeBySummary, ev.committedSummaryEntryId, ev);
+      } else if (ev.event === "turn_calibration_check") {
+        indexUnique(preCalByBatch, ev.batchEntryId, ev);
+        indexUnique(postCalBySummary, ev.postGraftSummaryEntryId, ev);
       }
     }
 
     // Collect committed grafts in chronological order for this session
     interface CommittedGraftSlot {
       pos: number;
-      outcome: Extract<AcmMetricRecord, { event: "acm_graft_outcome" }>;
-      attempt: Extract<AcmMetricRecord, { event: "acm_graft_attempt" }> | undefined;
+      outcome: GraftOutcome;
+      attempt: GraftAttempt | null;
       summaryEntryId: string | null;
       summaryLine: number | null;
       originLine: number | null;
@@ -643,26 +712,20 @@ export function summarizeAcmTelemetry(
 
     const committedSlots: CommittedGraftSlot[] = [];
     const summaryLineById = new Map<string, number>();
-    const consumedStaged = new Set<Extract<AcmMetricRecord, { event: "acm_graft_attempt" }>>();
+    const consumedStaged = new Set<GraftAttempt>();
 
     for (let pos = 0; pos < list.length; pos++) {
       const ev = list[pos]!.ev;
       if (ev.event !== "acm_graft_outcome" || ev.outcome !== "committed") continue;
 
-      let attempt: Extract<AcmMetricRecord, { event: "acm_graft_attempt" }> | undefined;
-      if (ev.toolCallId && stagedByToolCallId.has(ev.toolCallId)) {
-        attempt = stagedByToolCallId.get(ev.toolCallId);
-      } else {
-        for (let j = unmatchedStaged.length - 1; j >= 0; j--) {
-          const cand = unmatchedStaged[j]!;
-          if (cand.pos <= pos && !consumedStaged.has(cand.ev)) {
-            if (!ev.batchEntryId || !cand.ev.batchEntryId || cand.ev.batchEntryId === ev.batchEntryId) {
-              attempt = cand.ev;
-              break;
-            }
-          }
-        }
-      }
+      const byBatch = ev.batchEntryId ? stagedByBatch.get(ev.batchEntryId) : undefined;
+      const byToolCall = ev.toolCallId ? stagedByToolCall.get(ev.toolCallId) : undefined;
+      const staged = byBatch !== undefined ? byBatch : byToolCall;
+      const attempt = staged && ev.sessionId && !consumedStaged.has(staged) &&
+        (!ev.batchEntryId || outcomeByBatch.get(ev.batchEntryId) === ev) &&
+        !(ev.batchEntryId && staged.batchEntryId && ev.batchEntryId !== staged.batchEntryId) &&
+        !(ev.toolCallId && staged.toolCallId && ev.toolCallId !== staged.toolCallId) &&
+        isMatchingTurn(ev, staged, 0) ? staged : null;
       if (attempt) consumedStaged.add(attempt);
 
       const summaryEntryId = ev.committedSummaryEntryId ?? null;
@@ -795,49 +858,45 @@ export function summarizeAcmTelemetry(
         }
       }
 
-      const preTokens = typeof slot.attempt?.preTokens === "number" ? slot.attempt.preTokens : null;
-      const estimatedResultTokens =
-        typeof slot.attempt?.estimatedResultTokens === "number"
-          ? slot.attempt.estimatedResultTokens
-          : typeof slot.outcome.estimatedResultTokens === "number"
-            ? slot.outcome.estimatedResultTokens
-            : null;
-      const estimatedSavings =
-        typeof slot.attempt?.estimatedSavings === "number"
-          ? slot.attempt.estimatedSavings
-          : preTokens !== null && estimatedResultTokens !== null
-            ? preTokens - estimatedResultTokens
-            : null;
+      const outcome = slot.outcome;
+      const estimatedPreTokens = nonnegativeNumber(slot.attempt?.preTokens);
+      const estimatedResultTokens = nonnegativeNumber(slot.attempt?.estimatedResultTokens) ??
+        nonnegativeNumber(outcome.estimatedResultTokens);
+      const estimatedSavings = finiteNumber(slot.attempt?.estimatedSavings) ? slot.attempt.estimatedSavings :
+        estimatedPreTokens !== null && estimatedResultTokens !== null ? estimatedPreTokens - estimatedResultTokens : null;
       const estimatedReductionRatio =
-        preTokens !== null && preTokens > 0 && estimatedSavings !== null
-          ? estimatedSavings / preTokens
+        estimatedPreTokens !== null && estimatedPreTokens > 0 && estimatedSavings !== null
+          ? estimatedSavings / estimatedPreTokens
           : null;
 
-      const cal = slot.summaryEntryId ? postGraftCalBySummary.get(slot.summaryEntryId) : undefined;
-      const actualPostTokens = cal ? cal.actualInputTokens : null;
-      const actualSavings =
-        preTokens !== null && actualPostTokens !== null ? preTokens - actualPostTokens : null;
-      const actualReductionRatio =
-        preTokens !== null && preTokens > 0 && actualSavings !== null ? actualSavings / preTokens : null;
-      const postGraftErrorRatio =
-        typeof cal?.postGraftErrorRatio === "number" ? cal.postGraftErrorRatio : null;
-      const postBarrierCount = slot.outcome.postBarrierCount ?? 0;
-      const postBarrierTokens =
-        typeof slot.outcome.postBarrierTokens === "number"
-          ? slot.outcome.postBarrierTokens
-          : postBarrierCount === 0
-            ? 0
-            : null;
-      const postGraftBaseEst =
-        typeof cal?.postGraftEstimatedTokens === "number"
-          ? cal.postGraftEstimatedTokens
-          : estimatedResultTokens;
+      const eligible = outcome.sessionId && !outcome.aborted && !outcome.anyToolError &&
+        (outcome.turnOutcome === undefined || outcome.turnOutcome === "completed");
+      const batch = outcome.batchEntryId;
+      const summary = outcome.committedSummaryEntryId;
+      const pre = eligible && batch && outcomeByBatch.get(batch) === outcome ? preCalByBatch.get(batch) : null;
+      const post = eligible && summary && outcomeBySummary.get(summary) === outcome ? postCalBySummary.get(summary) : null;
+      const preCal = pre && isMeasuredCalibration(pre) && isMatchingTurn(outcome, pre, 0) ? pre : null;
+      const postCal = post &&
+        (!post.batchEntryId || (post.batchEntryId !== batch && preCalByBatch.get(post.batchEntryId) === post)) &&
+        isMeasuredCalibration(post) && isMatchingTurn(outcome, post, 1) ? post : null;
+      const actualPreTokens = preCal?.actualInputTokens ?? null;
+      const actualPostTokens = postCal?.actualInputTokens ?? null;
+      const observedInputReductionTokens = actualPreTokens !== null && actualPostTokens !== null
+        ? actualPreTokens - actualPostTokens : null;
+      const observedInputReductionRatio = observedInputReductionTokens !== null && actualPreTokens !== null
+        ? observedInputReductionTokens / actualPreTokens : null;
+      const postGraftErrorRatio = finiteNumber(postCal?.postGraftErrorRatio) ? postCal.postGraftErrorRatio : null;
+      const postBarrierCount = outcome.postBarrierCount ?? 0;
+      const postBarrierTokens = nonnegativeNumber(outcome.postBarrierTokens) ??
+        (outcome.postBarrierCount === 0 ? 0 : null);
+      const postGraftBaseEst = nonnegativeNumber(postCal?.postGraftEstimatedTokens) ?? estimatedResultTokens;
       const postGraftAdjustedErrorRatio =
-        actualPostTokens !== null && actualPostTokens > 0 && postGraftBaseEst !== null && postBarrierTokens !== null
+        actualPostTokens !== null && postGraftBaseEst !== null && postBarrierTokens !== null
           ? (actualPostTokens - (postGraftBaseEst + postBarrierTokens)) / actualPostTokens
           : null;
 
-      const commitMs = slot.attempt ? elapsedBetween(slot.attempt, slot.outcome) : null;
+      const commitMs = nonnegativeNumber(outcome.commitMs);
+      const stagedToOutcomeMs = slot.attempt ? elapsedBetween(slot.attempt, outcome) : null;
       const firstRecallAfterMs = firstRecallEvent ? elapsedBetween(slot.outcome, firstRecallEvent) : null;
 
       const hadArchiveSearch = archiveSearchHitCalls > 0;
@@ -856,13 +915,18 @@ export function summarizeAcmTelemetry(
         resolvedTarget: slot.resolvedTarget,
         preserveVm: Boolean(slot.outcome.preserveVm ?? slot.attempt?.preserveVm),
         payloadPattern: classifyPayloadPattern(slot.attempt?.blockStats),
-        preTokens,
+        estimatedPreTokens,
         estimatedResultTokens,
         estimatedSavings,
         estimatedReductionRatio,
+        actualPreTokens,
         actualPostTokens,
-        actualSavings,
-        actualReductionRatio,
+        actualPreCacheReadTokens: nonnegativeNumber(preCal?.actualCacheReadTokens),
+        actualPostCacheReadTokens: nonnegativeNumber(postCal?.actualCacheReadTokens),
+        actualPreCacheWriteTokens: nonnegativeNumber(preCal?.actualCacheWriteTokens),
+        actualPostCacheWriteTokens: nonnegativeNumber(postCal?.actualCacheWriteTokens),
+        observedInputReductionTokens,
+        observedInputReductionRatio,
         postGraftErrorRatio,
         postGraftAdjustedErrorRatio,
         departedTokens: typeof slot.outcome.departedTokens === "number" ? slot.outcome.departedTokens : null,
@@ -872,6 +936,7 @@ export function summarizeAcmTelemetry(
           typeof slot.outcome.departedUserTurns === "number" ? slot.outcome.departedUserTurns : null,
         payloadTokens: typeof slot.attempt?.payloadTokens === "number" ? slot.attempt.payloadTokens : null,
         commitMs,
+        stagedToOutcomeMs,
         postBarrierCount,
         postBarrierErrorCount: slot.outcome.postBarrierErrorCount ?? 0,
         postBarrierTokens,
@@ -901,6 +966,7 @@ export function summarizeAcmTelemetry(
   }
 
   const committedCount = graftRecords.length;
+  const paired = graftRecords.filter((r) => r.observedInputReductionRatio !== null);
   const recalledGrafts = graftRecords.filter((r) => r.hadAnyRecall);
   const exactRereadGrafts = graftRecords.filter((r) => r.hadExactReread);
   const recentRereadGrafts = graftRecords.filter((r) => r.hadRecentReread);
@@ -955,38 +1021,14 @@ export function summarizeAcmTelemetry(
   );
 
   // [4] Token calibration
-  const calibrations = events.filter(
-    (e): e is Extract<AcmMetricRecord, { event: "turn_calibration_check" }> =>
-      e.event === "turn_calibration_check",
-  );
-  const errorRatios = calibrations
-    .map((c) => c.errorRatio)
-    .filter((n): n is number => typeof n === "number" && Number.isFinite(n));
-  const postGraftCalibs = calibrations.filter((c) => Boolean(c.postGraftSummaryEntryId));
-  const postGraftRatios = postGraftCalibs
-    .map((c) => c.postGraftErrorRatio)
-    .filter((n): n is number => typeof n === "number" && Number.isFinite(n));
-  const graftRecordByKey = new Map<string, GraftRecallRecord>();
-  for (const r of graftRecords) {
-    if (r.summaryEntryId) {
-      const key = `${r.sessionId}\0${r.summaryEntryId}`;
-      if (!graftRecordByKey.has(key)) {
-        graftRecordByKey.set(key, r);
-      }
-    }
-  }
-  const postGraftAdjustedRatios: number[] = [];
-  let postGraftUnadjustedPostBarrierCount = 0;
-  for (const c of postGraftCalibs) {
-    const rec = c.postGraftSummaryEntryId
-      ? graftRecordByKey.get(`${c.sessionId}\0${c.postGraftSummaryEntryId}`)
-      : undefined;
-    if (rec && rec.postGraftAdjustedErrorRatio !== null && Number.isFinite(rec.postGraftAdjustedErrorRatio)) {
-      postGraftAdjustedRatios.push(rec.postGraftAdjustedErrorRatio);
-    } else if (rec && rec.postBarrierCount > 0 && rec.postBarrierTokens === null) {
-      postGraftUnadjustedPostBarrierCount++;
-    }
-  }
+  const calibrations = events.filter((e): e is Calibration => e.event === "turn_calibration_check");
+  const errorRatios = calibrations.filter(isMeasuredCalibration).map((c) => c.errorRatio).filter(finiteNumber);
+  const measuredPostGrafts = graftRecords.filter((r) => r.actualPostTokens !== null);
+  const postGraftRatios = measuredPostGrafts.map((r) => r.postGraftErrorRatio).filter(finiteNumber);
+  const postGraftAdjustedRatios = measuredPostGrafts.map((r) => r.postGraftAdjustedErrorRatio).filter(finiteNumber);
+  const postGraftUnadjustedPostBarrierCount = measuredPostGrafts.filter(
+    (r) => r.postBarrierCount > 0 && r.postBarrierTokens === null,
+  ).length;
 
   // [5] Archive hints
   const hintEvals = events.filter(
@@ -996,7 +1038,17 @@ export function summarizeAcmTelemetry(
     (e): e is Extract<AcmMetricRecord, { event: "archive_hints_delivery" }> =>
       e.event === "archive_hints_delivery",
   );
-  const evalsWithCandidates = hintEvals.filter((e) => (e.validCandidates ?? 0) > 0);
+  const evalsWithCandidates = hintEvals.filter((e) => finiteNumber(e.validCandidates) && e.validCandidates > 0);
+  const candidateWaits = evalsWithCandidates.filter((e) =>
+    ["hit", "below_threshold", "timeout", "error", "bad_response", "stale_dropped"].includes(e.outcome),
+  );
+  const hitsWithCandidates = evalsWithCandidates.filter((e) => e.outcome === "hit").length;
+  const preflights = events.filter((e) => e.event === "graft_preflight");
+  // The generic error outcome may be a local budget failure, not a classifier result.
+  const preflightClassifierResults = preflights.filter((e) =>
+    ["allowed", "blocked_dropped_open", "blocked_prefer_anchor", "timeout", "bad_response"].includes(e.outcome),
+  );
+  const ambientEvals = events.filter((e) => e.event === "ambient_jev_eval");
   const evalHits = hintEvals.filter((e) => e.outcome === "hit").length;
 
   // [6] Safety & lifecycle
@@ -1025,6 +1077,9 @@ export function summarizeAcmTelemetry(
       lastTs,
     },
     eventCounts,
+    tracerRevisionCounts: topCounts(events.map((e) =>
+      finiteNumber(e.tracerRev) && Number.isInteger(e.tracerRev) && e.tracerRev > 0 ? String(e.tracerRev) : "legacy/unknown",
+    ), Infinity),
     grafts: {
       attemptsTotal: graftAttempts.length,
       attemptsByStage: topCounts(graftAttempts.map((a) => a.stage)),
@@ -1036,6 +1091,10 @@ export function summarizeAcmTelemetry(
       outcomesTotal: graftOutcomes.length,
       outcomesByOutcome: topCounts(graftOutcomes.map((o) => o.outcome)),
       committedCount,
+      droppedOutcomeCount: graftOutcomes.length - committedCount,
+      committedWithContinuationErrors: graftRecords.filter((r) => r.postBarrierErrorCount > 0).length,
+      actualPairCount: paired.length,
+      actualPairUnavailableCount: committedCount - paired.length,
       preserveVmTrueCount: graftRecords.filter((r) => r.preserveVm).length,
       postBarrierTotal: graftRecords.reduce((acc, r) => acc + r.postBarrierCount, 0),
       postBarrierErrorTotal: graftRecords.reduce((acc, r) => acc + r.postBarrierErrorCount, 0),
@@ -1067,28 +1126,23 @@ export function summarizeAcmTelemetry(
         ),
         recallQueryMsPerRecalledGraft: summarizeNumbers(recalledGrafts.map((r) => r.recallQueryMs)),
       },
+      attemptEstimates: {
+        estimatedPreTokens: summarizeNumbers(graftRecords.map((r) => r.estimatedPreTokens)),
+        estimatedResultTokens: summarizeNumbers(graftRecords.map((r) => r.estimatedResultTokens)),
+        estimatedSavings: summarizeNumbers(graftRecords.map((r) => r.estimatedSavings)),
+        estimatedReductionRatio: summarizeNumbers(graftRecords.map((r) => r.estimatedReductionRatio)),
+      },
       volumeAndLatency: {
-        preTokens: summarizeNumbers(
-          graftRecords.map((r) => r.preTokens).filter((n): n is number => n !== null),
-        ),
-        estimatedResultTokens: summarizeNumbers(
-          graftRecords.map((r) => r.estimatedResultTokens).filter((n): n is number => n !== null),
-        ),
-        estimatedSavings: summarizeNumbers(
-          graftRecords.map((r) => r.estimatedSavings).filter((n): n is number => n !== null),
-        ),
-        estimatedReductionRatio: summarizeNumbers(
-          graftRecords.map((r) => r.estimatedReductionRatio).filter((n): n is number => n !== null),
-        ),
-        actualPostTokens: summarizeNumbers(
-          graftRecords.map((r) => r.actualPostTokens).filter((n): n is number => n !== null),
-        ),
-        actualSavings: summarizeNumbers(
-          graftRecords.map((r) => r.actualSavings).filter((n): n is number => n !== null),
-        ),
-        actualReductionRatio: summarizeNumbers(
-          graftRecords.map((r) => r.actualReductionRatio).filter((n): n is number => n !== null),
-        ),
+        actualPreTokens: summarizeNumbers(graftRecords.map((r) => r.actualPreTokens)),
+        actualPostTokens: summarizeNumbers(graftRecords.map((r) => r.actualPostTokens)),
+        pairedPreTokens: summarizeNumbers(paired.map((r) => r.actualPreTokens)),
+        pairedPostTokens: summarizeNumbers(paired.map((r) => r.actualPostTokens)),
+        observedInputReductionTokens: summarizeNumbers(paired.map((r) => r.observedInputReductionTokens)),
+        observedInputReductionRatio: summarizeNumbers(paired.map((r) => r.observedInputReductionRatio)),
+        actualPreCacheReadTokens: summarizeNumbers(graftRecords.map((r) => r.actualPreCacheReadTokens)),
+        actualPostCacheReadTokens: summarizeNumbers(graftRecords.map((r) => r.actualPostCacheReadTokens)),
+        actualPreCacheWriteTokens: summarizeNumbers(graftRecords.map((r) => r.actualPreCacheWriteTokens)),
+        actualPostCacheWriteTokens: summarizeNumbers(graftRecords.map((r) => r.actualPostCacheWriteTokens)),
         departedTokens: summarizeNumbers(
           graftRecords.map((r) => r.departedTokens).filter((n): n is number => n !== null),
         ),
@@ -1100,14 +1154,13 @@ export function summarizeAcmTelemetry(
             .map((r) => r.postBarrierTokens)
             .filter((n): n is number => n !== null && n > 0),
         ),
-        commitMs: summarizeNumbers(
-          graftRecords.map((r) => r.commitMs).filter((n): n is number => n !== null),
-        ),
+        commitMs: summarizeNumbers(graftRecords.map((r) => r.commitMs)),
+        stagedToOutcomeMs: summarizeNumbers(graftRecords.map((r) => r.stagedToOutcomeMs)),
       },
       byTargetKind: buildGraftBuckets(graftRecords, (r) => r.targetKind),
       byPayloadPattern: buildGraftBuckets(graftRecords, (r) => r.payloadPattern),
       byPreserveVm: buildGraftBuckets(graftRecords, (r) => (r.preserveVm ? "preserveVm=true" : "preserveVm=false")),
-      byPreTokensBucket: buildGraftBuckets(graftRecords, (r) => classifyPreTokensBucket(r.preTokens)),
+      byPreTokensBucket: buildGraftBuckets(graftRecords, (r) => classifyPreTokensBucket(r.estimatedPreTokens)),
       topRecalledGrafts,
     },
     queries: {
@@ -1163,7 +1216,7 @@ export function summarizeAcmTelemetry(
       absErrorRatio: summarizeNumbers(errorRatios.map((r) => Math.abs(r))),
       signedErrorRatioAvg:
         errorRatios.length > 0 ? errorRatios.reduce((a, b) => a + b, 0) / errorRatios.length : null,
-      postGraftCount: postGraftCalibs.length,
+      postGraftCount: measuredPostGrafts.length,
       postGraftAbsErrorRatio: summarizeNumbers(postGraftRatios.map((r) => Math.abs(r))),
       postGraftSignedErrorRatioAvg:
         postGraftRatios.length > 0
@@ -1179,16 +1232,35 @@ export function summarizeAcmTelemetry(
     },
     archiveHints: {
       evalTotal: hintEvals.length,
-      byOutcome: topCounts(hintEvals.map((e) => e.outcome)),
+      byOutcome: topCounts(hintEvals.map((e) => e.outcome), Infinity),
       candidatesPresentCount: evalsWithCandidates.length,
       hitCount: evalHits,
-      hitRateWhenCandidates: evalsWithCandidates.length > 0 ? evalHits / evalsWithCandidates.length : null,
-      elapsedMs: summarizeNumbers(hintEvals.map((e) => e.elapsedMs)),
+      hitRateWhenCandidates: evalsWithCandidates.length > 0 ? hitsWithCandidates / evalsWithCandidates.length : null,
+      hitWithCandidatesCount: hitsWithCandidates,
+      elapsedMs: summarizeNumbers(hintEvals.map((e) => nonnegativeNumber(e.elapsedMs))),
+      candidateWaitCount: candidateWaits.length,
+      candidateWaitByOutcome: topCounts(candidateWaits.map((e) => e.outcome), Infinity),
+      candidateWaitElapsedMs: summarizeNumbers(candidateWaits.map((e) => nonnegativeNumber(e.elapsedMs))),
       gateScore: summarizeNumbers(
         hintEvals.map((e) => e.gateScore).filter((n): n is number => typeof n === "number"),
       ),
       deliveryTotal: hintDeliveries.length,
       deliveryByStatus: topCounts(hintDeliveries.map((d) => d.status)),
+    },
+    graftPreflight: {
+      total: preflights.length,
+      byOutcome: topCounts(preflights.map((e) => e.outcome), Infinity),
+      elapsedMs: summarizeNumbers(preflights.map((e) => nonnegativeNumber(e.elapsedMs))),
+      forceRootCount: preflights.filter((e) => e.forceRoot === true).length,
+      sameThreadRequestedCount: preflights.filter((e) => e.checkedSameThread === true).length,
+      sameThreadScoredCount: preflights.filter((e) => e.checkedSameThread === true && finiteNumber(e.continuesAnchorProb)).length,
+      classifierResultElapsedMs: summarizeNumbers(preflightClassifierResults.map((e) => nonnegativeNumber(e.elapsedMs))),
+    },
+    ambientJev: {
+      total: ambientEvals.length,
+      byTrigger: topCounts(ambientEvals.map((e) => e.trigger), Infinity),
+      byOutcome: topCounts(ambientEvals.map((e) => e.outcome), Infinity),
+      elapsedMs: summarizeNumbers(ambientEvals.map((e) => nonnegativeNumber(e.elapsedMs))),
     },
     safetyAndLifecycle: {
       hostCompactionTotal: compactions.length,
@@ -1221,8 +1293,19 @@ function fmtMs(ms: number | null): string {
   return `${ms.toFixed(ms < 10 ? 2 : 1)}ms`;
 }
 
+function fmtTokenStats(label: string, stats: NumericSummary | null): string {
+  return stats ? `${label} avg=${fmtTok(stats.avg)}, p50=${fmtTok(stats.p50)} (n=${stats.count})` : `${label}=- (n=0)`;
+}
+
+function fmtTimingSummary(label: string, stats: NumericSummary | null): string {
+  return stats
+    ? `${label} (n=${stats.count}): p50=${fmtMs(stats.p50)}, p95=${fmtMs(stats.p95)}, max=${fmtMs(stats.max)}`
+    : `${label} (n=0): -`;
+}
+
 function fmtSignedChangePct(reductionRatio: number): string {
-  return reductionRatio >= 0
+  if (reductionRatio === 0) return fmtPct(0);
+  return reductionRatio > 0
     ? `-${fmtPct(reductionRatio)}`
     : `+${fmtPct(Math.abs(reductionRatio))}`;
 }
@@ -1236,12 +1319,10 @@ function formatBucketSection(title: string, buckets: readonly GraftBucketStats[]
   if (buckets.length === 0) return [];
   const lines = [`    ${title}:`];
   for (const b of buckets) {
-    const vol =
-      b.avgPreTokens !== null && b.avgPostTokens !== null
-        ? `${fmtTok(b.avgPreTokens)}->${fmtTok(b.avgPostTokens)}${b.avgReductionRatio !== null ? ` (${fmtSignedChangePct(b.avgReductionRatio)})` : ""}`
-        : "-";
+    const vol = b.avgReductionRatio !== null
+      ? `${fmtTok(b.avgPreTokens)}->${fmtTok(b.avgPostTokens)} (reduction=${fmtTok(b.avgInputReductionTokens)}, change=${fmtSignedChangePct(b.avgReductionRatio)})` : "-";
     lines.push(
-      `      - ${b.key}: n=${b.grafts} | recall=${b.recallGrafts}/${b.grafts} (${fmtPct(b.recallRate)}) | exactRead=${b.exactRereadGrafts}/${b.grafts} (${fmtPct(b.exactRereadRate)}, recent=${b.recentRereadGrafts}, avgCalls=${b.avgExactRereads.toFixed(1)}) | vol=${vol} | payload=${fmtTok(b.avgPayloadTokens)}`,
+      `      - ${b.key}: n=${b.grafts} | recall=${b.recallGrafts}/${b.grafts} (${fmtPct(b.recallRate)}) | exactRead=${b.exactRereadGrafts}/${b.grafts} (${fmtPct(b.exactRereadRate)}, recent=${b.recentRereadGrafts}, avgCalls=${b.avgExactRereads.toFixed(1)}) | paired input=${vol} (pairs=${b.actualPairCount}/${b.grafts}) | payload=${fmtTok(b.avgPayloadTokens)}`,
     );
   }
   return lines;
@@ -1256,6 +1337,8 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
   if (s.window.firstTs && s.window.lastTs) {
     out.push(`    Range: ${s.window.firstTs} .. ${s.window.lastTs}`);
   }
+
+  out.push(`    Tracer revisions: ${fmtPairs(s.tracerRevisionCounts)}`);
 
   // [1] Grafts & Post-Graft Recall
   const g = s.grafts;
@@ -1272,7 +1355,7 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
   }
   if (g.outcomesTotal > 0) {
     out.push(
-      `    Outcomes: ${fmtPairs(g.outcomesByOutcome)} | postBarrier=${g.postBarrierTotal} (errors=${g.postBarrierErrorTotal})`,
+      `    Outcomes: ${fmtPairs(g.outcomesByOutcome)} | dropped grafts=${g.droppedOutcomeCount} | continuations=${g.postBarrierTotal} (errors=${g.postBarrierErrorTotal} across ${g.committedWithContinuationErrors} committed grafts)`,
     );
   }
   if (g.committedCount > 0) {
@@ -1307,45 +1390,51 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
     if (recallTimingParts.length > 0) {
       out.push(`    ${recallTimingParts.join(" | ")}`);
     }
-    if (v.preTokens && v.estimatedResultTokens && v.estimatedSavings && v.estimatedReductionRatio) {
+    const est = g.attemptEstimates;
+    out.push(`    Attempt estimates (committed grafts): ${[
+      fmtTokenStats("pre", est.estimatedPreTokens),
+      fmtTokenStats("result", est.estimatedResultTokens),
+      fmtTokenStats("reduction", est.estimatedSavings),
+      est.estimatedReductionRatio
+        ? `change avg=${fmtSignedChangePct(est.estimatedReductionRatio.avg)} (n=${est.estimatedReductionRatio.count})`
+        : "change=- (n=0)",
+    ].join(" | ")}`);
+    out.push(`    Measured request input (incl. cache reads/writes): pre=${v.actualPreTokens?.count ?? 0}/${g.committedCount}, post=${v.actualPostTokens?.count ?? 0}/${g.committedCount} | exact pairs=${g.actualPairCount}/${g.committedCount}, unavailable=${g.actualPairUnavailableCount}`);
+    out.push(`    Available input: ${fmtTokenStats("pre", v.actualPreTokens)} | ${fmtTokenStats("post", v.actualPostTokens)}`);
+    if (v.pairedPreTokens && v.pairedPostTokens && v.observedInputReductionTokens && v.observedInputReductionRatio) {
       out.push(
-        `    Volume delta (estimated): pre avg=${fmtTok(v.preTokens.avg)} (p50=${fmtTok(v.preTokens.p50)}) -> post avg=${fmtTok(v.estimatedResultTokens.avg)} | saved avg=${fmtTok(v.estimatedSavings.avg)} (${fmtSignedChangePct(v.estimatedReductionRatio.avg)}, p50=${fmtSignedChangePct(v.estimatedReductionRatio.p50)})`,
+        `    Paired input (n=${g.actualPairCount}): avg ${fmtTok(v.pairedPreTokens.avg)}->${fmtTok(v.pairedPostTokens.avg)} | observed reduction avg=${fmtTok(v.observedInputReductionTokens.avg)}, p50=${fmtTok(v.observedInputReductionTokens.p50)} | avg change=${fmtSignedChangePct(v.observedInputReductionRatio.avg)}, p50=${fmtSignedChangePct(v.observedInputReductionRatio.p50)}`,
       );
     }
-    if (v.actualPostTokens && v.actualSavings && v.actualReductionRatio) {
-      out.push(
-        `    Volume delta (actual n=${v.actualPostTokens.count}): post avg=${fmtTok(v.actualPostTokens.avg)} (p50=${fmtTok(v.actualPostTokens.p50)}) | saved avg=${fmtTok(v.actualSavings.avg)} (${fmtSignedChangePct(v.actualReductionRatio.avg)}, p50=${fmtSignedChangePct(v.actualReductionRatio.p50)})`,
-      );
-    }
-    if (v.departedTokens || v.payloadTokens || v.postBarrierTokens || v.commitMs) {
-      const parts: string[] = [];
-      if (v.departedTokens) parts.push(`departed avg=${fmtTok(v.departedTokens.avg)}`);
-      if (v.payloadTokens) parts.push(`payload avg=${fmtTok(v.payloadTokens.avg)} (p50=${fmtTok(v.payloadTokens.p50)})`);
-      if (v.postBarrierTokens) parts.push(`postBarrier avg=${fmtTok(v.postBarrierTokens.avg)} (p50=${fmtTok(v.postBarrierTokens.p50)})`);
-      if (v.commitMs) {
-        parts.push(
-          `commit(staged->turn_end) p50=${fmtMs(v.commitMs.p50)}, p95=${fmtMs(v.commitMs.p95)}, max=${fmtMs(v.commitMs.max)}`,
-        );
-      }
-      out.push(`    Graft footprint & latency: ${parts.join(" | ")}`);
-    }
-
+    out.push(`    Cache reads (per side): ${fmtTokenStats("pre", v.actualPreCacheReadTokens)} | ${fmtTokenStats("post", v.actualPostCacheReadTokens)}`);
+    out.push(`    Cache writes (per side): ${fmtTokenStats("pre", v.actualPreCacheWriteTokens)} | ${fmtTokenStats("post", v.actualPostCacheWriteTokens)}`);
+    const footprint = [
+      v.departedTokens && fmtTokenStats("departed", v.departedTokens),
+      v.payloadTokens && fmtTokenStats("payload", v.payloadTokens),
+      v.postBarrierTokens && fmtTokenStats("postBarrier", v.postBarrierTokens),
+    ].filter(Boolean);
+    if (footprint.length > 0) out.push(`    Graft footprint: ${footprint.join(" | ")}`);
+    out.push(`    Graft latency: ${fmtTimingSummary("commit work", v.commitMs)} | ${fmtTimingSummary("staged-to-outcome (incl. continuation)", v.stagedToOutcomeMs)}`);
     out.push(...formatBucketSection("By targetKind", g.byTargetKind));
     out.push(...formatBucketSection("By payload pattern", g.byPayloadPattern));
     if (g.byPreserveVm.length > 1) {
       out.push(...formatBucketSection("By preserveVm", g.byPreserveVm));
     }
-    out.push(...formatBucketSection("By preTokens bucket", g.byPreTokensBucket));
+    out.push(...formatBucketSection("By estimated pre-input bucket", g.byPreTokensBucket));
 
     if (g.topRecalledGrafts.length > 0) {
       out.push(`    Top recalled grafts (content-free, limit=${g.topRecalledGrafts.length}):`);
       for (const item of g.topRecalledGrafts) {
         const sid = item.sessionId.slice(0, 8);
-        const postTok = item.actualPostTokens ?? item.estimatedResultTokens;
-        const postTag = item.actualPostTokens !== null ? "act" : "est";
-        const red = item.actualReductionRatio ?? item.estimatedReductionRatio;
+        const actual = item.observedInputReductionRatio !== null
+          ? `${fmtTok(item.actualPreTokens)}->${fmtTok(item.actualPostTokens)} (reduction=${fmtTok(item.observedInputReductionTokens)}, change=${fmtSignedChangePct(item.observedInputReductionRatio)})`
+          : `pre=${fmtTok(item.actualPreTokens)} post=${fmtTok(item.actualPostTokens)} (unpaired)`;
         out.push(
-          `      - [${item.ts}] sess=${sid} ${item.targetKind}(${item.resolvedTarget ?? "-"}) ${fmtTok(item.preTokens)}->${fmtTok(postTok)}(${postTag}${red !== null ? `,${fmtSignedChangePct(red)}` : ""}) payload=${fmtTok(item.payloadTokens)}[${item.payloadPattern}] commit=${fmtMs(item.commitMs)}` +
+          `      - [${item.ts}] sess=${sid} ${item.targetKind}(${item.resolvedTarget ?? "-"}) actual input=${actual}` +
+            ` | cache read pre=${fmtTok(item.actualPreCacheReadTokens)} post=${fmtTok(item.actualPostCacheReadTokens)}` +
+            ` | cache write pre=${fmtTok(item.actualPreCacheWriteTokens)} post=${fmtTok(item.actualPostCacheWriteTokens)}` +
+            ` | estimate pre=${fmtTok(item.estimatedPreTokens)} result=${fmtTok(item.estimatedResultTokens)} payload=${fmtTok(item.payloadTokens)}[${item.payloadPattern}]` +
+            ` | commit work=${fmtMs(item.commitMs)} staged-to-outcome=${fmtMs(item.stagedToOutcomeMs)}` +
             ` | read=${item.exactRereadCalls}(recent=${item.recentRereadCalls},earlier=${item.earlierRereadCalls},uniq=${item.uniqueRereadRefs},chars=${item.rereadChars}) search=${item.archiveSearchCalls}(hits=${item.archiveSearchHitCalls}) path=${item.archivePathCalls} firstAfter=${fmtMs(item.firstRecallAfterMs)}`,
         );
       }
@@ -1408,13 +1497,13 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
     out.push(`    By predictedSource: ${fmtPairs(cal.byPredictedSource)}`);
     if (cal.absErrorRatio) {
       out.push(
-        `    Overall |err|: p50=${fmtPct(cal.absErrorRatio.p50)}, p95=${fmtPct(cal.absErrorRatio.p95)}, max=${fmtPct(cal.absErrorRatio.max)}` +
+        `    Overall |err| (n=${cal.absErrorRatio.count}): p50=${fmtPct(cal.absErrorRatio.p50)}, p95=${fmtPct(cal.absErrorRatio.p95)}, max=${fmtPct(cal.absErrorRatio.max)}` +
           (cal.signedErrorRatioAvg !== null ? ` (signed avg=${fmtPct(cal.signedErrorRatioAvg)})` : ""),
       );
     }
     if (cal.postGraftAbsErrorRatio) {
       out.push(
-        `    Post-graft |err| (raw, barrier-est vs next-turn actual, n=${cal.postGraftCount}): p50=${fmtPct(cal.postGraftAbsErrorRatio.p50)}, p95=${fmtPct(cal.postGraftAbsErrorRatio.p95)}, max=${fmtPct(cal.postGraftAbsErrorRatio.max)}` +
+        `    Post-graft |err| (raw, barrier-est vs next-turn actual, n=${cal.postGraftAbsErrorRatio.count}): p50=${fmtPct(cal.postGraftAbsErrorRatio.p50)}, p95=${fmtPct(cal.postGraftAbsErrorRatio.p95)}, max=${fmtPct(cal.postGraftAbsErrorRatio.max)}` +
           (cal.postGraftSignedErrorRatioAvg !== null
             ? ` (signed avg=${fmtPct(cal.postGraftSignedErrorRatioAvg)})`
             : ""),
@@ -1446,11 +1535,10 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
     out.push(`    Eval outcomes: ${fmtPairs(ah.byOutcome)}`);
     const parts: string[] = [];
     if (ah.hitRateWhenCandidates !== null) {
-      parts.push(`hitRate(with candidates)=${ah.hitCount}/${ah.candidatesPresentCount} (${fmtPct(ah.hitRateWhenCandidates)})`);
+      parts.push(`hitRate(with candidates)=${ah.hitWithCandidatesCount}/${ah.candidatesPresentCount} (${fmtPct(ah.hitRateWhenCandidates)})`);
     }
-    if (ah.elapsedMs) {
-      parts.push(`elapsed p50=${fmtMs(ah.elapsedMs.p50)}, p95=${fmtMs(ah.elapsedMs.p95)}`);
-    }
+    parts.push(fmtTimingSummary("eval elapsed (includes skips)", ah.elapsedMs));
+    out.push(`    Candidate classifier waits: ${ah.candidateWaitCount}/${ah.evalTotal} (${fmtPairs(ah.candidateWaitByOutcome)}) | ${fmtTimingSummary("waited eval elapsed", ah.candidateWaitElapsedMs)}`);
     if (ah.gateScore) {
       parts.push(`gateScore p50=${ah.gateScore.p50.toFixed(2)}, p95=${ah.gateScore.p95.toFixed(2)}`);
     }
@@ -1460,10 +1548,22 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
     out.push(`    Delivery status: ${fmtPairs(ah.deliveryByStatus)}`);
   }
 
-  // [6] Safety & Lifecycle
+  // [6] Jev preflight and background
+  const pf = s.graftPreflight;
+  const aj = s.ambientJev;
+  out.push(`\n[6] Jev: ${pf.total} graft preflights | ${aj.total} background evals`);
+  if (pf.total > 0) {
+    out.push(`    Preflight outcomes: ${fmtPairs(pf.byOutcome)} | forceRoot=${pf.forceRootCount}/${pf.total} | same-thread requested=${pf.sameThreadRequestedCount}/${pf.total}, scored=${pf.sameThreadScoredCount}/${pf.total}`);
+    out.push(`    ${fmtTimingSummary("all preflight elapsed", pf.elapsedMs)} | ${fmtTimingSummary("preflight with known classifier outcome", pf.classifierResultElapsedMs)}`);
+  }
+  if (aj.total > 0) {
+    out.push(`    Ambient Jev (background): ${fmtPairs(aj.byTrigger)} | outcomes: ${fmtPairs(aj.byOutcome)} | ${fmtTimingSummary("background elapsed", aj.elapsedMs)}`);
+  }
+
+  // [7] Safety & Lifecycle
   const sl = s.safetyAndLifecycle;
   out.push(
-    `\n[6] Safety & Lifecycle: hostCompactions=${sl.hostCompactionTotal} | projectionAnomalies=${sl.projectionAnomalyTotal} (missingRefs=${sl.projectionMissingRefsTotal})`,
+    `\n[7] Safety & Lifecycle: hostCompactions=${sl.hostCompactionTotal} | projectionAnomalies=${sl.projectionAnomalyTotal} (missingRefs=${sl.projectionMissingRefsTotal})`,
   );
   if (sl.hostCompactionByPhaseReason.length > 0) {
     out.push(`    Host compactions: ${fmtPairs(sl.hostCompactionByPhaseReason)}`);

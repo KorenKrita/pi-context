@@ -14,10 +14,10 @@ import {
   summarizeAcmTelemetry,
 } from "../scripts/telemetry-stats.js";
 
-function makeRecord(
-  ev: AcmMetricEvent,
+function makeRecord<T extends AcmMetricEvent>(
+  ev: T,
   overrides: Partial<AcmMetricEnvelope> = {},
-): AcmMetricRecord {
+): AcmMetricEnvelope & T {
   const base: AcmMetricEnvelope = {
     v: 1,
     ts: "2026-12-11T00:00:00.000Z",
@@ -332,11 +332,14 @@ describe("scripts/telemetry-stats", () => {
     expect(summary.grafts.recall.totalArchiveSearchHits).toBe(4);
     expect(summary.grafts.recall.totalArchivePathCalls).toBe(1);
 
-    // Volume & latency
-    expect(summary.grafts.volumeAndLatency.commitMs?.min).toBe(100);
-    expect(summary.grafts.volumeAndLatency.commitMs?.max).toBe(400);
+    // Legacy staged-to-outcome timestamps include continuation, not just commit work.
+    expect(summary.grafts.volumeAndLatency.commitMs).toBeNull();
+    expect(summary.grafts.volumeAndLatency.stagedToOutcomeMs?.min).toBe(100);
+    expect(summary.grafts.volumeAndLatency.stagedToOutcomeMs?.max).toBe(400);
+    // The old 165k "actual" delta subtracted a measured post from a viewport estimate.
     expect(summary.grafts.volumeAndLatency.actualPostTokens?.count).toBe(1);
-    expect(summary.grafts.volumeAndLatency.actualSavings?.avg).toBe(165_000);
+    expect(summary.grafts.volumeAndLatency.observedInputReductionTokens).toBeNull();
+    expect(summary.grafts.actualPairUnavailableCount).toBe(3);
     expect(summary.grafts.recall.firstRecallAfterMs?.min).toBe(20_000);
     expect(summary.grafts.recall.firstRecallAfterMs?.max).toBe(60_000);
 
@@ -612,6 +615,152 @@ describe("scripts/telemetry-stats", () => {
     }
   });
 
+  it("does not treat legacy post-only receipts and viewport estimates as measured pairs", () => {
+    const records = [
+      makeRecord({ event: "acm_graft_attempt", stage: "staged", ok: true, rawTo: "root", preTokens: 1000,
+        estimatedResultTokens: 300 }, { toolCallId: "tc-1", monoMs: 1000 }),
+      makeRecord({ event: "acm_graft_outcome", outcome: "committed", rawTo: "root",
+        committedSummaryEntryId: "sum-1" }, { toolCallId: "tc-1", monoMs: 1200 }),
+      makeRecord({ event: "turn_calibration_check", turnOutcome: "completed", actualInputTokens: 400,
+        actualOutputTokens: 10, actualTotalTokens: 410, postGraftSummaryEntryId: "sum-1", acmToolsCalled: [] }, { monoMs: 1400 }),
+    ];
+    const summary = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
+    expect(summary.grafts.volumeAndLatency.actualPostTokens?.avg).toBe(400);
+    expect(summary.grafts.actualPairCount).toBe(0);
+    expect(summary.grafts.byTargetKind[0]).toMatchObject({ avgPreTokens: null, avgPostTokens: null, avgReductionRatio: null });
+  });
+
+  it("does not report legacy staged-to-outcome elapsed time as commit work", () => {
+    const records = [
+      makeRecord({ event: "acm_graft_attempt", stage: "staged", ok: true }, { toolCallId: "tc-1", monoMs: 1000 }),
+      makeRecord({ event: "acm_graft_outcome", outcome: "committed" }, { toolCallId: "tc-1", monoMs: 1200 }),
+    ];
+    const summary = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
+    expect(summary.grafts.volumeAndLatency.commitMs).toBeNull();
+    expect(summary.grafts.volumeAndLatency.stagedToOutcomeMs?.count).toBe(1);
+  });
+
+  it("uses the same exact pairs for pre/post averages and keeps cache reads and commit time separate", () => {
+    const usage = (actualInputTokens: number, overrides: Partial<AcmMetricEnvelope>, previous?: string, cacheRead?: number) =>
+      makeRecord({ event: "turn_calibration_check", turnOutcome: "completed", actualInputTokens,
+        actualOutputTokens: 10, actualTotalTokens: actualInputTokens + 10, acmToolsCalled: [],
+        ...(previous !== undefined ? { postGraftSummaryEntryId: previous } : {}),
+        ...(cacheRead !== undefined ? { actualCacheReadTokens: cacheRead, actualCacheWriteTokens: 0 } : {}),
+      }, overrides);
+    const records = [
+      makeRecord({ event: "acm_graft_attempt", stage: "staged", ok: true, rawTo: "root", preTokens: 900,
+        estimatedResultTokens: 450 }, { batchEntryId: "b1", turnSeq: 1, monoMs: 1000, tracerRev: 2 }),
+      usage(600, { batchEntryId: "b1", turnSeq: 1, monoMs: 1200, tracerRev: 2 }, undefined, 0),
+      makeRecord({ event: "acm_graft_outcome", outcome: "committed", rawTo: "root", committedSummaryEntryId: "s1",
+        commitMs: 2, postBarrierCount: 1, postBarrierErrorCount: 1 },
+        { batchEntryId: "b1", turnSeq: 1, monoMs: 1203, tracerRev: 2 }),
+      // b2 is both the first request after s1 and the request that triggers the next graft.
+      usage(300, { batchEntryId: "b2", turnSeq: 2, monoMs: 1400, tracerRev: 2 }, "s1", 150),
+      makeRecord({ event: "acm_graft_outcome", outcome: "committed", rawTo: "root", committedSummaryEntryId: "s2",
+        commitMs: 0 }, { batchEntryId: "b2", turnSeq: 2, monoMs: 1401, tracerRev: 2 }),
+      usage(450, { batchEntryId: "b3", turnSeq: 3, monoMs: 1500, tracerRev: 2 }, "s2"),
+      makeRecord({ event: "acm_graft_outcome", outcome: "dropped_error", rawTo: "root" },
+        { batchEntryId: "b3", turnSeq: 3, monoMs: 1501, tracerRev: 2 }),
+      makeRecord({ event: "acm_query", tool: "acm_search", ok: true, elapsedMs: 2, scope: "archive", archiveMatchCount: 1 },
+        { boundaryId: "s1", monoMs: 1400, tracerRev: 2 }),
+      makeRecord({ event: "acm_graft_outcome", outcome: "committed", rawTo: "root", committedSummaryEntryId: "legacy",
+        estimatedResultTokens: 999 }, { monoMs: 1800 }),
+      usage(900, { monoMs: 1900 }, "legacy"),
+      makeRecord({ event: "acm_query", tool: "acm_search", ok: true, elapsedMs: 2, scope: "archive", archiveMatchCount: 1 },
+        { boundaryId: "legacy", monoMs: 2000 }),
+    ];
+    // Exercise JSONL ingestion with old and new schema-v1 records together.
+    const parsed = parseTelemetryLines(records.map((event) => JSON.stringify(event)).join("\n"), null);
+    expect(parsed.parseErrors).toBe(0);
+    const summary = summarizeAcmTelemetry(parsed.events, { days: null, dir: null, parseErrors: 0 });
+    expect(summary.tracerRevisionCounts).toEqual([["2", 8], ["legacy/unknown", 3]]);
+    expect(summary.grafts).toMatchObject({ committedCount: 3, droppedOutcomeCount: 1, committedWithContinuationErrors: 1,
+      postBarrierErrorTotal: 1, actualPairCount: 2, actualPairUnavailableCount: 1 });
+    expect(summary.grafts.attemptEstimates.estimatedPreTokens).toMatchObject({ count: 1, avg: 900 });
+    expect(summary.grafts.volumeAndLatency).toMatchObject({
+      actualPreTokens: { count: 2, avg: 450 }, actualPostTokens: { count: 3, avg: 550 },
+      pairedPreTokens: { count: 2, avg: 450 }, pairedPostTokens: { count: 2, avg: 375 },
+      observedInputReductionTokens: { count: 2, min: -150, avg: 75 },
+      observedInputReductionRatio: { count: 2, min: -0.5, avg: 0 },
+      actualPreCacheReadTokens: { count: 2, min: 0, avg: 75 },
+      actualPostCacheReadTokens: { count: 1, avg: 150 },
+      actualPostCacheWriteTokens: { count: 1, avg: 0 },
+      commitMs: { count: 2, min: 0, max: 2 }, stagedToOutcomeMs: { count: 1, avg: 203 },
+    });
+    expect(summary.grafts.byTargetKind[0]).toMatchObject({ grafts: 3, actualPairCount: 2,
+      avgPreTokens: 450, avgPostTokens: 375, avgInputReductionTokens: 75, avgReductionRatio: 0 });
+    const hot = JSON.parse(JSON.stringify(summary)).grafts.topRecalledGrafts;
+    expect(hot.find((r: { summaryEntryId: string }) => r.summaryEntryId === "legacy")).toMatchObject({
+      actualPreTokens: null, actualPostTokens: 900, observedInputReductionTokens: null,
+      actualPostCacheReadTokens: null, estimatedResultTokens: 999, commitMs: null,
+    });
+    const report = formatAcmTelemetryReport(summary);
+    expect(report).toContain("Paired input (n=2): avg 450->375");
+    expect(report).toContain("actual input=600->300 (reduction=300, change=-50.0%) | cache read pre=0 post=150");
+    expect(report).toContain("actual input=pre=- post=900 (unpaired)");
+    expect(report).toContain("commit work (n=2)");
+    expect(report).toContain("staged-to-outcome (incl. continuation) (n=1)");
+    expect(report).toContain("dropped grafts=1 | continuations=1 (errors=1 across 1 committed grafts)");
+  });
+
+  it("rejects failed, stale, conflicting and cross-session usage evidence", () => {
+    const outcome = makeRecord({ event: "acm_graft_outcome", outcome: "committed", committedSummaryEntryId: "sum" },
+      { batchEntryId: "pre", runId: "run", turnSeq: 1, monoMs: 1100 });
+    const pre = makeRecord({ event: "turn_calibration_check", turnOutcome: "completed", actualInputTokens: 100,
+      actualOutputTokens: 1, actualTotalTokens: 101, acmToolsCalled: [] },
+      { batchEntryId: "pre", runId: "run", turnSeq: 1, monoMs: 1000 });
+    const post = { ...pre, batchEntryId: "post", turnSeq: 2, monoMs: 1200, postGraftSummaryEntryId: "sum" };
+    const scenarios: Array<[string, AcmMetricRecord[], number, number]> = [
+      ["wrong PRE batch", [{ ...pre, batchEntryId: "other" }, outcome, post], 0, 1],
+      ["cross-session POST", [pre, outcome, { ...post, sessionId: "other" }], 1, 0],
+      ["cross-run POST", [pre, outcome, { ...post, runId: "other" }], 1, 0],
+      ["non-adjacent POST", [pre, outcome, { ...post, turnSeq: 3 }], 1, 0],
+      ["POST predates outcome", [pre, outcome, { ...post, monoMs: 1099 }], 1, 0],
+      ["failed POST", [pre, outcome, { ...post, turnOutcome: "failed" }], 1, 0],
+      ["fake zero POST", [pre, outcome, { ...post, actualInputTokens: 0 }], 1, 0],
+      ["duplicate POST", [pre, outcome, post, post], 1, 0],
+      ["duplicate POST batch", [pre, outcome, post, { ...post, postGraftSummaryEntryId: "other" }], 1, 0],
+      ["duplicate outcome summary", [pre, outcome, { ...outcome, batchEntryId: "other" }, post], 1, 0],
+      ["duplicate PRE", [pre, pre, outcome, post], 0, 1],
+      ["dropped graft", [pre, { ...outcome, outcome: "dropped_error" }, post], 0, 0],
+    ];
+    for (const [name, records, preCount, postCount] of scenarios) {
+      const { grafts } = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
+      expect({ name, pairs: grafts.actualPairCount, pre: grafts.volumeAndLatency.actualPreTokens?.count ?? 0,
+        post: grafts.volumeAndLatency.actualPostTokens?.count ?? 0 }).toEqual({ name, pairs: 0, pre: preCount, post: postCount });
+    }
+  });
+
+  it("distinguishes archive waits, synchronous preflight, and background work", () => {
+    const hint = (outcome: Extract<AcmMetricEvent, { event: "archive_hints_eval" }>["outcome"],
+      elapsedMs: number, validCandidates?: number) => makeRecord({ event: "archive_hints_eval", outcome,
+        elapsedMs, leafIdBeforeUser: null, promptChars: 10, selectedHints: [],
+        ...(validCandidates !== undefined ? { validCandidates } : {}) });
+    const preflight = (outcome: Extract<AcmMetricEvent, { event: "graft_preflight" }>["outcome"],
+      elapsedMs: number, forceRoot: boolean, checkedSameThread: boolean, continuesAnchorProb?: number) =>
+      makeRecord({ event: "graft_preflight", outcome, elapsedMs, forceRoot, checkedSameThread,
+        droppedUserCount: 0, candidateDroppedRefs: [],
+        ...(continuesAnchorProb !== undefined ? { continuesAnchorProb } : {}) });
+    const records = [
+      hint("skipped_disabled", 0), hint("cache_hit", 0), hint("budget_empty", 3, 2),
+      hint("hit", 500, 3), hint("timeout", 1000, 3), hint("below_threshold", -1, 2),
+      preflight("allowed", 40, false, true, 0), preflight("no_classifier", 2, false, true),
+      preflight("fast_pass", 0, true, false),
+      makeRecord({ event: "ambient_jev_eval", trigger: "turn_tag", outcome: "tagged", elapsedMs: 300 }),
+    ];
+    const summary = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
+    expect(summary.archiveHints).toMatchObject({ evalTotal: 6, candidateWaitCount: 3,
+      candidateWaitElapsedMs: { count: 2, min: 500, max: 1000 }, elapsedMs: { count: 5 } });
+    expect(summary.graftPreflight).toMatchObject({ total: 3, forceRootCount: 1, sameThreadRequestedCount: 2,
+      sameThreadScoredCount: 1, elapsedMs: { count: 3, min: 0, max: 40 },
+      classifierResultElapsedMs: { count: 1, avg: 40 } });
+    expect(summary.ambientJev).toMatchObject({ total: 1, byOutcome: [["tagged", 1]], elapsedMs: { count: 1, sum: 300 } });
+    const report = formatAcmTelemetryReport(summary);
+    expect(report).toContain("Candidate classifier waits: 3/6");
+    expect(report).toContain("waited eval elapsed (n=2)");
+    expect(report).toContain("forceRoot=1/3 | same-thread requested=2/3, scored=1/3");
+    expect(report).toContain("Ambient Jev (background): turn_tag=1 | outcomes: tagged=1 | background elapsed (n=1)");
+  });
   it("splits raw vs post-barrier-adjusted post-graft calibration error and flags legacy unmeasured post-barrier records", () => {
     const records: AcmMetricRecord[] = [
       makeRecord(

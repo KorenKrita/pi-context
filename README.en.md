@@ -153,6 +153,8 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 bun scripts/telemetry-stats.ts [days=7] [telemetryDir] [--json] [--all] [--top=8]
 ```
 
+The reports compare input tokens only for grafts with both a measured pre-graft request and a measured first post-graft request. Input totals include cache reads and writes; cache counts are also shown separately when recorded. A missing count is not zero, and an observed input change is not a cost saving. Measured commit work is separate from staged-to-outcome elapsed time, which can include continuation work. Older logs can lack one or more of these measurements. The reports read only telemetry JSONL, not session files.
+
 ## Development & Contributing
 
 See [`AGENTS.md`](./AGENTS.md) for source layout, core invariants, extension options, `pi-codemode` adapter contracts, and verification commands.
