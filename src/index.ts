@@ -212,7 +212,7 @@ interface PostBarrierAppendStats {
   count: number;
   okCount: number;
   errorCount: number;
-  tokens: number;
+  entriesForEstimate: SessionEntry[];
   entryIds: string[];
 }
 
@@ -517,7 +517,7 @@ function appendPostBarrierEntries(
   activeBranch: readonly SessionEntry[],
   event: { toolResults: readonly unknown[]; toolResultEntryIds?: unknown },
 ): PostBarrierAppendStats {
-  const stats: PostBarrierAppendStats = { count: 0, okCount: 0, errorCount: 0, tokens: 0, entryIds: [] };
+  const stats: PostBarrierAppendStats = { count: 0, okCount: 0, errorCount: 0, entriesForEstimate: [], entryIds: [] };
   if (typeof sm.appendCustomMessageEntry !== "function") return stats;
 
   const hostResultEntryIdByCallId = new Map<string, string>();
@@ -602,7 +602,7 @@ function appendPostBarrierEntries(
     stats.count++;
     if (postOk) stats.okCount++;
     else stats.errorCount++;
-    stats.tokens += estimateEntryTokens({
+    stats.entriesForEstimate.push({
       type: "custom_message",
       id: typeof entryId === "string" && entryId ? entryId : "pb",
       parentId: null,
@@ -2506,6 +2506,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             const commitMs = Math.round((performance.now() - commitStartedAt) * 100) / 100;
             graftCommitted = true;
 
+            const postBarrierTokens = postBarrierStats.entriesForEstimate.reduce(
+              (sum, entry) => sum + estimateEntryTokens(entry),
+              0,
+            );
             const departedStats = summarizeDepartedBranch(index, activeBranch, pending.prepared.targetId);
             const postCommitEntries = sm.getEntries();
             const committedSummaryLine =
@@ -2543,7 +2547,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 postBarrierCount: postBarrierStats.count,
                 postBarrierOkCount: postBarrierStats.okCount,
                 postBarrierErrorCount: postBarrierStats.errorCount,
-                ...(postBarrierStats.count > 0 ? { postBarrierTokens: postBarrierStats.tokens } : {}),
+                ...(postBarrierStats.count > 0 ? { postBarrierTokens } : {}),
                 ...(postBarrierStats.entryIds.length > 0 ? { postBarrierEntryIds: postBarrierStats.entryIds } : {}),
                 ...departedStats,
               },
