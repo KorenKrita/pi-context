@@ -329,7 +329,7 @@ export function resolveCarriedUserRef(index: SessionIndex, graftEntry: SessionEn
 /** Collects all distinct non-hidden verbatim user entry IDs carried by a graft (recursing into nested grafts). */
 export { collectCarriedUserIdsInGraft };
 
-function findLatestVisibleUserEntry(
+export function findLatestVisibleUserEntry(
   index: SessionIndex,
   effectiveBranch: readonly SessionEntry[],
 ): { entry: SessionEntry; anchorEntry: SessionEntry; idx: number } | null {
@@ -445,6 +445,73 @@ export function collectDroppedUserEntries(
 
   dropped.sort((a, b) => a.line - b.line);
   return dropped;
+}
+
+function formatNearestContentHint(index: SessionIndex, entryId: string, forRange = false): string {
+  const start = index.byId.get(entryId);
+  if (!start) return "";
+
+  const isEligible = (cand: SessionEntry, pathHiddenIds: ReadonlySet<string>): boolean =>
+    !index.hiddenIds.has(cand.id) &&
+    !pathHiddenIds.has(cand.id) &&
+    isContentBearingEntry(cand) &&
+    (!forRange || !isExcludedBashExecution(cand));
+
+  // Evaluate branch-local context_edit visibility along entryId's own causal path (handles archived branches).
+  const entryPath = getPathToEntry(index.byId, entryId);
+  const prevView = createBranchIndexView(index, entryPath);
+  let prevHint: string | null = null;
+  for (let i = entryPath.length - 2; i >= 0; i--) {
+    const cand = entryPath[i]!;
+    if (isEligible(cand, prevView.hiddenIds)) {
+      const ln = index.lineById.get(cand.id);
+      if (ln !== undefined) {
+        prevHint = `prev ${formatLine(ln)} (${entryRole(cand)})`;
+        break;
+      }
+    }
+  }
+
+  // Only walk downstream along an unambiguous single-child path; stop at any fork.
+  const childrenByParent = new Map<string, SessionEntry[]>();
+  for (const e of index.byId.values()) {
+    if (!e.parentId) continue;
+    let list = childrenByParent.get(e.parentId);
+    if (!list) {
+      list = [];
+      childrenByParent.set(e.parentId, list);
+    }
+    list.push(e);
+  }
+  const linearSuffix: SessionEntry[] = [];
+  let curId = entryId;
+  const seenNext = new Set<string>([entryId]);
+  while (true) {
+    const kids = childrenByParent.get(curId);
+    if (!kids || kids.length !== 1) break;
+    const child = kids[0]!;
+    if (seenNext.has(child.id)) break;
+    seenNext.add(child.id);
+    linearSuffix.push(child);
+    curId = child.id;
+  }
+
+  let nextHint: string | null = null;
+  if (linearSuffix.length > 0) {
+    const downstreamView = createBranchIndexView(index, [...entryPath, ...linearSuffix]);
+    for (const child of linearSuffix) {
+      if (isEligible(child, downstreamView.hiddenIds)) {
+        const ln = index.lineById.get(child.id);
+        if (ln !== undefined) {
+          nextHint = `next ${formatLine(ln)} (${entryRole(child)})`;
+          break;
+        }
+      }
+    }
+  }
+
+  const parts = [prevHint, nextHint].filter((x): x is string => x !== null);
+  return parts.length > 0 ? ` Nearest content: ${parts.join(", ")}.` : "";
 }
 
 export function prepareGraft(
@@ -641,7 +708,7 @@ export function prepareGraft(
             diagnostics: targetDiag,
             ok: false,
             code: "REF_NOT_CONTENT",
-            message: `Payload block #${i} ref ${rLine ? formatLine(rLine) : resolved.entryId} is metadata (${entry.type}), not a content message.`,
+            message: `Payload block #${i} ref ${rLine ? formatLine(rLine) : resolved.entryId} is metadata (${entry.type}), not a content message.${formatNearestContentHint(index, resolved.entryId, false)}`,
           };
         }
         const durable = makeDurableRef(index, resolved.entryId)!;
@@ -660,7 +727,7 @@ export function prepareGraft(
             diagnostics: targetDiag,
             ok: false,
             code: "REF_NOT_CONTENT",
-            message: `Payload block #${i} range start ${sLine ? formatLine(sLine) : startRes.entryId} is metadata (${startEntry.type}), not a content message.`,
+            message: `Payload block #${i} range start ${sLine ? formatLine(sLine) : startRes.entryId} is metadata (${startEntry.type}), not a content message.${formatNearestContentHint(index, startRes.entryId, true)}`,
           };
         }
         const endEntry = index.byId.get(endRes.entryId)!;
@@ -670,7 +737,7 @@ export function prepareGraft(
             diagnostics: targetDiag,
             ok: false,
             code: "REF_NOT_CONTENT",
-            message: `Payload block #${i} range end ${eLine ? formatLine(eLine) : endRes.entryId} is metadata (${endEntry.type}), not a content message.`,
+            message: `Payload block #${i} range end ${eLine ? formatLine(eLine) : endRes.entryId} is metadata (${endEntry.type}), not a content message.${formatNearestContentHint(index, endRes.entryId, true)}`,
           };
         }
 

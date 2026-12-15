@@ -1,5 +1,6 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { buildProjectedContent, type AcmGraftDetails } from "./graft.js";
+import { buildProjectedContent, findLatestVisibleUserEntry, type AcmGraftDetails } from "./graft.js";
+import { sanitizeMetricText } from "./metrics.js";
 import {
   buildSessionIndex,
   cleanText,
@@ -17,6 +18,7 @@ import {
   formatLine,
   isContentBearingEntry,
   isSafeGraftTarget,
+  isSyntheticUserPrompt,
   previewText,
   resolveBeforeCurrentTurnTarget,
   sliceEffectiveBranch,
@@ -224,6 +226,12 @@ export interface ViewportAmbientContext {
   turnTags?: ReadonlyMap<string, TurnTagSummary>;
   openItems?: readonly OpenLedgerItem[];
   priorSlot2EntryId?: string | null;
+  currentPromptUserId?: string | null;
+}
+
+export interface CrossedMilestoneInfo {
+  ref: string;
+  headline: string;
 }
 
 export interface SafeAnchorRecommendation {
@@ -233,6 +241,10 @@ export interface SafeAnchorRecommendation {
   line: number;
   targetTokens: number;
   shedTokens: number;
+  shedToolTokens: number;
+  shedNonToolTokens: number;
+  droppedUserTurns: number;
+  crossedMilestones: CrossedMilestoneInfo[];
   prefixCached: boolean;
   reason: string;
   preview: string;
@@ -294,11 +306,13 @@ interface BranchSegment {
   baseEntryId: string;
   endEntryId: string;
   basePreview: string;
+  rawHeadline?: string;
   preview: string;
   replyPreview: string;
   turnCount: number;
   userLines: number[];
   isUserTurn: boolean;
+  isSyntheticUser: boolean;
   isBoundary: boolean;
 }
 
@@ -523,6 +537,11 @@ function compactSegments(
     a.commits += b.commits;
     a.turnCount += b.turnCount;
     a.userLines = [...a.userLines, ...b.userLines];
+    if ((!a.isUserTurn || a.isSyntheticUser) && b.isUserTurn && !b.isSyntheticUser && b.basePreview) {
+      a.basePreview = b.basePreview;
+      a.isUserTurn = true;
+      a.isSyntheticUser = false;
+    }
     a.replyPreview = "";
     a.preview = `${a.basePreview.slice(0, 26)} (+${a.turnCount - 1} turns)`;
     head.splice(bestIdx + 1, 1);
@@ -691,7 +710,9 @@ function formatSegmentLine(seg: ScaledSegment): string {
   const reply = !seg.isBoundary && seg.turnCount === 1 && seg.replyPreview ? ` -> "${seg.replyPreview}"` : "";
   const foldedUsers =
     seg.turnCount > 1 && seg.userLines.length > 0
-      ? ` [user: ${seg.userLines.map((l) => `L${l}`).join(", ")}]`
+      ? seg.userLines.length <= 6
+        ? ` [user: ${seg.userLines.map((l) => `L${l}`).join(", ")}]`
+        : ` [${seg.userLines.length} user msgs: L${seg.userLines[0]}..L${seg.userLines[seg.userLines.length - 1]}]`
       : "";
   const label = seg.preview ? `  "${seg.preview}"${reply}` : "";
   return `  ${range}  ${fmtK(seg.scaledTokens)} (${bits.join(" · ")})${label}${foldedUsers}`;
@@ -940,7 +961,8 @@ function collectBranchMetrics(
           }
         }
       }
-      const rawText = cleanText(summaryText ?? extractNodeText(e, index.replacements));
+      const rawNodeText = extractNodeText(e, index.replacements);
+      const rawText = cleanText(summaryText ?? rawNodeText);
       const preview = previewText(rawText, 46);
       curSeg = {
         startLine: line,
@@ -954,11 +976,13 @@ function collectBranchMetrics(
         baseEntryId: e.id,
         endEntryId: e.id,
         basePreview: preview,
+        ...(isBoundaryEntry ? { rawHeadline: rawText } : {}),
         preview,
         replyPreview: "",
         turnCount: 1,
         userLines: role === "user" ? [line] : [],
         isUserTurn: role === "user",
+        isSyntheticUser: role === "user" && isSyntheticUserPrompt(rawNodeText),
         isBoundary: isBoundaryEntry,
       };
       rawSegments.push(curSeg);
@@ -1352,8 +1376,59 @@ function selectSafeAnchorsFromMetrics(
 
   const lastSeg = m.segments[m.segments.length - 1]!;
   const currentTurnBaseId = lastSeg.isUserTurn ? lastSeg.baseEntryId : undefined;
+  const effectiveActive = sliceEffectiveBranch(branch);
+  const currentUserEntryId =
+    ambient?.currentPromptUserId !== undefined
+      ? (ambient.currentPromptUserId ?? undefined)
+      : findLatestVisibleUserEntry(m.index, effectiveActive)?.entry.id;
+  const activeUserIds = new Set<string>();
+  for (const e of effectiveActive) {
+    if (m.index.hiddenIds.has(e.id)) continue;
+    if (e.type === "message" && e.message.role === "user") {
+      activeUserIds.add(e.id);
+    } else if (e.type === "branch_summary") {
+      collectCarriedUserIdsInGraft(m.index, e, activeUserIds);
+    }
+  }
   const anchors: SafeAnchorRecommendation[] = [];
   const usedEntryIds = new Set<string>();
+
+  const computeShedBreakdown = (
+    targetEntryId: string | null,
+    retainedUserIds: ReadonlySet<string>,
+    shedTokens: number,
+  ) => {
+    const retainedPathIds =
+      targetEntryId === null
+        ? new Set<string>()
+        : new Set(getPathToEntry(m.index.byId, targetEntryId).map((e) => e.id));
+    let rawTool = 0;
+    const crossedMilestones: CrossedMilestoneInfo[] = [];
+    for (const s of m.segments) {
+      if (retainedPathIds.has(s.endEntryId) || retainedPathIds.has(s.baseEntryId)) continue;
+      rawTool += s.scaledTool;
+      if (s.isBoundary) {
+        const ent = m.index.byId.get(s.endEntryId);
+        if (ent && ent.type === "branch_summary") {
+          crossedMilestones.push({
+            ref: formatLine(s.endLine),
+            headline: sanitizeMetricText(s.rawHeadline ?? s.preview, 40),
+          });
+        }
+      }
+    }
+    let droppedUserTurns = 0;
+    for (const uid of activeUserIds) {
+      if (retainedUserIds.has(uid) || uid === currentUserEntryId) continue;
+      const uEntry = m.index.byId.get(uid);
+      if (!uEntry || m.index.hiddenIds.has(uid)) continue;
+      if (isSyntheticUserPrompt(extractNodeText(uEntry, m.index.replacements))) continue;
+      droppedUserTurns++;
+    }
+    const shedToolTokens = Math.min(shedTokens, rawTool);
+    const shedNonToolTokens = Math.max(0, shedTokens - shedToolTokens);
+    return { shedToolTokens, shedNonToolTokens, droppedUserTurns, crossedMilestones };
+  };
 
   // Slot 1: before_current_turn (keeps prior lineage, sheds trailing work)
   const bct = resolveBeforeCurrentTurnTarget(m.index, branch);
@@ -1368,6 +1443,7 @@ function selectSafeAnchorsFromMetrics(
       const isSummary = targetEntry?.type === "branch_summary";
       const segForBct = m.segments.find((s) => s.endEntryId === bct.targetId || s.baseEntryId === bct.targetId);
       if (segForBct) pinnedBaseIds.add(segForBct.baseEntryId);
+      const bctBreak = computeShedBreakdown(bct.targetId, proj.retainedUserIds, shedTokens);
       anchors.push({
         slot: "before_current_turn",
         ref: bct.targetDisplay,
@@ -1375,6 +1451,7 @@ function selectSafeAnchorsFromMetrics(
         line: targetLine,
         targetTokens,
         shedTokens,
+        ...bctBreak,
         prefixCached: proj.prefixCached,
         reason: isSummary ? "before_current_turn (keeps prior summary)" : "before_current_turn (keeps prior turns)",
         preview: segForBct?.preview ?? "",
@@ -1418,6 +1495,7 @@ function selectSafeAnchorsFromMetrics(
     else if (seg.commits > 0) reason = "after commit";
     else if (seg.isBoundary) reason = "prior summary milestone";
 
+    const phaseBreak = computeShedBreakdown(entryId, proj.retainedUserIds, shedTokens);
     phaseCandidates.push({
       slot: "clean_phase_boundary",
       ref: formatLine(seg.endLine),
@@ -1425,6 +1503,7 @@ function selectSafeAnchorsFromMetrics(
       line: seg.endLine,
       targetTokens,
       shedTokens,
+      ...phaseBreak,
       prefixCached: proj.prefixCached,
       reason,
       preview: seg.preview,
@@ -1446,7 +1525,7 @@ function selectSafeAnchorsFromMetrics(
     if (segForSlot2) pinnedBaseIds.add(segForSlot2.baseEntryId);
   }
 
-  // Slot 3: deep milestone branch_summary (when distinct and meaningfully deeper than Slot 2)
+  // Slot 3: latest distinct milestone branch_summary (never suppressed by a deeper Slot 2 anchor)
   for (let i = maxSegIdx; i >= 0; i--) {
     const seg = m.segments[i]!;
     if (!seg.isBoundary) continue;
@@ -1458,8 +1537,13 @@ function selectSafeAnchorsFromMetrics(
     const targetTokens = proj.targetTokens;
     const shedTokens = Math.max(0, m.totalTokens - targetTokens);
     if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
-    if (slot2 && shedTokens < slot2.shedTokens + 40_000) continue;
+    const redundantWithLater = anchors.some(
+      (a) => a.line >= seg.endLine && Math.abs(shedTokens - a.shedTokens) < 20_000,
+    );
+    if (redundantWithLater) continue;
     const dropsOpenRefs = computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId);
+    const msBreak = computeShedBreakdown(seg.endEntryId, proj.retainedUserIds, shedTokens);
+    const msTitle = seg.preview ? ` ("${sanitizeMetricText(seg.rawHeadline ?? seg.preview, 44)}")` : "";
     anchors.push({
       slot: "milestone_summary",
       ref: formatLine(seg.endLine),
@@ -1467,8 +1551,9 @@ function selectSafeAnchorsFromMetrics(
       line: seg.endLine,
       targetTokens,
       shedTokens,
+      ...msBreak,
       prefixCached: proj.prefixCached,
-      reason: "prior summary milestone",
+      reason: `prior milestone${msTitle}`,
       preview: seg.preview,
       dropsOpenRefs,
       score: 0,
@@ -1477,6 +1562,13 @@ function selectSafeAnchorsFromMetrics(
     pinnedBaseIds.add(seg.baseEntryId);
     break;
   }
+
+  // Order shallowest to deepest while keeping before_current_turn first
+  anchors.sort((a, b) => {
+    if (a.slot === "before_current_turn" && b.slot !== "before_current_turn") return -1;
+    if (b.slot === "before_current_turn" && a.slot !== "before_current_turn") return 1;
+    return b.line - a.line;
+  });
 
   return { anchors, slot2EntryId: slot2?.entryId ?? null, pinnedBaseIds };
 }
@@ -1521,26 +1613,41 @@ function formatOpenItemsLines(openItems?: readonly OpenLedgerItem[]): string[] {
   ];
 }
 
+function formatCrossedMilestonesClause(milestones: readonly CrossedMilestoneInfo[], includeHeadlines: boolean): string {
+  if (milestones.length === 0) return "";
+  const shown = milestones.slice(-2);
+  const fmt = (x: CrossedMilestoneInfo) => (includeHeadlines && x.headline ? `${x.ref} "${x.headline}"` : x.ref);
+  if (milestones.length <= 2) {
+    return ` · crosses prior milestones: ${shown.map(fmt).join(", ")}`;
+  }
+  return ` · crosses ${milestones.length} prior milestones (latest: ${shown.map(fmt).join(", ")})`;
+}
+
 function formatSafeAnchorsLines(
   anchors: readonly SafeAnchorRecommendation[],
   overheadTokens: number,
   totalTokens: number,
   pastRedline: boolean,
+  allMilestones: readonly CrossedMilestoneInfo[] = [],
 ): string[] {
   if (anchors.length === 0) return [];
   const header = anchors.every((a) => a.prefixCached) ? `safe anchors (prefix KV-cached):` : `safe anchors:`;
   const lines: string[] = [header];
   for (const a of anchors) {
     const cacheTag = a.prefixCached ? "cached" : "prefix changed";
+    const comp = `sheds ~${fmtK(a.shedTokens)}: ${fmtK(a.shedToolTokens)} tool, ${fmtK(a.shedNonToolTokens)} non-tool`;
+    const turns = a.droppedUserTurns > 0 ? ` · ${a.droppedUserTurns} prior user turns` : "";
+    const msWarn = formatCrossedMilestonesClause(a.crossedMilestones, true);
     const warn = a.dropsOpenRefs.length > 0 ? ` · drops open ${a.dropsOpenRefs.join(", ")}` : "";
     lines.push(
-      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (sheds ~${fmtK(a.shedTokens)} · ${cacheTag}${warn})`,
+      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (${comp}${turns} · ${cacheTag}${msWarn}${warn})`,
     );
   }
   const rootShed = Math.max(0, totalTokens - overheadTokens);
+  const rootMs = formatCrossedMilestonesClause(allMilestones, false);
   const rootNote = pastRedline
-    ? `0% cached · redline bypass`
-    : `0% cached · clean-slate reset (topic pivot, or confirm { forceRoot: true } if prompted)`;
+    ? `0% cached · redline bypass${rootMs}`
+    : `0% cached${rootMs} · clean-slate reset (topic pivot, or confirm { forceRoot: true } if prompted)`;
   lines.push(`  root  resets ancestry -> ~${fmtK(overheadTokens)} tok (sheds ~${fmtK(rootShed)} · ${rootNote})`);
   return lines;
 }
@@ -1715,7 +1822,10 @@ export function buildTurnViewportWithDiagnostics(
   const shownPrior = compactSegments(priorSegments, 5, 2, pinnedBaseIds);
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
   const openLines = formatOpenItemsLines(ambient?.openItems);
-  const anchorLines = formatSafeAnchorsLines(anchors, m.overheadTokens, m.totalTokens, pastRedline);
+  const allMilestones: CrossedMilestoneInfo[] = m.segments
+    .filter((s) => s.isBoundary && m.index.byId.get(s.endEntryId)?.type === "branch_summary")
+    .map((s) => ({ ref: formatLine(s.endLine), headline: sanitizeMetricText(s.rawHeadline ?? s.preview, 40) }));
+  const anchorLines = formatSafeAnchorsLines(anchors, m.overheadTokens, m.totalTokens, pastRedline, allMilestones);
 
   const branchHead = pastRedline
     ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (HARD REDLINE — window ceiling reached)`
@@ -1968,7 +2078,10 @@ export function evaluateMidTurnViewportWithDiagnostics(
   const shownPrior = priorSegments.length > 0 ? compactSegments(priorSegments, 4, 2, pinnedBaseIds) : [];
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
   const openLines = formatOpenItemsLines(ambient?.openItems);
-  const anchorLines = formatSafeAnchorsLines(anchors, m.overheadTokens, m.totalTokens, pastRedline);
+  const allMilestones: CrossedMilestoneInfo[] = m.segments
+    .filter((s) => s.isBoundary && m.index.byId.get(s.endEntryId)?.type === "branch_summary")
+    .map((s) => ({ ref: formatLine(s.endLine), headline: sanitizeMetricText(s.rawHeadline ?? s.preview, 40) }));
+  const anchorLines = formatSafeAnchorsLines(anchors, m.overheadTokens, m.totalTokens, pastRedline, allMilestones);
 
   const curRange = lastSeg.startLine === lastSeg.endLine ? `L${lastSeg.startLine}` : `L${lastSeg.startLine}..L${lastSeg.endLine}`;
   const curBits: string[] = [`${stepCount} ${stepCount === 1 ? "step" : "steps"}`];

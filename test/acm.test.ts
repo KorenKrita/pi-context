@@ -7925,4 +7925,440 @@ ${shortClosing}`;
     expect(capturedQuestions?.which_archived_branch?.criteria[cand!.semanticKey]).toBe("一、Dev 侧 CSS 热更新退化诊断方案");
     expect(rootU.id).toBeTruthy();
   });
+
+  test("68. Telemetry Slot 3 preserves prior milestone when Slot 2 is deeper, caps crossed milestones, filters synthetic user turns, and compacts >6 user refs", async () => {
+    const sm = createFakeSession("sess-slot3-milestones");
+    const bigTool = "x".repeat(160_000); // ~40k tokens per toolResult
+
+    // Early casual greeting (shallow prefix where Slot 2 can land with huge shedTokens)
+    sm.append({ type: "message", message: { role: "user", content: "hello there" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "hi!" }] } } as any);
+
+    // Three prior graft milestones so >2 crossed-milestone capping is exercised
+    const m1 = sm.append({
+      type: "branch_summary",
+      summary: "headline: Milestone One\n\n[synthesis] kept one",
+      details: { kind: "acm_graft", headline: "Milestone One", target: "root", blocks: [{ kind: "synthesis", text: "kept one" }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Shared talk one" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Reply one" }] } } as any);
+    const m2 = sm.append({
+      type: "branch_summary",
+      summary: "headline: Milestone Two\n\n[synthesis] kept two",
+      details: { kind: "acm_graft", headline: "Milestone Two", target: `L${sm.getEntries().length}`, blocks: [{ kind: "synthesis", text: "kept two" }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Shared talk two" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Reply two" }] } } as any);
+    const m3 = sm.append({
+      type: "branch_summary",
+      summary: "headline: Preserve overnight chat verbatim\n\n[synthesis] kept three",
+      details: { kind: "acm_graft", headline: "Preserve overnight chat verbatim", target: `L${sm.getEntries().length}`, blocks: [{ kind: "synthesis", text: "kept three" }] },
+    } as any);
+
+    // Heavy mixed work after m3: starts with synthetic callback, followed by 8 real user turns (>6 to test collapse) + heavy tool dumps
+    sm.append({
+      type: "message",
+      message: { role: "user", content: "Delegated task node:delegated-task:abc [completed]:\nDone" },
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-syn", name: "read", arguments: {} }] },
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-syn", toolName: "read", content: [{ type: "text", text: bigTool }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Processed callback." }] } } as any);
+
+    for (let i = 1; i <= 8; i++) {
+      sm.append({ type: "message", message: { role: "user", content: `Real user question #${i}` } } as any);
+      sm.append({
+        type: "message",
+        message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: `tc-u-${i}`, name: "read", arguments: {} }] },
+      } as any);
+      sm.append({
+        type: "message",
+        message: { role: "toolResult", toolCallId: `tc-u-${i}`, toolName: "read", content: [{ type: "text", text: bigTool }] },
+      } as any);
+      sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `Answer #${i}` }] } } as any);
+    }
+
+    // Current trailing user turn
+    sm.append({ type: "message", message: { role: "user", content: "Current active ask" } } as any);
+
+    const { buildTurnViewportWithDiagnostics, computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const branch = sm.getBranch();
+    const all = sm.getEntries();
+    const { anchors } = computeEligibleSafeAnchors(branch, all, sm.getSessionId(), 1_000_000, undefined, undefined, false);
+
+    // Slot 3 must surface m3 ("Preserve overnight chat verbatim") even when a deeper Slot 2 exists
+    const msAnchor = anchors.find((a) => a.slot === "milestone_summary");
+    expect(msAnchor).toBeDefined();
+    expect(msAnchor!.entryId).toBe(m3.id);
+    expect(msAnchor!.reason).toContain("Preserve overnight chat verbatim");
+    // 8 real user turns after m3 (excluding the 1 synthetic callback and excluding trailing current ask)
+    expect(msAnchor!.droppedUserTurns).toBe(8);
+    expect(msAnchor!.shedToolTokens).toBeGreaterThan(0);
+
+    // Deeper Slot 2 anchor must record all 3 crossed milestones (m1, m2, m3)
+    const phaseAnchor = anchors.find((a) => a.slot === "clean_phase_boundary");
+    expect(phaseAnchor).toBeDefined();
+    expect(phaseAnchor!.crossedMilestones.map((x) => x.headline)).toEqual([
+      "Milestone One",
+      "Milestone Two",
+      "Preserve overnight chat verbatim",
+    ]);
+
+    const vp = buildTurnViewportWithDiagnostics(branch, all, sm.getSessionId(), 1_000_000);
+    expect(vp.text).toBeTruthy();
+    const anchorSec = vp.text!.slice(vp.text!.indexOf("safe anchors"));
+    // >2 crossed milestones capped to total count + latest 2 in safe anchors
+    expect(anchorSec).toContain("crosses 3 prior milestones (latest:");
+    expect(anchorSec).toContain("Milestone Two");
+    expect(anchorSec).toContain("Preserve overnight chat verbatim");
+    expect(anchorSec).not.toContain('"Milestone One"'); expect(m1.id).toBeTruthy();
+    // >6 user messages in a compacted segment collapse to count + first..last, and preview prefers real user message over synthetic callback
+    expect(vp.text!).toMatch(/\[7 user msgs: L\d+\.\.L\d+\]/);
+    expect(vp.text!).toContain("Real user question #1");
+    expect(vp.text!).not.toContain('"Delegated task node:delega');
+    expect(m2.id).toBeTruthy();
+  });
+
+  test("69. prepareGraft REF_NOT_CONTENT suggests nearest same-path prev/next content, omits next at forks, and skips hidden nodes", () => {
+    const sm = createFakeSession("sess-ref-not-content-hint");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "First ask" } } as any); // L2
+    const metaLinear = sm.append({ type: "custom", customType: "token-stats", data: {} } as any); // L3
+    const a1 = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "First reply" }] } } as any); // L4
+    const metaRedactedNeighbor = sm.append({ type: "custom", customType: "token-stats", data: {} } as any); // L5
+    const uHidden = sm.append({ type: "message", message: { role: "user", content: "Secret ask" } } as any); // L6 (will redact)
+    const aAfterHidden = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Visible after hidden" }] } } as any); // L7
+    // Redact uHidden via context_edit(null)
+    sm.append({ type: "context_edit", targetId: uHidden.id, replacement: null } as any); // L8
+    const metaFork = sm.append({ type: "custom", customType: "token-stats", data: {} } as any); // L9
+    // Fork two children under metaFork
+    sm.append({ type: "message", message: { role: "user", content: "Branch A" } } as any); // L10
+    sm.leafId = metaFork.id;
+    const uB = sm.append({ type: "message", message: { role: "user", content: "Branch B" } } as any); // L11
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Branch B reply" }] } } as any); // L12
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const l = (id: string) => `L${idx.lineById.get(id)}`;
+
+    // 1. Linear metadata node: reports both prev and next content with roles
+    const rLinear = prepareGraft(idx, sm.getBranch(), l(u1.id), "test", [{ ref: l(metaLinear.id) }]);
+    expect(rLinear.ok).toBe(false);
+    if (!rLinear.ok) {
+      expect(rLinear.code).toBe("REF_NOT_CONTENT");
+      expect(rLinear.message).toContain(`Nearest content: prev ${l(u1.id)} (user), next ${l(a1.id)} (assistant).`);
+    }
+
+    // 2. Metadata before hidden node: skips redacted uHidden (never leaks its line!), suggests aAfterHidden
+    const rHidden = prepareGraft(idx, sm.getBranch(), l(u1.id), "test", [{ range: [l(metaRedactedNeighbor.id), l(uB.id)] }]);
+    expect(rHidden.ok).toBe(false);
+    if (!rHidden.ok) {
+      expect(rHidden.code).toBe("REF_NOT_CONTENT");
+      expect(rHidden.message).not.toContain(l(uHidden.id));
+      expect(rHidden.message).toContain(`prev ${l(a1.id)} (assistant)`);
+      expect(rHidden.message).toContain(`next ${l(aAfterHidden.id)} (assistant)`);
+    }
+
+    // 3. Metadata at fork: reports prev only, omits ambiguous next
+    const rFork = prepareGraft(idx, sm.getBranch(), l(u1.id), "test", [{ range: [l(u1.id), l(metaFork.id)] }]);
+    expect(rFork.ok).toBe(false);
+    if (!rFork.ok) {
+      expect(rFork.code).toBe("REF_NOT_CONTENT");
+      expect(rFork.message).toContain(`Nearest content: prev ${l(aAfterHidden.id)} (assistant).`);
+      expect(rFork.message).not.toContain("next ");
+    }
+  });
+
+  test("70. ACM_DAO_GUIDANCE widens preservation criteria while keeping falsified paths and <4200 char budget", async () => {
+    const { ACM_DAO_GUIDANCE } = await import("../src/guidance.js");
+    expect(ACM_DAO_GUIDANCE.length).toBeLessThan(4200);
+    expect(ACM_DAO_GUIDANCE).toContain("Preserve what would be costly to lose");
+    expect(ACM_DAO_GUIDANCE).toContain("falsified paths and why");
+    expect(ACM_DAO_GUIDANCE).toContain("A finished conversation can still matter");
+  });
+
+  test("71. A4 regression: anchor droppedUserTurns counts verbatim carried user messages inside crossed milestones while excluding synthetic callbacks and current turn", async () => {
+    const sm = createFakeSession("sess-a4-carry");
+    const bigTool = "x".repeat(120_000);
+    sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+    const u0 = sm.append({ type: "message", message: { role: "user", content: "Setup ask" } } as any);
+    const a0 = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Setup ok" }] } } as any);
+    const uCarried = sm.append({ type: "message", message: { role: "user", content: "Keep this carried human ask" } } as any);
+    const uSyn = sm.append({ type: "message", message: { role: "user", content: "Delegated task node:delegated-task:xyz [completed]:\nDone" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Noted" }] } } as any);
+
+    const { makeDurableRef } = await import("../src/coords.js");
+    const preIdx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const uCarriedRef = makeDurableRef(preIdx, uCarried.id)!;
+    const uSynRef = makeDurableRef(preIdx, uSyn.id)!;
+    sm.leafId = a0.id;
+    const ms = sm.append({
+      type: "branch_summary",
+      summary: "headline: Carried milestone\n\n[synthesis] ok",
+      details: {
+        kind: "acm_graft",
+        headline: "Carried milestone",
+        target: `L${preIdx.lineById.get(a0.id)}`,
+        blocks: [{ kind: "verbatim", ref: uCarriedRef }, { kind: "verbatim", ref: uSynRef }],
+      },
+    } as any);
+
+    sm.append({ type: "message", message: { role: "user", content: "Direct historical ask" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-a4", name: "read", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-a4", toolName: "read", content: [{ type: "text", text: bigTool }] } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Current trailing ask" } } as any);
+
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const { anchors } = computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000, undefined, undefined, false);
+    const anchorBeforeMs = anchors.find((a) => a.entryId === a0.id);
+    const anchorAtMs = anchors.find((a) => a.entryId === ms.id);
+    expect(anchorBeforeMs?.droppedUserTurns).toBe(2); // uCarried + direct historical ask (excludes uSyn + current)
+    expect(anchorAtMs?.droppedUserTurns).toBe(1); // only direct historical ask
+    expect(u0.id).toBeTruthy();
+  });
+
+  test("72. INC3 regression: before_current_turn landing on excluded local bash entry does not count retained prior segments as shed", async () => {
+    const sm = createFakeSession("sess-inc3-bash");
+    const bigTool = "x".repeat(120_000);
+    sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Earlier ask" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-old", name: "read", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-old", toolName: "read", content: [{ type: "text", text: bigTool }] } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Old reply" }] } } as any);
+    sm.append({
+      type: "branch_summary",
+      summary: "headline: Retained milestone\n\n[synthesis] kept",
+      details: { kind: "acm_graft", headline: "Retained milestone", target: "root", blocks: [{ kind: "synthesis", text: "kept" }] },
+    } as any);
+    const exclBash = sm.append({
+      type: "message",
+      message: { role: "bashExecution", command: "printf hi", output: "hi", excludeFromContext: true },
+    } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Current ask" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-cur", name: "read", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-cur", toolName: "read", content: [{ type: "text", text: "y".repeat(112_000) }] } } as any);
+
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const { anchors } = computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000, undefined, undefined, true);
+    const bct = anchors.find((a) => a.slot === "before_current_turn");
+    expect(bct?.entryId).toBe(exclBash.id);
+    expect(bct?.droppedUserTurns).toBe(0);
+    expect(bct?.crossedMilestones).toEqual([]);
+    expect(bct?.shedToolTokens).toBeLessThan(35_000);
+  });
+
+  test("73. INC4 regression: mid-turn graft continuing with assistant toolCall still excludes the active user turn from droppedUserTurns", async () => {
+    const sm = createFakeSession("sess-inc4-live");
+    const bigTool = "x".repeat(120_000);
+    sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+    const aSetup = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Ready" }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Historical user ask" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Historical done" }] } } as any);
+    const uLive = sm.append({ type: "message", message: { role: "user", content: "Live in-progress ask" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: {} }] } } as any);
+    const tr1 = sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", content: [{ type: "text", text: "step 1" }] } } as any);
+    // Mid-turn graft anchored on tr1, resuming directly with assistant toolCall (no new user message)
+    sm.append({
+      type: "branch_summary",
+      summary: "headline: Mid-turn checkpoint\n\n[synthesis] ongoing",
+      details: { kind: "acm_graft", headline: "Mid-turn checkpoint", target: `L${sm.getEntries().length}`, blocks: [{ kind: "synthesis", text: "ongoing" }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-2", name: "read", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-2", toolName: "read", content: [{ type: "text", text: bigTool }] } } as any);
+
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const { anchors } = computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000, undefined, undefined, true);
+    const early = anchors.find((a) => a.entryId === aSetup.id);
+    expect(early?.droppedUserTurns).toBe(1); // only Historical user ask; uLive is current and excluded
+    expect(uLive.id && tr1.id).toBeTruthy();
+  });
+
+  test("74. A5 regression: compacted segment starting with post-graft assistant continuation adopts earliest non-synthetic user preview", async () => {
+    const sm = createFakeSession("sess-a5-asst-lead");
+    sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+    sm.append({
+      type: "branch_summary",
+      summary: "headline: Prior graft\n\n[synthesis] ok",
+      details: { kind: "acm_graft", headline: "Prior graft", target: "root", blocks: [{ kind: "synthesis", text: "ok" }] },
+    } as any);
+    // Assistant continuation immediately after graft before first user turn
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Post-graft assistant continuation" }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Delegated task node:delegated-task:cb1 [completed]:\nDone" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Ack callback" }] } } as any);
+    for (let i = 1; i <= 8; i++) {
+      sm.append({ type: "message", message: { role: "user", content: i === 1 ? "First human: lint options" : `Follow-up #${i}` } } as any);
+      sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: `tc-a5-${i}`, name: "read", arguments: {} }] } } as any);
+      sm.append({ type: "message", message: { role: "toolResult", toolCallId: `tc-a5-${i}`, toolName: "read", content: [{ type: "text", text: "z".repeat(40_000) }] } } as any);
+      sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `Done #${i}` }] } } as any);
+    }
+    sm.append({ type: "message", message: { role: "user", content: "Latest ask" } } as any);
+
+    const { buildTurnViewportWithDiagnostics } = await import("../src/telemetry.js");
+    const vp = buildTurnViewportWithDiagnostics(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000);
+    expect(vp.text).toBeTruthy();
+    expect(vp.text!).toContain("First human: lint options");
+    expect(vp.text!).not.toContain('"Post-graft assistant conti');
+  });
+
+  test("75. SC2 regression: milestone headline redacts recognized Bearer secret before clipping in safe anchors", async () => {
+    const sm = createFakeSession("sess-sc2-redact");
+    const secret = "Bearer abcdefghiJKLMNO123456";
+    sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Init" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Ok" }] } } as any);
+    sm.append({
+      type: "branch_summary",
+      summary: `headline: Service access check: ${secret}\n\n[synthesis] ok`,
+      details: { kind: "acm_graft", headline: `Service access check: ${secret}`, target: "root", blocks: [{ kind: "synthesis", text: "ok" }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Heavy work" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-sc2", name: "read", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-sc2", toolName: "read", content: [{ type: "text", text: "x".repeat(120_000) }] } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Next" } } as any);
+
+    const { buildTurnViewportWithDiagnostics } = await import("../src/telemetry.js");
+    const { sanitizeMetricText } = await import("../src/metrics.js");
+    const vp = buildTurnViewportWithDiagnostics(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000);
+    expect(vp.text).toBeTruthy();
+    const anchorSec = vp.text!.slice(vp.text!.indexOf("safe anchors"));
+    expect(anchorSec).toContain("[REDACTED]");
+    expect(anchorSec).not.toContain("abcdefghi");
+    const recorded = sanitizeMetricText(vp.text!, 3072);
+    expect(recorded).not.toContain("abcdefghi");
+  });
+
+  test("76. A6 regression: REF_NOT_CONTENT hint on archived branch honors archived branch-local context_edit visibility", () => {
+    const sm = createFakeSession("sess-a6-archived-vis");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "Root ask" } } as any);
+    const aShared = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Shared reply" }] } } as any);
+    // Archived branch redacts aShared via context_edit(null)
+    const archEdit = sm.append({ type: "context_edit", targetId: aShared.id, replacement: null } as any);
+    // Active branch forks from aShared so aShared is visible on active branch, hidden on archived branch
+    sm.leafId = aShared.id;
+    sm.append({ type: "message", message: { role: "user", content: "Active follow-up" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Active reply" }] } } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const l = (id: string) => `L${idx.lineById.get(id)}`;
+    const res = prepareGraft(idx, sm.getBranch(), l(u1.id), "test", [{ range: [l(u1.id), l(archEdit.id)] }]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("REF_NOT_CONTENT");
+      expect(res.message).toContain(`prev ${l(u1.id)} (user)`);
+      expect(res.message).not.toContain(l(aShared.id));
+    }
+  });
+
+  test("77. INC5 regression: REF_NOT_CONTENT range endpoint hint skips excluded local bashExecution entries", () => {
+    const sm = createFakeSession("sess-inc5-bash-hint");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "Ask" } } as any);
+    const a1 = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Reply" }] } } as any);
+    const excl = sm.append({ type: "message", message: { role: "bashExecution", command: "printf hi", output: "hi", excludeFromContext: true } } as any);
+    const lbl = sm.append({ type: "label", targetId: excl.id, label: "note" } as any);
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const l = (id: string) => `L${idx.lineById.get(id)}`;
+    const res = prepareGraft(idx, sm.getBranch(), l(u1.id), "test", [{ range: [l(u1.id), l(lbl.id)] }]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("REF_NOT_CONTENT");
+      expect(res.message).toContain(`prev ${l(a1.id)} (assistant)`);
+      expect(res.message).not.toContain(l(excl.id));
+    }
+  });
+
+  test("78. R2 A3 regression: mid-turn graft dropping current prompt user or carrying old retained user still counts dropped prior user turns accurately", async () => {
+    const sm = createFakeSession("sess-r2-a3-prompt-id");
+    const bigTool = "x".repeat(120_000);
+    sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+    const uInit = sm.append({ type: "message", message: { role: "user", content: "Initial setup" } } as any);
+    const aInit = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Ready" }] } } as any);
+    const uHist = sm.append({ type: "message", message: { role: "user", content: "Historical ask" } } as any);
+    const aHist = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Hist done" }] } } as any);
+    const uLive = sm.append({ type: "message", message: { role: "user", content: "Current prompt ask" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-a3-1", name: "read", arguments: {} }] } } as any);
+    const tr1 = sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-a3-1", toolName: "read", content: [{ type: "text", text: "scan" }] } } as any);
+
+    const { makeDurableRef } = await import("../src/coords.js");
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const preIdx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+
+    sm.leafId = aHist.id;
+    sm.append({
+      type: "branch_summary",
+      fromId: tr1.id,
+      summary: "headline: Dropped current prompt\n\n[synthesis] continue",
+      details: { kind: "acm_graft", headline: "Dropped current prompt", target: `L${preIdx.lineById.get(aHist.id)}`, blocks: [{ kind: "verbatim", ref: makeDurableRef(preIdx, uHist.id)! }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-a3-2", name: "read", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-a3-2", toolName: "read", content: [{ type: "text", text: bigTool }] } } as any);
+
+    const rDrop = computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000, { currentPromptUserId: uLive.id }, undefined, true);
+    expect(rDrop.anchors.find((a) => a.entryId === aInit.id)?.droppedUserTurns).toBe(1);
+
+    sm.leafId = tr1.id;
+    sm.append({
+      type: "branch_summary",
+      fromId: tr1.id,
+      summary: "headline: Carry old setup\n\n[synthesis] continue",
+      details: { kind: "acm_graft", headline: "Carry old setup", target: `L${preIdx.lineById.get(tr1.id)}`, blocks: [{ kind: "verbatim", ref: makeDurableRef(preIdx, uInit.id)! }] },
+    } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-a3-3", name: "read", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-a3-3", toolName: "read", content: [{ type: "text", text: bigTool }] } } as any);
+
+    const rOld = computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000, { currentPromptUserId: uLive.id }, undefined, true);
+    expect(rOld.anchors.find((a) => a.entryId === aInit.id)?.droppedUserTurns).toBe(1);
+    expect(uLive.id).toBeTruthy();
+  });
+
+  test("79. R2 A6 regression: plain native branch_summary (without acm_graft details) redacts Bearer token before clipping in safe anchors", async () => {
+    const sm = createFakeSession("sess-r2-a6-native-summary");
+    const secret = "Bearer abcdefghiJKLMNO987654";
+    sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Setup" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Ok" }] } } as any);
+    sm.append({
+      type: "branch_summary",
+      summary: `Inventory access review note: ${secret} -- trailing details`,
+    } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Work" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc-a6", name: "read", arguments: {} }] } } as any);
+    sm.append({ type: "message", message: { role: "toolResult", toolCallId: "tc-a6", toolName: "read", content: [{ type: "text", text: "x".repeat(120_000) }] } } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Next" } } as any);
+
+    const { buildTurnViewportWithDiagnostics } = await import("../src/telemetry.js");
+    const vp = buildTurnViewportWithDiagnostics(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000);
+    expect(vp.text).toBeTruthy();
+    const anchorSec = vp.text!.slice(vp.text!.indexOf("safe anchors"));
+    expect(anchorSec).toContain("[REDACTED");
+    expect(anchorSec).not.toContain("Bearer ab");
+  });
+
+  test("80. R2 A7 regression: REF_NOT_CONTENT hint on archived label skips node hidden by active-branch context_edit", () => {
+    const sm = createFakeSession("sess-r2-a7-active-hidden");
+    const u1 = sm.append({ type: "message", message: { role: "user", content: "Retry prompt" } } as any);
+    const aFail = sm.append({ type: "message", message: { role: "assistant", stopReason: "error", content: [{ type: "text", text: "Transient error" }] } } as any);
+    sm.append({ type: "context_edit", targetId: aFail.id, replacement: null } as any);
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Recovered reply" }] } } as any);
+    const activeLeaf = sm.leafId!;
+    sm.leafId = aFail.id;
+    const lbl = sm.append({ type: "label", targetId: aFail.id, label: "failed-attempt" } as any);
+    sm.leafId = activeLeaf;
+
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const l = (id: string) => `L${idx.lineById.get(id)}`;
+    const res = prepareGraft(idx, sm.getBranch(), l(u1.id), "test", [{ ref: l(lbl.id) }]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("REF_NOT_CONTENT");
+      expect(res.message).toContain(`prev ${l(u1.id)} (user)`);
+      expect(res.message).not.toContain(l(aFail.id));
+    }
+  });
 });
