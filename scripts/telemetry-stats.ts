@@ -293,6 +293,11 @@ export interface AcmTelemetrySummary {
     gateScore: NumericSummary | null;
     deliveryTotal: number;
     deliveryByStatus: Array<[string, number]>;
+    shadowTotal: number;
+    shadowByOutcome: Array<[string, number]>;
+    shadowWouldHitCount: number;
+    shadowDisagreementWithLiveCount: number;
+    shadowElapsedMs: NumericSummary | null;
   };
   graftPreflight: {
     total: number;
@@ -1041,6 +1046,12 @@ export function summarizeAcmTelemetry(
     (e): e is Extract<AcmMetricRecord, { event: "archive_hints_delivery" }> =>
       e.event === "archive_hints_delivery",
   );
+  const hintShadows = events.filter(
+    (e): e is Extract<AcmMetricRecord, { event: "archive_hints_shadow_eval" }> =>
+      e.event === "archive_hints_shadow_eval",
+  );
+  const shadowWouldHits = hintShadows.filter((e) => e.outcome === "would_hit");
+  const shadowDisagreements = shadowWouldHits.filter((e) => e.liveOutcome !== "hit");
   const evalsWithCandidates = hintEvals.filter((e) => finiteNumber(e.validCandidates) && e.validCandidates > 0);
   const candidateWaits = evalsWithCandidates.filter((e) =>
     e.classifierAuthMissing !== true &&
@@ -1252,6 +1263,11 @@ export function summarizeAcmTelemetry(
       ),
       deliveryTotal: hintDeliveries.length,
       deliveryByStatus: topCounts(hintDeliveries.map((d) => d.status)),
+      shadowTotal: hintShadows.length,
+      shadowByOutcome: topCounts(hintShadows.map((e) => e.outcome), Infinity),
+      shadowWouldHitCount: shadowWouldHits.length,
+      shadowDisagreementWithLiveCount: shadowDisagreements.length,
+      shadowElapsedMs: summarizeNumbers(hintShadows.map((e) => nonnegativeNumber(e.elapsedMs))),
     },
     graftPreflight: {
       total: preflights.length,
@@ -1553,6 +1569,9 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
   }
   if (ah.deliveryTotal > 0) {
     out.push(`    Delivery status: ${fmtPairs(ah.deliveryByStatus)}`);
+  }
+  if (ah.shadowTotal > 0) {
+    out.push(`    Shadow evals (${ah.shadowTotal}): ${fmtPairs(ah.shadowByOutcome)} | would_hit=${ah.shadowWouldHitCount}, live_missed_disagreements=${ah.shadowDisagreementWithLiveCount} | ${fmtTimingSummary("shadow elapsed", ah.shadowElapsedMs)}`);
   }
 
   // [6] Jev preflight and background

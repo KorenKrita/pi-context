@@ -982,4 +982,52 @@ describe("scripts/telemetry-stats", () => {
     expect(rendered).toContain("Post-graft |err| (incl. post-barrier est, n=1)");
     expect(rendered).toContain("legacy w/ unmeasured post-barrier=1");
   });
+
+  it("summarizes archive_hints_shadow_eval outcomes and live-miss disagreements", () => {
+    const records: AcmMetricRecord[] = [
+      makeRecord({
+        event: "archive_hints_shadow_eval",
+        promptVersion: "kw-2q-v1",
+        outcome: "would_hit",
+        elapsedMs: 420,
+        evalRunId: "r1",
+        leafIdBeforeUser: "u1",
+        promptChars: 6,
+        liveOutcome: "below_threshold",
+        liveSelectedTips: [],
+        classifierProvider: "typesafe",
+        classifierModel: "azure-decision-1",
+        threshold: 0.7,
+        queryTermCount: 1,
+        matchedRefs: [{ ref: "L526", tip: "L711", matchedTerms: 1 }],
+        scores: { link: 0.92, extra: 0.85 },
+        gateScore: 0.85,
+        wouldSelectRefs: [{ ref: "L526", tip: "L711", score: 0.85 }],
+      }),
+      makeRecord({
+        event: "archive_hints_shadow_eval",
+        promptVersion: "kw-2q-v1",
+        outcome: "no_keyword_match",
+        elapsedMs: 1.5,
+        evalRunId: "r2",
+        leafIdBeforeUser: "u2",
+        promptChars: 2,
+        liveOutcome: "below_threshold",
+        liveSelectedTips: [],
+        classifierProvider: "typesafe",
+        classifierModel: "azure-decision-1",
+        threshold: 0.7,
+        queryTermCount: 0,
+        matchedRefs: [],
+        wouldSelectRefs: [],
+      }),
+    ];
+    const summary = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
+    expect(summary.archiveHints.shadowTotal).toBe(2);
+    expect(summary.archiveHints.shadowWouldHitCount).toBe(1);
+    expect(summary.archiveHints.shadowDisagreementWithLiveCount).toBe(1);
+    const rendered = formatAcmTelemetryReport(summary);
+    expect(rendered).toContain("Shadow evals (2):");
+    expect(rendered).toContain("would_hit=1, live_missed_disagreements=1");
+  });
 });

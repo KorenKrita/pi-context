@@ -13,6 +13,7 @@ import {
   getPathToEntry,
   isContentBearingEntry,
   isSyntheticUserPrompt,
+  parseLineRef,
   previewText,
   resolveDurableRefLine,
   sliceEffectiveBranch,
@@ -31,6 +32,32 @@ import { isExcludedBashExecution, type ArchiveHint } from "./telemetry.js";
 
 export type { ArchiveHint };
 
+export interface ArchiveHintsShadowConfig {
+  /** Explicit opt-in for out-of-band keyword-recall shadow evaluation (default false; never injects hints). */
+  enabled?: boolean;
+  /** Classifier provider id under Pi's modelRegistry (default "typesafe"). */
+  provider?: string;
+  /** Classifier model id (default "azure-decision-1"). */
+  model?: string;
+  /** Dual-bool threshold: both `link` and `extra` must reach this score (default 0.7). */
+  threshold?: number;
+  /** Timeout budget in ms for the background shadow call (default 4000). */
+  timeoutMs?: number;
+  /** Max archived keyword-matched snippets evaluated per turn (default 1, capped at 3). */
+  maxSnippets?: number;
+}
+
+export const ARCHIVE_HINTS_SHADOW_PROMPT_VERSION = "kw-2q-v1";
+
+export const DEFAULT_ARCHIVE_HINTS_SHADOW_CONFIG: Required<ArchiveHintsShadowConfig> = {
+  enabled: false,
+  provider: "typesafe",
+  model: "azure-decision-1",
+  threshold: 0.7,
+  timeoutMs: 4000,
+  maxSnippets: 1,
+};
+
 export interface ArchiveHintsConfig {
   /** Enable L1 archive terrain reminders via Pi's classifier registry (default true). */
   enabled?: boolean;
@@ -46,9 +73,11 @@ export interface ArchiveHintsConfig {
   maxHints?: number;
   /** Safety cap on archived branches included in a single classifier pass (default 60). */
   maxCandidates?: number;
+  /** Optional opt-in out-of-band shadow evaluation config (default disabled). */
+  shadow?: ArchiveHintsShadowConfig;
 }
 
-export const DEFAULT_ARCHIVE_HINTS_CONFIG: Required<ArchiveHintsConfig> = {
+export const DEFAULT_ARCHIVE_HINTS_CONFIG: Required<Omit<ArchiveHintsConfig, "shadow">> = {
   enabled: true,
   provider: "typesafe",
   model: "jev-latest",
@@ -57,6 +86,28 @@ export const DEFAULT_ARCHIVE_HINTS_CONFIG: Required<ArchiveHintsConfig> = {
   maxHints: 2,
   maxCandidates: 60,
 };
+
+export function resolveArchiveHintsShadowConfig(
+  explicit?: ArchiveHintsShadowConfig,
+  env: Record<string, string | undefined> = process.env,
+): Required<ArchiveHintsShadowConfig> {
+  const envEnabled = env.PI_ACM_ARCHIVE_SHADOW === "1";
+  const enabled = explicit?.enabled !== undefined ? Boolean(explicit.enabled) : envEnabled;
+  const rawThreshold = env.PI_ACM_ARCHIVE_SHADOW_THRESHOLD ? Number(env.PI_ACM_ARCHIVE_SHADOW_THRESHOLD) : NaN;
+  const envThreshold = Number.isFinite(rawThreshold) && rawThreshold > 0 && rawThreshold <= 1 ? rawThreshold : undefined;
+  const rawTimeout = env.PI_ACM_ARCHIVE_SHADOW_TIMEOUT_MS ? Number(env.PI_ACM_ARCHIVE_SHADOW_TIMEOUT_MS) : NaN;
+  const envTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.floor(rawTimeout) : undefined;
+  const maxSnippetsRaw = explicit?.maxSnippets ?? DEFAULT_ARCHIVE_HINTS_SHADOW_CONFIG.maxSnippets;
+  const maxSnippets = Math.max(1, Math.min(3, Math.floor(maxSnippetsRaw)));
+  return {
+    enabled,
+    provider: explicit?.provider ?? (env.PI_ACM_ARCHIVE_SHADOW_PROVIDER || DEFAULT_ARCHIVE_HINTS_SHADOW_CONFIG.provider),
+    model: explicit?.model ?? (env.PI_ACM_ARCHIVE_SHADOW_MODEL || DEFAULT_ARCHIVE_HINTS_SHADOW_CONFIG.model),
+    threshold: explicit?.threshold ?? envThreshold ?? DEFAULT_ARCHIVE_HINTS_SHADOW_CONFIG.threshold,
+    timeoutMs: explicit?.timeoutMs ?? envTimeout ?? DEFAULT_ARCHIVE_HINTS_SHADOW_CONFIG.timeoutMs,
+    maxSnippets,
+  };
+}
 
 export type ArchiveBranchStatus = "completed" | "paused_unfinished" | "dead_end_failed";
 
@@ -86,12 +137,15 @@ export interface ArchiveCandidate {
 
 interface ClassifierRegistryLike {
   findOfType?: (type: "classifier", provider: string, id: string) => unknown;
+  getModelsOfType?: (type: "classifier", provider?: string) => readonly unknown[];
+  getApiKeyAndHeaders?: (model: unknown) => Promise<{ ok?: boolean; headers?: Record<string, string> }>;
   classify?: (
     model: unknown,
     context: { state: JsonObject; questions: Record<string, ClassifierQuestion> },
     options?: {
       signal?: AbortSignal;
       timeoutMs?: number;
+      headers?: Record<string, string>;
     },
   ) => Promise<{
     stopReason?: string;
@@ -1772,7 +1826,7 @@ export interface EvaluateArchiveHintsInput {
   activeLeafId: string | null;
   userPrompt: string;
   ctx: ExtensionContext;
-  config: Required<ArchiveHintsConfig>;
+  config: Required<Omit<ArchiveHintsConfig, "shadow">>;
   departedBranchMeta?: ReadonlyMap<string, DepartedBranchMeta>;
 }
 
@@ -1984,4 +2038,657 @@ export async function evaluateArchiveHintsWithDiagnostics(
  */
 export async function evaluateArchiveHints(input: EvaluateArchiveHintsInput): Promise<ArchiveHint[]> {
   return (await evaluateArchiveHintsWithDiagnostics(input)).hints;
+}
+
+const SHADOW_EN_STOPWORDS = new Set([
+  "the", "and", "for", "that", "this", "with", "from", "what", "how", "why", "when", "where",
+  "are", "was", "were", "can", "could", "would", "should", "not", "just", "into", "about",
+  "have", "has", "had", "will", "does", "did", "done", "please", "help", "check", "look",
+  "continue", "next", "then", "also", "still", "more", "some", "any", "all", "here", "there",
+]);
+
+const SHADOW_CJK_STOPWORDS = new Set([
+  "什么", "怎么", "怎样", "为什么", "可以", "这个", "那个", "这些", "那些", "继续", "一下",
+  "现在", "刚才", "之前", "以后", "然后", "已经", "没有", "不是", "就是", "还是", "或者",
+  "我们", "你们", "他们", "她们", "自己", "当时", "觉得", "知道", "看看", "帮我", "好的",
+  "好吧", "谢谢", "早安", "晚安", "你好", "一下", "出来", "进去", "回来", "过去", "这里",
+  "那里", "哪里", "多少", "几个", "一样", "不同", "问题", "情况", "时候", "东西", "事情",
+]);
+
+const CJK_SPLIT_RE = /[的了是在有和与就都也很把被对从给到吗呢吧啊呀哦嘛着过跟并而但又还再说看问]/g;
+const SHADOW_PAST_MAX_CHARS = 1400;
+const SHADOW_RECENT_MAX_CHARS = 2400;
+const SHADOW_NOW_MAX_CHARS = 500;
+
+/**
+ * Extracts distinctive CJK and Latin query terms for local archive keyword recall.
+ */
+export function extractArchiveQueryTerms(rawPrompt: string): string[] {
+  const cleaned = cleanText(rawPrompt).replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const add = (t: string) => {
+    const k = t.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    terms.push(t);
+  };
+
+  // Latin / identifier tokens (length >= 3)
+  for (const m of cleaned.matchAll(/[A-Za-z0-9][A-Za-z0-9._/-]{2,}/g)) {
+    const tok = m[0]!.replace(/^[._/-]+|[._/-]+$/g, "");
+    if (tok.length < 3) continue;
+    const low = tok.toLowerCase();
+    if (SHADOW_EN_STOPWORDS.has(low) || /^\d+$/.test(low)) continue;
+    add(low);
+  }
+
+  const isCoveredByCjkStopwords = (piece: string): boolean => {
+    const n = piece.length;
+    const dp = new Array<boolean>(n + 1).fill(false);
+    dp[0] = true;
+    for (let i = 0; i < n; i++) {
+      if (!dp[i]) continue;
+      if (CJK_SPLIT_RE.test(piece[i]!)) {
+        CJK_SPLIT_RE.lastIndex = 0;
+        dp[i + 1] = true;
+      }
+      CJK_SPLIT_RE.lastIndex = 0;
+      for (let len = 2; len <= 4 && i + len <= n; len++) {
+        if (SHADOW_CJK_STOPWORDS.has(piece.slice(i, i + len))) dp[i + len] = true;
+      }
+    }
+    return dp[n] === true;
+  };
+
+  // CJK runs split on common structural/question particles so phrases like "吕芳呢？" -> "吕芳"
+  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    if (isCoveredByCjkStopwords(m[0]!)) continue;
+    const pieces = m[0]!.split(CJK_SPLIT_RE).filter((p) => p.length >= 2);
+    for (const p of pieces) {
+      if (isCoveredByCjkStopwords(p)) continue;
+      if (p.length <= 8 && !SHADOW_CJK_STOPWORDS.has(p)) {
+        add(p);
+      }
+      if (p.length > 4) {
+        // Add 2-char and 3-char sliding sub-terms for longer unpunctuated CJK phrases
+        for (let i = 0; i <= p.length - 3; i++) {
+          const tri = p.slice(i, i + 3);
+          if (!SHADOW_CJK_STOPWORDS.has(tri)) add(tri);
+        }
+        for (let i = 0; i <= p.length - 2; i++) {
+          const bi = p.slice(i, i + 2);
+          if (!SHADOW_CJK_STOPWORDS.has(bi)) add(bi);
+        }
+      }
+    }
+  }
+
+  terms.sort((a, b) => b.length - a.length);
+  return terms.slice(0, 16);
+}
+
+export interface ArchiveKeywordMatch {
+  ref: string;
+  tip: string;
+  tipLine: number;
+  line: number;
+  matchedTerms: number;
+  snippet: string;
+}
+
+/**
+ * Redaction-safe local keyword search over archived-only content entries (never touches active
+ * branch entries or branch-local hidden/redacted entries).
+ */
+export function findArchiveKeywordMatches(
+  allEntries: readonly SessionEntry[],
+  activeBranch: readonly SessionEntry[],
+  sessionId: string,
+  activeLeafId: string | null,
+  rawPrompt: string,
+  maxSnippets = 1,
+  maxCandidates = DEFAULT_ARCHIVE_HINTS_CONFIG.maxCandidates,
+): { queryTermCount: number; totalArchivedTips: number; matches: ArchiveKeywordMatch[] } {
+  const terms = extractArchiveQueryTerms(rawPrompt);
+  const { index, candidates, totalArchivedTips } = buildArchiveCandidatesInternal(
+    allEntries,
+    activeBranch,
+    sessionId,
+    activeLeafId,
+    maxCandidates,
+    undefined,
+    false,
+  );
+  if (terms.length === 0 || candidates.length === 0) {
+    return { queryTermCount: terms.length, totalArchivedTips, matches: [] };
+  }
+
+  const activeSet = new Set(activeBranch.map((e) => e.id));
+  const bestByEntry = new Map<
+    string,
+    {
+      entry: SessionEntry;
+      line: number;
+      tip: string;
+      tipLine: number;
+      headline?: string;
+      matchedTerms: number;
+      weight: number;
+      firstHitPos: number;
+      text: string;
+      role: string;
+      branchIdx: SessionIndex;
+      tipEffective: readonly SessionEntry[];
+      posInEffective: number;
+    }
+  >();
+
+  for (const cand of candidates) {
+    const tipId = index.idByLine.get(cand.tipLine);
+    const tipEntry = tipId ? index.byId.get(tipId) : undefined;
+    if (!tipEntry) continue;
+    const rawPath = getPathToEntry(index.byId, tipEntry.id);
+    const branchIdx = createBranchIndexView(index, rawPath);
+    const readFreshness = buildAcmReadFreshnessIndex(rawPath);
+    const effective = sliceEffectiveBranch(rawPath);
+
+    for (let i = 0; i < effective.length; i++) {
+      const entry = effective[i]!;
+      if (activeSet.has(entry.id)) continue;
+      if (branchIdx.hiddenIds.has(entry.id)) continue;
+      if (entry.type === "branch_summary") continue;
+      if (!isContentBearingEntry(entry) || isExcludedBashExecution(entry)) continue;
+      const role = entryRole(entry);
+      if (role === "assistant" && isGraftOnlyAssistantEntry(entry, branchIdx.replacements)) continue;
+      if (role === "toolResult" && isGraftStagedToolResult(entry, branchIdx.replacements)) continue;
+      if (role === "toolResult" && isStaleAcmReadToolResult(entry, branchIdx, readFreshness)) continue;
+
+      const text = extractNodeText(entry, branchIdx.replacements);
+      if (!text) continue;
+      const lower = text.toLowerCase();
+
+      let matchedTerms = 0;
+      let weight = 0;
+      let firstHitPos = -1;
+      for (const term of terms) {
+        const pos = lower.indexOf(term.toLowerCase());
+        if (pos >= 0) {
+          matchedTerms++;
+          weight += Math.min(8, term.length) * 2;
+          if (firstHitPos < 0 || pos < firstHitPos) firstHitPos = pos;
+        }
+      }
+      if (matchedTerms === 0) continue;
+
+      // Slight preference for human/assistant dialogue over raw tool dumps on equal term hits
+      if (role === "user" || role === "assistant") weight += 3;
+      const line = index.lineById.get(entry.id) ?? 0;
+      const prev = bestByEntry.get(entry.id);
+      if (!prev || cand.tipLine > prev.tipLine) {
+        bestByEntry.set(entry.id, {
+          entry,
+          line,
+          tip: cand.tip,
+          tipLine: cand.tipLine,
+          ...(cand.headline ? { headline: cand.headline } : {}),
+          matchedTerms,
+          weight,
+          firstHitPos,
+          text,
+          role,
+          branchIdx,
+          tipEffective: effective,
+          posInEffective: i,
+        });
+      }
+    }
+  }
+
+  const ranked = [...bestByEntry.values()].sort(
+    (a, b) =>
+      b.matchedTerms - a.matchedTerms ||
+      b.weight - a.weight ||
+      b.line - a.line,
+  );
+
+  const picked: ArchiveKeywordMatch[] = [];
+  const usedTips = new Set<string>();
+  const cap = Math.max(1, Math.min(3, Math.floor(maxSnippets)));
+  for (const item of ranked) {
+    if (picked.length >= cap) break;
+    if (usedTips.has(item.tip)) continue;
+    usedTips.add(item.tip);
+
+    // Build focused excerpt centered around the first keyword hit, plus optional visible neighbor
+    const half = 360;
+    const start = Math.max(0, item.firstHitPos - half);
+    const end = Math.min(item.text.length, start + 900);
+    const core = cleanText(item.text.slice(start, end)).replace(/\s+/g, " ").trim();
+    const parts: string[] = [`[${formatLine(item.line)} ${item.role}] ${core}`];
+
+    // Include one adjacent visible user/assistant reply if room permits
+    const neighbor = item.tipEffective[item.posInEffective + 1] ?? item.tipEffective[item.posInEffective - 1];
+    if (
+      neighbor &&
+      !activeSet.has(neighbor.id) &&
+      !item.branchIdx.hiddenIds.has(neighbor.id) &&
+      neighbor.type !== "branch_summary" &&
+      isContentBearingEntry(neighbor)
+    ) {
+      const nRole = entryRole(neighbor);
+      if (nRole === "user" || nRole === "assistant") {
+        const nText = cleanText(extractNodeText(neighbor, item.branchIdx.replacements)).replace(/\s+/g, " ").trim();
+        if (nText) {
+          parts.push(`[${formatLine(index.lineById.get(neighbor.id) ?? 0)} ${nRole}] ${clipFlex(nText, 360)}`);
+        }
+      }
+    }
+
+    picked.push({
+      ref: formatLine(item.line),
+      tip: item.tip,
+      tipLine: item.tipLine,
+      line: item.line,
+      matchedTerms: item.matchedTerms,
+      snippet: clipFlex(parts.join("\n"), SHADOW_PAST_MAX_CHARS),
+    });
+  }
+
+  return { queryTermCount: terms.length, totalArchivedTips, matches: picked };
+}
+
+function buildShadowQuestions(): Record<string, ClassifierQuestion> {
+  return {
+    link: {
+      type: "bool",
+      instructions: "`now` 更可能是在接 `past` 里的具体人、梗、发现或未说完的话吗？",
+      criteria: {
+        true: "在延续或追问这段具体经历，简短接梗也算",
+        false: "只是同词、泛泛寒暄、新话题或指向 recent 中的不同对象",
+      },
+    },
+    extra: {
+      type: "bool",
+      instructions: "`past` 提供了 `recent` 缺少的、会改变对 `now` 的理解的具体信息吗？",
+      criteria: {
+        true: "过去片段能补上这句话所指的具体背景",
+        false: "只靠最近几句就已能理解，或过去片段与当前问题无关",
+      },
+    },
+  };
+}
+
+interface AcmReadFreshnessIndex {
+  posById: Map<string, number>;
+  latestEditPosByTarget: Map<string, number>;
+}
+
+function buildAcmReadFreshnessIndex(rawPath: readonly SessionEntry[]): AcmReadFreshnessIndex {
+  const posById = new Map<string, number>();
+  const latestEditPosByTarget = new Map<string, number>();
+  for (let i = 0; i < rawPath.length; i++) {
+    const e = rawPath[i]!;
+    posById.set(e.id, i);
+    const raw = e as unknown as { type?: unknown; targetId?: unknown };
+    if (raw.type === "context_edit" && typeof raw.targetId === "string") {
+      latestEditPosByTarget.set(raw.targetId, i);
+    }
+  }
+  return { posById, latestEditPosByTarget };
+}
+
+function extractAcmReadSourceRefs(entry: SessionEntry): string[] {
+  if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
+  const msg = entry.message as { toolName?: unknown; details?: { ref?: unknown }; content?: unknown };
+  if (msg.toolName !== "acm_read") return [];
+  const refs = new Set<string>();
+  if (typeof msg.details?.ref === "string") refs.add(msg.details.ref);
+  if (Array.isArray(msg.content)) {
+    const textPart = msg.content.find((p): p is { type: "text"; text: string } =>
+      Boolean(
+        p &&
+          typeof p === "object" &&
+          (p as { type?: unknown }).type === "text" &&
+          typeof (p as { text?: unknown }).text === "string",
+      ),
+    );
+    if (textPart) {
+      try {
+        const parsed = JSON.parse(textPart.text) as {
+          ref?: unknown;
+          callRef?: unknown;
+          adjacent?: { prev?: { ref?: unknown }; next?: { ref?: unknown } };
+        };
+        if (typeof parsed?.ref === "string") refs.add(parsed.ref);
+        if (typeof parsed?.callRef === "string") refs.add(parsed.callRef);
+        if (typeof parsed?.adjacent?.prev?.ref === "string") refs.add(parsed.adjacent.prev.ref);
+        if (typeof parsed?.adjacent?.next?.ref === "string") refs.add(parsed.adjacent.next.ref);
+      } catch {
+        // ignore non-JSON content
+      }
+    }
+  }
+  return [...refs];
+}
+
+function isStaleAcmReadToolResult(
+  entry: SessionEntry,
+  branchIdx: SessionIndex,
+  freshness: AcmReadFreshnessIndex,
+  effectiveReadPos?: number,
+  visited = new Set<string>(),
+): boolean {
+  if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
+  if (branchIdx.replacements.has(entry.id)) return false;
+  const msg = entry.message as { toolName?: unknown };
+  if (msg.toolName !== "acm_read") return false;
+  if (visited.has(entry.id)) return false;
+  visited.add(entry.id);
+
+  const ownPos = freshness.posById.get(entry.id);
+  const readPos =
+    effectiveReadPos !== undefined && ownPos !== undefined
+      ? Math.min(effectiveReadPos, ownPos)
+      : (effectiveReadPos ?? ownPos);
+
+  const rawRefs = extractAcmReadSourceRefs(entry);
+  for (const rawRef of rawRefs) {
+    const line = parseLineRef(rawRef);
+    if (line === null) continue;
+    const srcId = branchIdx.idByLine.get(line);
+    if (!srcId) continue;
+    if (branchIdx.hiddenIds.has(srcId)) return true;
+    const editPos = freshness.latestEditPosByTarget.get(srcId);
+    if (editPos !== undefined) {
+      if (readPos === undefined || editPos > readPos) return true;
+    } else if (branchIdx.replacements.has(srcId)) {
+      return true;
+    }
+    const srcEntry = branchIdx.byId.get(srcId);
+    if (srcEntry && isStaleAcmReadToolResult(srcEntry, branchIdx, freshness, readPos, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCloneableSystemOneBase(m: unknown, provider: string): m is { provider: string; api: string; id: string; name?: string } {
+  if (!m || typeof m !== "object") return false;
+  const cand = m as { provider?: unknown; api?: unknown; id?: unknown };
+  return (
+    cand.provider === provider &&
+    (cand.api === "typesafe-system-one" || cand.api === "cloudflare-workers-ai-system-one") &&
+    typeof cand.id === "string"
+  );
+}
+
+function resolveShadowClassifierModel(
+  registry: ClassifierRegistryLike,
+  provider: string,
+  modelId: string,
+): { model: unknown; fallbackBase?: unknown } | undefined {
+  if (typeof registry.findOfType === "function") {
+    try {
+      const exact = registry.findOfType("classifier", provider, modelId);
+      if (exact) return { model: exact };
+    } catch {
+      // fall through to same-provider System One catalog lookup
+    }
+  }
+  if (typeof registry.getModelsOfType === "function") {
+    try {
+      const list = registry.getModelsOfType("classifier", provider);
+      const base = list.find((m) => isCloneableSystemOneBase(m, provider));
+      if (base) return { model: { ...base, id: modelId }, fallbackBase: base };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export interface EvaluateArchiveHintsShadowInput {
+  allEntries: readonly SessionEntry[];
+  activeBranch: readonly SessionEntry[];
+  sessionId: string;
+  activeLeafId: string | null;
+  userPrompt: string;
+  ctx: ExtensionContext;
+  config: Required<ArchiveHintsShadowConfig>;
+  maxCandidates?: number;
+  signal?: AbortSignal;
+}
+
+export interface EvaluateArchiveHintsShadowResult {
+  promptVersion: string;
+  outcome:
+    | "would_hit"
+    | "below_threshold"
+    | "no_keyword_match"
+    | "no_candidates"
+    | "skipped_disabled"
+    | "no_classifier"
+    | "timeout"
+    | "error"
+    | "bad_response"
+    | "aborted";
+  elapsedMs: number;
+  classifierProvider: string;
+  classifierModel: string;
+  threshold: number;
+  queryTermCount: number;
+  matchedRefs: Array<{ ref: string; tip: string; matchedTerms: number }>;
+  scores?: { link: number; extra: number };
+  gateScore?: number;
+  wouldSelectRefs: Array<{ ref: string; tip: string; score: number }>;
+  stopReason?: string;
+  classifierAuthMissing?: true;
+  errorMessage?: string;
+}
+
+/**
+ * Out-of-band opt-in shadow evaluator: combines redaction-safe local keyword recall over archived
+ * branches with a 2-question decision model check. Never mutates context or injects hints.
+ */
+export async function evaluateArchiveHintsShadow(
+  input: EvaluateArchiveHintsShadowInput,
+): Promise<EvaluateArchiveHintsShadowResult> {
+  const startedAt = performance.now();
+  const base = {
+    promptVersion: ARCHIVE_HINTS_SHADOW_PROMPT_VERSION,
+    classifierProvider: input.config.provider,
+    classifierModel: input.config.model,
+    threshold: input.config.threshold,
+  };
+  const finish = (
+    extra: Omit<
+      EvaluateArchiveHintsShadowResult,
+      "promptVersion" | "elapsedMs" | "classifierProvider" | "classifierModel" | "threshold"
+    >,
+  ): EvaluateArchiveHintsShadowResult => ({
+    ...base,
+    ...extra,
+    elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
+  });
+
+  if (!input.config.enabled) {
+    return finish({ outcome: "skipped_disabled", queryTermCount: 0, matchedRefs: [], wouldSelectRefs: [] });
+  }
+  if (input.signal?.aborted) {
+    return finish({ outcome: "aborted", queryTermCount: 0, matchedRefs: [], wouldSelectRefs: [] });
+  }
+
+  const { queryTermCount, totalArchivedTips, matches } = findArchiveKeywordMatches(
+    input.allEntries,
+    input.activeBranch,
+    input.sessionId,
+    input.activeLeafId,
+    input.userPrompt,
+    input.config.maxSnippets,
+    input.maxCandidates ?? DEFAULT_ARCHIVE_HINTS_CONFIG.maxCandidates,
+  );
+  if (totalArchivedTips === 0) {
+    return finish({ outcome: "no_candidates", queryTermCount, matchedRefs: [], wouldSelectRefs: [] });
+  }
+  if (matches.length === 0) {
+    return finish({ outcome: "no_keyword_match", queryTermCount, matchedRefs: [], wouldSelectRefs: [] });
+  }
+
+  const matchedRefs = matches.map((m) => ({ ref: m.ref, tip: m.tip, matchedTerms: m.matchedTerms }));
+  const registry = (input.ctx as { modelRegistry?: unknown }).modelRegistry as ClassifierRegistryLike | undefined;
+  if (!registry || typeof registry.classify !== "function") {
+    return finish({ outcome: "no_classifier", queryTermCount, matchedRefs, wouldSelectRefs: [] });
+  }
+  const resolvedModel = resolveShadowClassifierModel(
+    registry,
+    input.config.provider,
+    input.config.model,
+  );
+  if (!resolvedModel) {
+    return finish({ outcome: "no_classifier", queryTermCount, matchedRefs, wouldSelectRefs: [] });
+  }
+  const model = resolvedModel.model;
+  let fallbackHeaders: Record<string, string> | undefined;
+  if (resolvedModel.fallbackBase && typeof registry.getApiKeyAndHeaders === "function") {
+    try {
+      const auth = await registry.getApiKeyAndHeaders(resolvedModel.fallbackBase);
+      if (auth?.ok && auth.headers && Object.keys(auth.headers).length > 0) {
+        fallbackHeaders = auth.headers;
+      }
+    } catch {
+      // ignore; classify() handles auth resolution directly
+    }
+  }
+
+  const index = buildSessionIndex(input.allEntries, input.sessionId, input.activeBranch);
+  const activeData = extractActiveBranchData(index, input.activeBranch, L1_TIER_STANDARD, false);
+  const recentLines: string[] = [];
+  for (const t of activeData.recentTurns.slice(-3)) {
+    if (t.user) recentLines.push(`user: ${t.user}`);
+    if (t.asst) recentLines.push(`assistant: ${t.asst}`);
+  }
+  const recent = clipFlex(recentLines.join("\n") || "(empty)", SHADOW_RECENT_MAX_CHARS);
+  const now = clipFlex(cleanText(input.userPrompt).replace(/\s+/g, " ").trim(), SHADOW_NOW_MAX_CHARS);
+  const includedMatches: ArchiveKeywordMatch[] = [];
+  const pastParts: string[] = [];
+  let usedChars = 0;
+  const sep = "\n---\n";
+  for (const m of matches) {
+    const prefixLen = pastParts.length > 0 ? sep.length : 0;
+    const remaining = SHADOW_PAST_MAX_CHARS - usedChars - prefixLen;
+    if (remaining < 40) break;
+    const clipped = clipFlex(m.snippet, remaining);
+    if (!clipped) break;
+    pastParts.push(clipped);
+    usedChars += prefixLen + clipped.length;
+    includedMatches.push(m);
+  }
+  const past = pastParts.join(sep);
+  const state: JsonObject = { now, recent, past };
+  const questions = buildShadowQuestions();
+
+  const ac = new AbortController();
+  const onParentAbort = () => ac.abort();
+  if (input.signal) {
+    if (input.signal.aborted) ac.abort();
+    else input.signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  type ShadowRace =
+    | { kind: "aborted" }
+    | { kind: "timeout" }
+    | { kind: "error"; errorMessage: string }
+    | { kind: "bad_response"; stopReason?: string; classifierAuthMissing?: true }
+    | { kind: "scored"; stopReason: string; link: number; extra: number };
+
+  const deadline = new Promise<ShadowRace>((resolve) => {
+    timer = setTimeout(() => {
+      ac.abort();
+      resolve(input.signal?.aborted ? { kind: "aborted" } : { kind: "timeout" });
+    }, input.config.timeoutMs);
+  });
+
+  const call = (async (): Promise<ShadowRace> => {
+    const res = await registry.classify!(
+      model,
+      { state, questions },
+      {
+        signal: ac.signal,
+        timeoutMs: input.config.timeoutMs,
+        ...(fallbackHeaders ? { headers: fallbackHeaders } : {}),
+      },
+    );
+    if (input.signal?.aborted) return { kind: "aborted" };
+    if (!res || res.stopReason !== "stop" || !res.answers) {
+      return {
+        kind: "bad_response",
+        ...(typeof res?.stopReason === "string" ? { stopReason: res.stopReason } : {}),
+        ...(res?.stopReason === "error" && res.errorMessage === `Provider is not configured: ${input.config.provider}`
+          ? { classifierAuthMissing: true }
+          : {}),
+      };
+    }
+    const readStrictBool = (key: string): number | null => {
+      const ans = res.answers?.[key];
+      if (ans && ans.type === "bool" && typeof ans.probability === "number" && Number.isFinite(ans.probability) && ans.probability >= 0 && ans.probability <= 1) {
+        return ans.probability;
+      }
+      return null;
+    };
+    const link = readStrictBool("link");
+    const extra = readStrictBool("extra");
+    if (link === null || extra === null) {
+      return { kind: "bad_response", stopReason: res.stopReason };
+    }
+    return { kind: "scored", stopReason: res.stopReason, link, extra };
+  })().catch((err): ShadowRace => {
+    if (input.signal?.aborted) return { kind: "aborted" };
+    return { kind: "error", errorMessage: err instanceof Error ? err.message : String(err) };
+  });
+
+  try {
+    const raced = await Promise.race([call, deadline]);
+    if (raced.kind === "aborted") {
+      return finish({ outcome: "aborted", queryTermCount, matchedRefs, wouldSelectRefs: [] });
+    }
+    if (raced.kind === "timeout") {
+      return finish({ outcome: "timeout", queryTermCount, matchedRefs, wouldSelectRefs: [] });
+    }
+    if (raced.kind === "error") {
+      return finish({ outcome: "error", queryTermCount, matchedRefs, wouldSelectRefs: [], errorMessage: raced.errorMessage });
+    }
+    if (raced.kind === "bad_response") {
+      return finish({
+        outcome: "bad_response",
+        queryTermCount,
+        matchedRefs,
+        wouldSelectRefs: [],
+        ...(raced.stopReason !== undefined ? { stopReason: raced.stopReason } : {}),
+        ...(raced.classifierAuthMissing ? { classifierAuthMissing: true } : {}),
+      });
+    }
+    const rawGate = Math.min(raced.link, raced.extra);
+    const wouldHit = raced.link >= input.config.threshold && raced.extra >= input.config.threshold;
+    const link = Math.round(raced.link * 10_000) / 10_000;
+    const extra = Math.round(raced.extra * 10_000) / 10_000;
+    const gateScore = Math.round(rawGate * 10_000) / 10_000;
+    const wouldSelectRefs = wouldHit
+      ? includedMatches.map((m) => ({ ref: m.ref, tip: m.tip, score: gateScore }))
+      : [];
+    return finish({
+      outcome: wouldHit ? "would_hit" : "below_threshold",
+      queryTermCount,
+      matchedRefs,
+      scores: { link, extra },
+      gateScore,
+      wouldSelectRefs,
+      stopReason: raced.stopReason,
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (input.signal) input.signal.removeEventListener("abort", onParentAbort);
+  }
 }

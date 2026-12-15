@@ -163,6 +163,38 @@ export type AcmMetricEvent =
       errorMessage?: string;
     }
   | {
+      event: "archive_hints_shadow_eval";
+      promptVersion: string;
+      outcome:
+        | "would_hit"
+        | "below_threshold"
+        | "no_keyword_match"
+        | "no_candidates"
+        | "skipped_disabled"
+        | "no_classifier"
+        | "timeout"
+        | "error"
+        | "bad_response"
+        | "aborted";
+      elapsedMs: number;
+      evalRunId: string;
+      leafIdBeforeUser: string | null;
+      promptChars: number;
+      liveOutcome: string;
+      liveSelectedTips: string[];
+      classifierProvider: string;
+      classifierModel: string;
+      threshold: number;
+      queryTermCount: number;
+      matchedRefs: Array<{ ref: string; tip: string; matchedTerms: number }>;
+      scores?: { link: number; extra: number };
+      gateScore?: number;
+      wouldSelectRefs: Array<{ ref: string; tip: string; score: number }>;
+      stopReason?: string;
+      classifierAuthMissing?: true;
+      errorMessage?: string;
+    }
+  | {
       event: "archive_hints_delivery";
       status: "delivered" | "cache_miss" | "prompt_mismatch" | "leaf_mismatch" | "dropped_non_user_tail";
       evalRunId?: string;
@@ -511,6 +543,7 @@ export class AcmMetricsWriter {
           ? { ...ev, viewText: sanitizeMetricText(ev.viewText, this.maxViewChars) }
           : ev;
       case "archive_hints_eval":
+      case "archive_hints_shadow_eval":
       case "graft_preflight":
       case "ambient_jev_eval":
         return ev.errorMessage !== undefined

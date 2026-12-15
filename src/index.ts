@@ -63,11 +63,14 @@ import {
 } from "./ambient-jev.js";
 import {
   DEFAULT_ARCHIVE_HINTS_CONFIG,
+  evaluateArchiveHintsShadow,
   evaluateArchiveHintsWithDiagnostics,
   isSyntheticUserPrompt,
   normalizePromptKey,
+  resolveArchiveHintsShadowConfig,
   type ArchiveHint,
   type ArchiveHintsConfig,
+  type ArchiveHintsShadowConfig,
 } from "./archive-hints.js";
 import {
   buildTurnViewportWithDiagnostics,
@@ -117,16 +120,26 @@ export {
   type ProjectAcmContextDiagnostics,
 } from "./graft.js";
 export {
+  ARCHIVE_HINTS_SHADOW_PROMPT_VERSION,
   buildActiveBranchSummary,
   buildArchiveCandidates,
   DEFAULT_ARCHIVE_HINTS_CONFIG,
+  DEFAULT_ARCHIVE_HINTS_SHADOW_CONFIG,
   evaluateArchiveHints,
+  evaluateArchiveHintsShadow,
   evaluateArchiveHintsWithDiagnostics,
+  extractArchiveQueryTerms,
+  findArchiveKeywordMatches,
+  resolveArchiveHintsShadowConfig,
   selectArchiveHints,
   type ArchiveCandidate,
   type ArchiveHint,
   type ArchiveHintsConfig,
+  type ArchiveHintsShadowConfig,
+  type ArchiveKeywordMatch,
   type EvaluateArchiveHintsDiagnostics,
+  type EvaluateArchiveHintsShadowInput,
+  type EvaluateArchiveHintsShadowResult,
 } from "./archive-hints.js";
 export {
   buildTurnViewport,
@@ -729,10 +742,12 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     ...opts.telemetry,
   };
   const disableTelemetry = opts.disableTelemetry === true;
-  const archiveHintsCfg: Required<ArchiveHintsConfig> = {
+  const { shadow: explicitShadow, ...archiveHintsRest } = opts.archiveHints ?? {};
+  const archiveHintsCfg: Required<Omit<ArchiveHintsConfig, "shadow">> = {
     ...DEFAULT_ARCHIVE_HINTS_CONFIG,
-    ...opts.archiveHints,
+    ...archiveHintsRest,
   };
+  const archiveHintsShadowCfg: Required<ArchiveHintsShadowConfig> = resolveArchiveHintsShadowConfig(explicitShadow);
   const metricsWriter = new AcmMetricsWriter(opts.metrics);
   const procId = createBootProcId();
 
@@ -742,7 +757,17 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
     const archiveHintCache = new WeakMap<object, CachedArchiveHints>();
     const archiveHintEpoch = new WeakMap<object, number>();
+    const activeShadowControllers = new WeakMap<object, AbortController>();
+    const activeShadowPromises = new WeakMap<object, Promise<void>>();
     const metricStates = new WeakMap<object, SessionMetricState>();
+
+    const abortActiveShadow = (smKey: object): void => {
+      const prev = activeShadowControllers.get(smKey);
+      if (prev) {
+        prev.abort();
+        activeShadowControllers.delete(smKey);
+      }
+    };
 
     const isSessionPersisted = (sm: HostSessionManager): boolean =>
       typeof sm.isPersisted === "function"
@@ -1645,6 +1670,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return sysResult;
       const smKey = sm as object;
+      abortActiveShadow(smKey);
       const state = getMetricState(smKey);
       const inputSource = state.pendingInputSource;
       state.pendingInputSource = null;
@@ -1814,6 +1840,82 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         })),
         ...(diagnostics.errorMessage !== undefined ? { errorMessage: diagnostics.errorMessage } : {}),
       });
+
+      // Opt-in out-of-band shadow evaluation: deferred off before_agent_start, never injects hints.
+      if (archiveHintsShadowCfg.enabled && metricsWriter.shouldRecord(persisted)) {
+        abortActiveShadow(smKey);
+        const shadowAc = new AbortController();
+        activeShadowControllers.set(smKey, shadowAc);
+        const capturedRunId = state.runId;
+        const capturedLeafId = leafIdBeforeUser;
+        const capturedLiveOutcome = !committed && diagnostics.outcome === "hit" ? "stale_dropped" : diagnostics.outcome;
+        const capturedLiveTips = hints.map((h) => h.tip);
+        const capturedSessionId = sm.getSessionId();
+        const capturedEnvelope = buildEnvelope(ctx, sm, {
+          entries: preEntries,
+          branch: preBranch,
+          index: preIndex,
+          leafId: capturedLeafId,
+        });
+        const shadowPromise = new Promise<void>((resolve) => {
+          setImmediate(() => {
+            void evaluateArchiveHintsShadow({
+              allEntries: preEntries,
+              activeBranch: preBranch,
+              sessionId: capturedSessionId,
+              activeLeafId: capturedLeafId,
+              userPrompt: rawPrompt,
+              ctx,
+              config: archiveHintsShadowCfg,
+              maxCandidates: archiveHintsCfg.maxCandidates,
+              signal: shadowAc.signal,
+            })
+              .then((res) => {
+                if (activeShadowControllers.get(smKey) === shadowAc) {
+                  activeShadowControllers.delete(smKey);
+                }
+                if (res.outcome === "no_candidates") return;
+                metricsWriter.record(
+                  {
+                    ...capturedEnvelope,
+                    ts: new Date().toISOString(),
+                    monoMs: Math.round(performance.now() * 100) / 100,
+                  },
+                  {
+                    event: "archive_hints_shadow_eval",
+                    promptVersion: res.promptVersion,
+                    outcome: res.outcome,
+                    elapsedMs: res.elapsedMs,
+                    evalRunId: capturedRunId ?? "",
+                    leafIdBeforeUser: capturedLeafId,
+                    promptChars: rawPrompt.length,
+                    liveOutcome: capturedLiveOutcome,
+                    liveSelectedTips: capturedLiveTips,
+                    classifierProvider: res.classifierProvider,
+                    classifierModel: res.classifierModel,
+                    threshold: res.threshold,
+                    queryTermCount: res.queryTermCount,
+                    matchedRefs: res.matchedRefs,
+                    ...(res.scores ? { scores: res.scores } : {}),
+                    ...(res.gateScore !== undefined ? { gateScore: res.gateScore } : {}),
+                    wouldSelectRefs: res.wouldSelectRefs,
+                    ...(res.stopReason !== undefined ? { stopReason: res.stopReason } : {}),
+                    ...(res.classifierAuthMissing ? { classifierAuthMissing: true } : {}),
+                    ...(res.errorMessage !== undefined ? { errorMessage: res.errorMessage } : {}),
+                  },
+                );
+              })
+              .catch(() => {
+                if (activeShadowControllers.get(smKey) === shadowAc) {
+                  activeShadowControllers.delete(smKey);
+                }
+              })
+              .finally(resolve);
+          });
+        });
+        activeShadowPromises.set(smKey, shadowPromise);
+      }
+
       return sysResult;
     });
 
@@ -1837,6 +1939,20 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               break;
             }
           }
+        }
+      } else {
+        // Cancel pending shadow if followUp or steering delivered a new user message within the same run.
+        let latestUserId: string | null = null;
+        for (let i = branch.length - 1; i >= 0; i--) {
+          const e = branch[i]!;
+          if (e.type === "message" && e.message.role === "user") {
+            latestUserId = e.id;
+            break;
+          }
+        }
+        if (latestUserId !== null && latestUserId !== state.runPromptUserId) {
+          abortActiveShadow(sm as object);
+          state.runPromptUserId = latestUserId;
         }
       }
       if (state.runExtensionUserTriggered) {
@@ -2590,6 +2706,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
 
             // Cancel stale background jobs from the departed branch and index the departed branch asynchronously.
             const persisted = isSessionPersisted(sm);
+            abortActiveShadow(sm as object);
             ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
             if (!disableTelemetry && preCommitLeafId) {
               const targetRawPath = pending.prepared.targetId
@@ -2842,6 +2959,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       });
     });
     pi.on("session_tree", (event, ctx) => {
+      const treeSm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
+      if (treeSm) abortActiveShadow(treeSm as object);
       clearPendingState("session_tree", ctx);
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return;
@@ -2899,7 +3018,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     pi.on("session_shutdown", async (event, ctx) => {
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (sm) {
+        abortActiveShadow(sm as object);
         clearPendingState("session_shutdown", ctx);
+        const pendingShadow = activeShadowPromises.get(sm as object);
+        if (pendingShadow) {
+          activeShadowPromises.delete(sm as object);
+          await pendingShadow.catch(() => undefined);
+        }
         await ambientJev.shutdown(sm as object);
         const ev = event as { reason?: string; targetSessionFile?: string };
         emitMetric(ctx, sm, {

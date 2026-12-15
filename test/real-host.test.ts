@@ -2498,4 +2498,396 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+
+  test("Archive hints shadow opt-in runs out-of-band with azure-decision-1, records content-free metric, and never injects into <acm_view>", async () => {
+    const q: ScriptedReply[] = [];
+    const seenShadowBodies: Array<Record<string, unknown>> = [];
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: {
+        enabled: true,
+        shadow: { enabled: true, model: "azure-decision-1", threshold: 0.7 },
+      } as any,
+      ambientJev: { enabled: false },
+      onSystemOne(body) {
+        if (body.model === "azure-decision-1") {
+          seenShadowBodies.push(body);
+          return {
+            link: { type: "noul", noul: 0.93 },
+            extra: { type: "noul", noul: 0.88 },
+          };
+        }
+        // Live Jev returns below_threshold on all questions
+        const qs = (body.questions ?? {}) as Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        const out: Record<string, unknown> = {};
+        for (const [k, def] of Object.entries(qs)) {
+          if (def.type === "noul") out[k] = { type: "noul", noul: 0.1 };
+          else if (def.type === "choice") {
+            const ks = Object.keys(def.criteria ?? {});
+            out[k] = { type: "choice", choice: ks[0], probabilities: Object.fromEntries(ks.map((id, i) => [id, i === 0 ? 1 : 0])), confidence: 1 };
+          }
+        }
+        return out;
+      },
+    });
+    try {
+      // Turn 1: create memorable content that will be archived
+      q.push({ text: "吕芳回主子，小阁老把路由切回 AWS 了。" });
+      await host.session.prompt("来一段大明王朝 1122");
+
+      // Turn 2: graft back to root so Turn 1 becomes an archived branch
+      q.push(
+        { tool: "acm_graft", id: "sh-g1", args: { to: "root", headline: "AWS proxy task", payload: "Continuing AWS proxy work." } },
+        { text: "Switched to AWS work." },
+      );
+      await host.session.prompt("切去干 AWS 活");
+
+      // Turn 3: ask about 吕芳 -> live Jev returns below_threshold (0 hints injected), shadow hits azure-decision-1 out-of-band
+      q.push({ text: "我查一下。" });
+      await host.session.prompt("吕芳呢？");
+
+      // Wait briefly for detached shadow promise to settle
+      for (let i = 0; i < 40; i++) {
+        if (host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "would_hit")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      expect(seenShadowBodies).toHaveLength(1);
+      expect(seenShadowBodies[0]!.model).toBe("azure-decision-1");
+      expect((seenShadowBodies[0]!.state as { past?: string }).past).toContain("吕芳");
+
+      // Verify ZERO shadow hints leaked into the actual LLM request
+      const lastLlmReq = host.llm.requests.at(-1)!;
+      expect(JSON.stringify(lastLlmReq)).not.toContain("archive_hints_shadow");
+      expect(JSON.stringify(lastLlmReq)).not.toContain("archived branches possibly relevant");
+
+      // Verify content-free shadow metric recorded with live disagreement
+      const shadowEv = host.metrics.find((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "would_hit") as any;
+      expect(shadowEv).toBeDefined();
+      expect(shadowEv.outcome).toBe("would_hit");
+      expect(shadowEv.liveOutcome).toBe("below_threshold");
+      expect(shadowEv.classifierModel).toBe("azure-decision-1");
+      expect(shadowEv.scores).toEqual({ link: 0.93, extra: 0.88 });
+      expect(shadowEv.wouldSelectRefs.length).toBe(1);
+      expect(JSON.stringify(shadowEv)).not.toContain("吕芳");
+      expect(JSON.stringify(shadowEv)).not.toContain("小阁老");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R1 A2/SC1 (real host): shadow past omits static graft headlines and stale acm_read receipts of hidden or replaced sources", async () => {
+    const q: ScriptedReply[] = [];
+    const shadowStates: Array<{ past?: string }> = [];
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: { enabled: true, shadow: { enabled: true, model: "azure-decision-1", threshold: 0.7 } } as any,
+      ambientJev: { enabled: false },
+      onSystemOne(body) {
+        if (body.model === "azure-decision-1") {
+          shadowStates.push(body.state as { past?: string });
+          return { link: { type: "noul", noul: 0.9 }, extra: { type: "noul", noul: 0.9 } };
+        }
+        return { resumes_archived: { type: "noul", noul: 0.05 }, recalls_archived: { type: "noul", noul: 0.05 }, repeats_dead_end: { type: "noul", noul: 0.05 } };
+      },
+    });
+    try {
+      q.push({ text: "ORIGINAL_PRIVATE_NOTE and PublicVisibleTag" });
+      await host.session.prompt("Seed note");
+      const srcEntry = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+      const idx0 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      const srcRef = `L${idx0.lineById.get(srcEntry.id)}`;
+
+      // Read source via real acm_read, then hide source via appendContextEdit(null)
+      q.push({ tool: "acm_read", id: "sc1-rd", args: { ref: srcRef } }, { text: "PublicVisibleTag confirmed." });
+      await host.session.prompt("Read the seed note");
+      host.sm.appendContextEdit(srcEntry.id, null);
+
+      // Graft away with a static headline containing a secret-like word that must not leak into shadow past
+      q.push(
+        { tool: "acm_graft", id: "a2-gr", args: { to: "root", headline: "StaticHeadlineSecretMint", payload: "Continuing." } },
+        { text: "Grafted." },
+      );
+      await host.session.prompt("Graft now");
+
+      q.push({ text: "Done." });
+      await host.session.prompt("PublicVisibleTag");
+      for (let i = 0; i < 40; i++) {
+        if (host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "would_hit")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(shadowStates).toHaveLength(1);
+      expect(shadowStates[0]!.past).toContain("PublicVisibleTag");
+      expect(shadowStates[0]!.past).not.toContain("ORIGINAL_PRIVATE_NOTE");
+      expect(shadowStates[0]!.past).not.toContain("StaticHeadlineSecretMint");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R1 A3/INC2 (real host): shadow resolves same-provider base model even when live Jev uses another provider or is unavailable", async () => {
+    const q: ScriptedReply[] = [];
+    const seenShadow: Array<Record<string, unknown>> = [];
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: {
+        enabled: true,
+        provider: "missing-live-provider",
+        model: "missing-live-jev",
+        shadow: { enabled: true, provider: "typesafe", model: "azure-decision-1", threshold: 0.7 },
+      } as any,
+      ambientJev: { enabled: false },
+      onSystemOne(body) {
+        seenShadow.push(body);
+        return { link: { type: "noul", noul: 0.92 }, extra: { type: "noul", noul: 0.89 } };
+      },
+    });
+    try {
+      q.push({ text: "QuokkaRouter archived finding." });
+      await host.session.prompt("Store QuokkaRouter note");
+      q.push(
+        { tool: "acm_graft", id: "a3-gr", args: { to: "root", headline: "Next work", payload: "Next." } },
+        { text: "Switched." },
+      );
+      await host.session.prompt("Switch");
+      q.push({ text: "Checking." });
+      await host.session.prompt("QuokkaRouter?");
+      for (let i = 0; i < 40; i++) {
+        if (host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "would_hit")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(seenShadow).toHaveLength(1);
+      expect(seenShadow[0]!.model).toBe("azure-decision-1");
+      const liveEv = [...host.metrics].reverse().find((m) => m.event === "archive_hints_eval") as any;
+      expect(liveEv.outcome).toBe("no_classifier");
+      const shEv = host.metrics.find((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "would_hit") as any;
+      expect(shEv.liveOutcome).toBe("no_classifier");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R1 A4/A5/INC7/SC3 (real host): shadow defers off before_agent_start, anchors envelope to origin run, and cancels on next turn or committed graft", async () => {
+    const q: ScriptedReply[] = [];
+    let releaseShadow: (() => void) | null = null;
+    const shadowArrived = new Promise<void>((resolve) => {
+      releaseShadow = resolve;
+    });
+    const shadowGate = { allow: () => {} };
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: { enabled: true, shadow: { enabled: true, model: "azure-decision-1", threshold: 0.7 } } as any,
+      ambientJev: { enabled: false },
+      async onSystemOne(body) {
+        if (body.model === "azure-decision-1") {
+          releaseShadow?.();
+          await new Promise<void>((r) => {
+            shadowGate.allow = r;
+          });
+          return { link: { type: "noul", noul: 0.95 }, extra: { type: "noul", noul: 0.95 } };
+        }
+        return { resumes_archived: { type: "noul", noul: 0.05 }, recalls_archived: { type: "noul", noul: 0.05 }, repeats_dead_end: { type: "noul", noul: 0.05 } };
+      },
+    });
+    try {
+      q.push({ text: "CatalogNeedle archived detail." });
+      await host.session.prompt("Log CatalogNeedle");
+      q.push(
+        { tool: "acm_graft", id: "sc3-g0", args: { to: "root", headline: "Work", payload: "Work." } },
+        { text: "Ready." },
+      );
+      await host.session.prompt("Reset");
+
+      // Turn 3 starts shadow (held open) and commits a graft mid-turn -> must cancel pending shadow with origin runId/boundaryId!
+      q.push(
+        { tool: "acm_graft", id: "sc3-g1", args: { to: "root", headline: "Graft while shadow pending", payload: "Moved." } },
+        { text: "Grafted again." },
+      );
+      await host.session.prompt("CatalogNeedle");
+      await Promise.race([shadowArrived, new Promise((r) => setTimeout(r, 1000))]);
+      shadowGate.allow();
+      for (let i = 0; i < 40; i++) {
+        if (host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "aborted")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const abortedEv = host.metrics.find((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "aborted") as any;
+      expect(abortedEv).toBeDefined();
+      expect(abortedEv.runId).toBe(abortedEv.evalRunId);
+      expect(abortedEv.wouldSelectRefs).toEqual([]);
+    } finally {
+      shadowGate.allow();
+      await host.dispose();
+    }
+  });
+
+  test("R2 A3/INC1 (real host): acm_read guard excludes stale adjacent/nested reads edited after read while keeping edit-before-read receipts", async () => {
+    const q: ScriptedReply[] = [];
+    const seenPasts: string[] = [];
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: { enabled: true, shadow: { enabled: true, model: "azure-decision-1", threshold: 0.7 } } as any,
+      ambientJev: { enabled: false },
+      onSystemOne(body) {
+        if (body.model === "azure-decision-1") {
+          seenPasts.push(String((body.state as { past?: string }).past ?? ""));
+          return { link: { type: "noul", noul: 0.9 }, extra: { type: "noul", noul: 0.9 } };
+        }
+        return { resumes_archived: { type: "noul", noul: 0.05 }, recalls_archived: { type: "noul", noul: 0.05 }, repeats_dead_end: { type: "noul", noul: 0.05 } };
+      },
+    });
+    try {
+      // Seed message, edit BEFORE reading (fresh receipt), and seed another message read via nested acm_read then hidden AFTER reading (stale receipt)
+      q.push({ text: "OldBeforeEdit FreshSiblingTag" });
+      await host.session.prompt("Seed fresh");
+      const freshEntry = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+      host.sm.appendContextEdit(freshEntry.id, { content: [{ type: "text", text: "RevisedFreshText FreshSiblingTag" }] });
+      const idx1 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      q.push({ tool: "acm_read", id: "r2-fresh", args: { ref: `L${idx1.lineById.get(freshEntry.id)}` } }, { text: "Read fresh." });
+      await host.session.prompt("Read revised");
+
+      q.push({ text: "StaleNestedSecret NestedTopicTag" });
+      await host.session.prompt("Seed nested");
+      const staleSrc = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant")!;
+      const idx2 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      q.push({ tool: "acm_read", id: "r2-n1", args: { ref: `L${idx2.lineById.get(staleSrc.id)}` } }, { text: "First read." });
+      await host.session.prompt("First read");
+      const firstReceipt = [...host.sm.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "toolResult" && (e.message as any).toolName === "acm_read")!;
+      const idx3 = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      q.push({ tool: "acm_read", id: "r2-n2", args: { ref: `L${idx3.lineById.get(firstReceipt.id)}` } }, { text: "Nested read." });
+      await host.session.prompt("Nested read");
+      host.sm.appendContextEdit(staleSrc.id, null);
+
+      q.push({ tool: "acm_graft", id: "r2-a3-gr", args: { to: "root", headline: "Next", payload: "Next." } }, { text: "Switched." });
+      await host.session.prompt("Graft");
+
+      // Querying StaleNestedSecret must NOT match the nested acm_read receipt
+      q.push({ text: "None." });
+      await host.session.prompt("StaleNestedSecret");
+      for (let i = 0; i < 40; i++) {
+        if (host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "no_keyword_match")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(seenPasts).toHaveLength(0);
+
+      // Querying RevisedFreshText must still recall the edit-before-read receipt
+      q.push({ text: "Found." });
+      await host.session.prompt("RevisedFreshText");
+      for (let i = 0; i < 40; i++) {
+        if (host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "would_hit")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(seenPasts).toHaveLength(1);
+      expect(seenPasts[0]).toContain("RevisedFreshText");
+      expect(seenPasts[0]).not.toContain("OldBeforeEdit");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R2 A2 (real host): catalog fallback preserves base model registered routing headers while exact registration keeps its own", async () => {
+    const q: ScriptedReply[] = [];
+    const seenHeaders: Array<string | undefined> = [];
+    const gwServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        seenHeaders.push(req.headers["x-audit-model"] as string | undefined);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ answers: { link: { type: "noul", noul: 0.91 }, extra: { type: "noul", noul: 0.88 } } }));
+      });
+    });
+    await new Promise<void>((r) => gwServer.listen(0, "127.0.0.1", () => r()));
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: {
+        enabled: true,
+        provider: "missing-live",
+        model: "missing-jev",
+        shadow: { enabled: true, provider: "typesafe", model: "azure-decision-1", threshold: 0.7 },
+      } as any,
+      ambientJev: { enabled: false },
+    });
+    try {
+      const gwPort = (gwServer.address() as { port: number }).port;
+      const baseJev = (host.modelRuntime as any).getModelOfType("classifier", "typesafe", "jev-latest");
+      host.modelRuntime.registerProvider("typesafe", {
+        models: [{ ...baseJev, baseUrl: `http://127.0.0.1:${gwPort}`, headers: { "x-audit-model": "tenant-routed" } }],
+      } as any);
+      await host.modelRuntime.refresh({ allowNetwork: false, providers: ["typesafe"] });
+
+      q.push({ text: "GatewayHeaderNeedle note." });
+      await host.session.prompt("Seed gateway");
+      q.push({ tool: "acm_graft", id: "r2-a2-gr", args: { to: "root", headline: "Next", payload: "Next." } }, { text: "Moved." });
+      await host.session.prompt("Graft");
+      q.push({ text: "Done." });
+      await host.session.prompt("GatewayHeaderNeedle?");
+      for (let i = 0; i < 40; i++) {
+        if (host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "would_hit")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(seenHeaders).toEqual(["tenant-routed"]);
+    } finally {
+      gwServer.closeAllConnections();
+      await new Promise<void>((r) => gwServer.close(() => r()));
+      await host.dispose();
+    }
+  });
+
+  test("R2 A6 (real host): queued followUp user message cancels pending shadow upon delivery without breaking tool-loop turns", async () => {
+    const q: ScriptedReply[] = [];
+    const shadowGate = { allow: () => {} };
+    let markArrived: (() => void) | null = null;
+    const arrived = new Promise<void>((r) => {
+      markArrived = r;
+    });
+    let queueFollowUpOnTree = false;
+    const queuedInTool: ExtensionFactory = (api) => {
+      api.on("tool_execution_start", async (ev) => {
+        if (queueFollowUpOnTree && ev.toolName === "acm_tree") {
+          queueFollowUpOnTree = false;
+          await arrived;
+          await host.session.prompt("Follow-up question", { streamingBehavior: "followUp" });
+        }
+      });
+    };
+    const host = await createRealPiHost({
+      queue: q,
+      extraFactories: [queuedInTool],
+      archiveHints: { enabled: true, shadow: { enabled: true, model: "azure-decision-1", threshold: 0.7 } } as any,
+      ambientJev: { enabled: false },
+      async onSystemOne(body) {
+        if (body.model === "azure-decision-1") {
+          markArrived?.();
+          await new Promise<void>((r) => {
+            shadowGate.allow = r;
+          });
+          return { link: { type: "noul", noul: 0.95 }, extra: { type: "noul", noul: 0.95 } };
+        }
+        return { resumes_archived: { type: "noul", noul: 0.05 }, recalls_archived: { type: "noul", noul: 0.05 }, repeats_dead_end: { type: "noul", noul: 0.05 } };
+      },
+    });
+    try {
+      q.push({ text: "QueuedCancelNeedle detail." });
+      await host.session.prompt("Seed");
+      q.push({ tool: "acm_graft", id: "r2-a6-gr", args: { to: "root", headline: "Next", payload: "Next." } }, { text: "Moved." });
+      await host.session.prompt("Graft");
+
+      // Turn 3 executes acm_tree while shadow HTTP is in-flight; hook queues followUp during tool_execution_start
+      queueFollowUpOnTree = true;
+      q.push({ tool: "acm_tree", id: "r2-a6-t1", args: {} }, { text: "First reply." }, { text: "Follow-up reply." });
+      await host.session.prompt("QueuedCancelNeedle");
+      shadowGate.allow();
+      for (let i = 0; i < 40; i++) {
+        if (host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "aborted")) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const aborted = host.metrics.find((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "aborted") as any;
+      expect(aborted).toBeDefined();
+      expect(aborted.wouldSelectRefs).toEqual([]);
+      expect(host.metrics.some((m) => m.event === "archive_hints_shadow_eval" && m.outcome === "would_hit")).toBe(false);
+    } finally {
+      shadowGate.allow();
+      await host.dispose();
+    }
+  });
 });

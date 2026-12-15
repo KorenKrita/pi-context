@@ -8361,4 +8361,265 @@ ${shortClosing}`;
       expect(res.message).not.toContain(l(aFail.id));
     }
   });
+
+  test("81. Archive hints shadow: opt-in config resolution, CJK/Latin term extraction, redaction-safe keyword recall, and content-free 2-question scoring", async () => {
+    const {
+      ARCHIVE_HINTS_SHADOW_PROMPT_VERSION,
+      evaluateArchiveHintsShadow,
+      extractArchiveQueryTerms,
+      findArchiveKeywordMatches,
+      resolveArchiveHintsShadowConfig,
+    } = await import("../src/archive-hints.js");
+
+    // 1. Default OFF; env opt-in works; explicit false always overrides env
+    expect(resolveArchiveHintsShadowConfig(undefined, {}).enabled).toBe(false);
+    expect(resolveArchiveHintsShadowConfig(undefined, { PI_ACM_ARCHIVE_SHADOW: "1", PI_ACM_ARCHIVE_SHADOW_MODEL: "azure-decision-1", PI_ACM_ARCHIVE_SHADOW_THRESHOLD: "0.75" })).toMatchObject({
+      enabled: true,
+      provider: "typesafe",
+      model: "azure-decision-1",
+      threshold: 0.75,
+    });
+    expect(resolveArchiveHintsShadowConfig({ enabled: false }, { PI_ACM_ARCHIVE_SHADOW: "1" }).enabled).toBe(false);
+
+    // 2. Term extraction splits Chinese particles and drops stopwords
+    expect(extractArchiveQueryTerms("吕芳呢？")).toEqual(["吕芳"]);
+    expect(extractArchiveQueryTerms("我们上午说的吕芳，当时说了什么？")).toContain("吕芳");
+    expect(extractArchiveQueryTerms("继续")).toEqual([]);
+    expect(extractArchiveQueryTerms("HTTP credit_balance_exhausted")).toContain("credit_balance_exhausted");
+
+    // 3. Redaction-safe keyword recall: matches archived non-redacted node, ignores active branch and branch-local hidden/redacted nodes
+    const sm = createFakeSession("sess-shadow-recall");
+    const rootU = sm.append({ type: "message", message: { role: "user", content: "Start session" } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "Play Ming Dynasty scene" } } as any);
+    const archA = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "吕芳回主子：小阁老把路由切回 AWS 了。" }] } } as any);
+    const secretA = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "SECRET_NEEDLE_XYZ Bearer sk-secret-1234567890123456" }] } } as any);
+    sm.append({ type: "context_edit", targetId: secretA.id, replacement: null } as any);
+    // Graft back to rootU so archU/archA/secretA are archived-only
+    sm.branchWithSummary(rootU.id, "headline: AWS task\n\n[synthesis] Continuing AWS work.", { kind: "acm_graft", headline: "AWS task", blocks: [{ kind: "synthesis", text: "Continuing AWS work." }] });
+    sm.append({ type: "message", message: { role: "user", content: "Active branch check" } } as any);
+
+    const hitRes = findArchiveKeywordMatches(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.leafId, "吕芳呢？", 1);
+    expect(hitRes.matches).toHaveLength(1);
+    const idx = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    expect(hitRes.matches[0]!.ref).toBe(`L${idx.lineById.get(archA.id)}`);
+    expect(hitRes.matches[0]!.snippet).toContain("吕芳");
+
+    // Redacted entry must NEVER match
+    const redactedRes = findArchiveKeywordMatches(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.leafId, "SECRET_NEEDLE_XYZ", 1);
+    expect(redactedRes.matches).toHaveLength(0);
+
+    // 4. 2-question evaluator: clones same-provider typesafe-system-one model when shadow model isn't registered separately, gates on min(link, extra) >= threshold
+    const seenModels: string[] = [];
+    const seenStates: unknown[] = [];
+    const fakeCtx = {
+      modelRegistry: {
+        findOfType(_type: string, provider: string, id: string) {
+          if (provider === "typesafe" && id === "jev-latest") {
+            return { provider: "typesafe", id: "jev-latest", name: "jev-latest", api: "typesafe-system-one" };
+          }
+          return undefined;
+        },
+        getModelsOfType(_type: string, provider?: string) {
+          return provider === "typesafe" ? [{ provider: "typesafe", id: "jev-latest", name: "jev-latest", api: "typesafe-system-one" }] : [];
+        },
+        async classify(model: { id: string }, req: { state: unknown }) {
+          seenModels.push(model.id);
+          seenStates.push(req.state);
+          return {
+            stopReason: "stop",
+            answers: {
+              link: { type: "bool", probability: 0.91 },
+              extra: { type: "bool", probability: 0.84 },
+            },
+          };
+        },
+      },
+    } as any;
+
+    const scored = await evaluateArchiveHintsShadow({
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(),
+      activeLeafId: sm.leafId,
+      userPrompt: "吕芳呢？",
+      ctx: fakeCtx,
+      config: resolveArchiveHintsShadowConfig({ enabled: true, model: "azure-decision-1", threshold: 0.7 }),
+    });
+    expect(seenModels).toEqual(["azure-decision-1"]);
+    expect(scored.promptVersion).toBe(ARCHIVE_HINTS_SHADOW_PROMPT_VERSION);
+    expect(scored.outcome).toBe("would_hit");
+    expect(scored.scores).toEqual({ link: 0.91, extra: 0.84 });
+    expect(scored.gateScore).toBe(0.84);
+    expect(scored.wouldSelectRefs).toHaveLength(1);
+    // Strict content-free check on result object
+    expect(JSON.stringify(scored)).not.toContain("吕芳");
+    expect(JSON.stringify(scored)).not.toContain("小阁老");
+
+    // 5. Stopword-only prompt skips classifier completely
+    const noMatch = await evaluateArchiveHintsShadow({
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(),
+      activeLeafId: sm.leafId,
+      userPrompt: "继续",
+      ctx: fakeCtx,
+      config: resolveArchiveHintsShadowConfig({ enabled: true }),
+    });
+    expect(noMatch.outcome).toBe("no_keyword_match");
+    expect(seenModels).toHaveLength(1);
+
+    // 6. Malformed classifier response yields bad_response (never silently 0)
+    const badCtx = {
+      modelRegistry: {
+        findOfType: fakeCtx.modelRegistry.findOfType,
+        getModelsOfType: fakeCtx.modelRegistry.getModelsOfType,
+        async classify() {
+          return { stopReason: "stop", answers: { link: { type: "bool", probability: 0.9 } } };
+        },
+      },
+    } as any;
+    const badRes = await evaluateArchiveHintsShadow({
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(),
+      activeLeafId: sm.leafId,
+      userPrompt: "吕芳呢？",
+      ctx: badCtx,
+      config: resolveArchiveHintsShadowConfig({ enabled: true }),
+    });
+    expect(badRes.outcome).toBe("bad_response");
+  });
+
+  test("82. R1 A1/INC1/INC3/INC5/INC6/SC2 regressions: literal env=1, disabled evaluator guard, unrounded threshold, replaced graft-only recall, composite CJK stopwords, and packed wouldSelectRefs", async () => {
+    const {
+      evaluateArchiveHintsShadow,
+      extractArchiveQueryTerms,
+      findArchiveKeywordMatches,
+      resolveArchiveHintsShadowConfig,
+    } = await import("../src/archive-hints.js");
+
+    // A1: only literal "1" enables via env; "true" stays disabled
+    expect(resolveArchiveHintsShadowConfig(undefined, { PI_ACM_ARCHIVE_SHADOW: "true" }).enabled).toBe(false);
+    expect(resolveArchiveHintsShadowConfig(undefined, { PI_ACM_ARCHIVE_SHADOW: "1" }).enabled).toBe(true);
+
+    // INC6: CJK piece fully covered by existing stopwords is dropped; piece with real topic word stays
+    expect(extractArchiveQueryTerms("继续一下")).toEqual([]);
+    expect(extractArchiveQueryTerms("吕芳一下")).toEqual(["吕芳一下"]);
+
+    // INC5: replaced graft-only assistant & staging receipt become searchable; unreplaced ones stay excluded
+    const sm = createFakeSession("sess-r1-inc5");
+    const u0 = sm.append({ type: "message", message: { role: "user", content: "Base topic" } } as any);
+    const aGraft = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "tc-g1", name: "acm_graft", arguments: { to: "root", headline: "h", payload: "p" } }] },
+    } as any);
+    const trGraft = sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "tc-g1", toolName: "acm_graft", content: [{ type: "text", text: "Graft staged -> root" }], details: { ok: true } },
+    } as any);
+    sm.append({ type: "context_edit", targetId: aGraft.id, replacement: { content: [{ type: "text", text: "RedactedCallNoteTag handoff note" }] } } as any);
+    sm.append({ type: "context_edit", targetId: trGraft.id, replacement: { content: [{ type: "text", text: "ReceiptNoteOnlyTag handoff note" }] } } as any);
+    sm.branchWithSummary(u0.id, "headline: pivot\n\n[synthesis] pivot", { kind: "acm_graft", headline: "pivot", blocks: [{ kind: "synthesis", text: "pivot" }] });
+    sm.append({ type: "message", message: { role: "user", content: "Active turn" } } as any);
+
+    expect(findArchiveKeywordMatches(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.leafId, "RedactedCallNoteTag", 1).matches).toHaveLength(1);
+    expect(findArchiveKeywordMatches(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.leafId, "ReceiptNoteOnlyTag", 1).matches).toHaveLength(1);
+
+    // INC1: public evaluator honors enabled: false without calling classify
+    let calls = 0;
+    const mockCtx = (link: number, extra: number) => ({
+      modelRegistry: {
+        findOfType(_t: string, p: string, id: string) {
+          return p === "typesafe" && id === "jev-latest" ? { provider: "typesafe", id: "jev-latest", api: "typesafe-system-one" } : undefined;
+        },
+        getModelsOfType(_t: string, p?: string) {
+          return p === "typesafe" ? [{ provider: "typesafe", id: "jev-latest", api: "typesafe-system-one" }] : [];
+        },
+        async classify() {
+          calls++;
+          return { stopReason: "stop", answers: { link: { type: "bool", probability: link }, extra: { type: "bool", probability: extra } } };
+        },
+      },
+    }) as any;
+    const disabledRes = await evaluateArchiveHintsShadow({
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(),
+      activeLeafId: sm.leafId,
+      userPrompt: "RedactedCallNoteTag",
+      ctx: mockCtx(0.95, 0.95),
+      config: resolveArchiveHintsShadowConfig({ enabled: false }),
+    });
+    expect(disabledRes.outcome).toBe("skipped_disabled");
+    expect(calls).toBe(0);
+
+    // INC3: raw unrounded probability 0.69996 < 0.7 stays below_threshold; exact 0.7 hits
+    const edgeLow = await evaluateArchiveHintsShadow({
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(),
+      activeLeafId: sm.leafId,
+      userPrompt: "RedactedCallNoteTag",
+      ctx: mockCtx(0.93, 0.69996),
+      config: resolveArchiveHintsShadowConfig({ enabled: true, threshold: 0.7 }),
+    });
+    expect(edgeLow.outcome).toBe("below_threshold");
+    expect(edgeLow.wouldSelectRefs).toEqual([]);
+    const edgeEq = await evaluateArchiveHintsShadow({
+      allEntries: sm.getEntries(),
+      activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(),
+      activeLeafId: sm.leafId,
+      userPrompt: "RedactedCallNoteTag",
+      ctx: mockCtx(0.93, 0.7),
+      config: resolveArchiveHintsShadowConfig({ enabled: true, threshold: 0.7 }),
+    });
+    expect(edgeEq.outcome).toBe("would_hit");
+    expect(edgeEq.wouldSelectRefs).toHaveLength(1);
+
+    // SC2: when maxSnippets=3 and 3 long archived branches match, only snippets actually packed into `past` appear in wouldSelectRefs
+    const smPack = createFakeSession("sess-r1-sc2");
+    const pRoot = smPack.append({ type: "message", message: { role: "user", content: "Root" } } as any);
+    for (const tag of ["BranchOne", "BranchTwo", "BranchThree"]) {
+      smPack.leafId = pRoot.id;
+      smPack.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `PackNeedle ${tag} ` + "x".repeat(950) }] } } as any);
+    }
+    smPack.leafId = pRoot.id;
+    smPack.append({ type: "message", message: { role: "user", content: "Active leaf" } } as any);
+    let sentPast = "";
+    const packCtx = {
+      modelRegistry: {
+        findOfType(_t: string, p: string, id: string) {
+          return p === "typesafe" && id === "jev-latest" ? { provider: "typesafe", id: "jev-latest", api: "typesafe-system-one" } : undefined;
+        },
+        getModelsOfType(_t: string, p?: string) {
+          return p === "typesafe" ? [{ provider: "typesafe", id: "jev-latest", api: "typesafe-system-one" }] : [];
+        },
+        async classify(_m: unknown, req: { state: { past?: string } }) {
+          sentPast = req.state.past ?? "";
+          return { stopReason: "stop", answers: { link: { type: "bool", probability: 0.93 }, extra: { type: "bool", probability: 0.93 } } };
+        },
+      },
+    } as any;
+    const packRes = await evaluateArchiveHintsShadow({
+      allEntries: smPack.getEntries(),
+      activeBranch: smPack.getBranch(),
+      sessionId: smPack.getSessionId(),
+      activeLeafId: smPack.leafId,
+      userPrompt: "PackNeedle",
+      ctx: packCtx,
+      config: resolveArchiveHintsShadowConfig({ enabled: true, maxSnippets: 3, threshold: 0.7 }),
+    });
+    expect(packRes.outcome).toBe("would_hit");
+    expect(packRes.wouldSelectRefs.length).toBeLessThan(3);
+    expect(sentPast).not.toContain("BranchOne");
+    expect(packRes.wouldSelectRefs.length).toBe(2);
+  });
+
+  test("83. R2 A4 regression: stopword coverage runs before CJK particle splitting so 问题 in 这个问题继续一下 is not split into fragments", async () => {
+    const { extractArchiveQueryTerms } = await import("../src/archive-hints.js");
+    expect(extractArchiveQueryTerms("这个问题继续一下")).toEqual([]);
+    expect(extractArchiveQueryTerms("我们的问题继续一下呢")).toEqual([]);
+    expect(extractArchiveQueryTerms("吕芳一下")).toEqual(["吕芳一下"]);
+  });
 });
