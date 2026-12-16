@@ -156,6 +156,7 @@ interface HostHarnessOptions {
   queue: ScriptedReply[];
   extraFactories?: ExtensionFactory[];
   archiveHints?: {
+    shadow?: import("../src/archive-hints.js").ArchiveHintsShadowConfig;
     enabled: boolean;
     provider?: string;
     model?: string;
@@ -2494,6 +2495,42 @@ describe("pi-context real Pi host integration regressions", () => {
       expect(a4L1Card).toBeDefined();
       expect(a4L1Card?.status).toBeUndefined();
       expect(a4L1Card?.has_open_ask).toBeUndefined();
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("Archive focus: clipped live and shadow prompts retain the speaker between two quotes", async () => {
+    const queue: ScriptedReply[] = [];
+    const seen: Record<string, string> = {};
+    const host = await createRealPiHost({
+      queue,
+      archiveHints: { enabled: true, shadow: { enabled: true, model: "azure-decision-1" } },
+      ambientJev: { enabled: false },
+      onSystemOne(body) {
+        const state = body.state as Record<string, string>;
+        if (body.model === "azure-decision-1") seen.shadow = state.now!;
+        else seen.live = state.current_user_ask!;
+        return Object.fromEntries(Object.keys(body.questions ?? {}).map(k => [k, { type: "noul", noul: 0.1 }]));
+      },
+    });
+    try {
+      queue.push({ text: "Silverleaf resistance report." });
+      await host.session.prompt("Record silverleaf resistance.");
+      queue.push({ tool: "acm_graft", id: "g-quotes", args: { to: "root", headline: "Next", payload: "New task." } }, { text: "Ready." });
+      await host.session.prompt("Switch topic.");
+      const rows = [1, 2].map(n => ({ id: `assistant-quote-${n}`, citation: { version: 1, text: `Note ${n}` } }));
+      const prompt = `Silverleaf resistance [assistant-quote-1] ${"filler ".repeat(1250)}My own conclusion [assistant-quote-2]\n\n<assistant_citations>\nThe following citations refer to earlier assistant responses.\n${JSON.stringify(rows)}\n</assistant_citations>`;
+      queue.push({ text: "Noted." });
+      await host.session.prompt(prompt);
+      for (let i = 0; i < 40 && !seen.shadow; i++) await new Promise(r => setTimeout(r, 25));
+      for (const [key, limit] of [["live", 6000], ["shadow", 500]] as const) {
+        const ask = seen[key]!;
+        expect(ask.length).toBeLessThanOrEqual(limit);
+        expect(ask).toContain("[quoted assistant: Note 1]");
+        expect(ask).toContain("My own conclusion [quoted assistant: Note 2]");
+        expect(ask.split("[quoted assistant:")).toHaveLength(3);
+      }
     } finally {
       await host.dispose();
     }

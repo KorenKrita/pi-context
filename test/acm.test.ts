@@ -8498,6 +8498,25 @@ ${shortClosing}`;
     expect(state).toContain("retry after confirmation");
     expect(state).not.toContain("REPLACED");
   });
+  test("Archive focus: choose a qualifying answer over a two-word decoy and a long repeated ask", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("mixed-answer");
+    const root = sm.append({ type: "message", message: { role: "user", content: "Start" } } as any);
+    const question = "scheduler watchdog api job lag";
+    const text = `scheduler watchdog ${"noise ".repeat(180)}api job lag: slow queue`;
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: question + " filler".repeat(110) } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Filed." }] } } as any);
+    sm.branchWithSummary(root.id, "next");
+    let excerpt = "";
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any) => {
+      excerpt = Object.values<any>(req.state.archived_branches)[0].excerpt;
+      return { stopReason: "stop", answers: {} };
+    } } } as any;
+    await evaluateArchiveHintsWithDiagnostics({ allEntries: sm.getEntries(), activeBranch: sm.getBranch(), sessionId: sm.getSessionId(),
+      activeLeafId: sm.leafId, userPrompt: question, config: DEFAULT_ARCHIVE_HINTS_CONFIG, ctx });
+    expect(excerpt).toContain("slow queue");
+  });
   test("81. Archive hints shadow: opt-in config resolution, CJK/Latin term extraction, redaction-safe keyword recall, and content-free 2-question scoring", async () => {
     const {
       ARCHIVE_HINTS_SHADOW_PROMPT_VERSION,
