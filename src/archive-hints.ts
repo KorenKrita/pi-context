@@ -382,34 +382,77 @@ export function normalizePromptKey(raw: string): string {
   return cleanText(raw).replace(/\s+/g, " ").trim();
 }
 
-// Keep the transport envelope out of recall, not out of the stored message or prompt identity.
-function citationProse(raw: string, forTerms = false): string {
-  if (!raw.includes("<assistant_citations>")) return raw;
-  const match = /\r?\n\r?\n<assistant_citations>\r?\nThe following (?:citations refer to|excerpts were selected from) earlier assistant responses\.[^\r\n]*\r?\n([\s\S]+)\r?\n<\/assistant_citations>\s*$/.exec(raw);
-  if (!match) return raw;
+// Split only the host's citation envelope; keep prompt identity and storage intact.
+type ProsePart = { text: string; quoted?: boolean };
+function citationParts(raw: string): ProsePart[] {
+  const plain = [{ text: raw }];
+  if (!raw.includes("<assistant_citations>")) return plain;
+  const match = /\r?\n\r?\n<assistant_citations>\r?\nThe following (?:citations refer to|excerpts were selected from) earlier assistant responses\.[^\r\n]*\r?\n([\s\S]+)\r?\n<\/assistant_citations>([\s\S]*)$/.exec(raw);
+  if (!match) return plain;
+  // The SDK may append resize notes and the history renderer adds one placeholder per image.
+  const suffix = match[2]!.trim().split(/\r?\n/).filter(Boolean);
+  if (suffix.some(line => !/^\[image(?: · [^\]]+ · omitted)?\]$|^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [\d.]+ to map to original image\.\]$/.test(line))) return plain;
   let rows: unknown;
   try {
     rows = JSON.parse(match[1]!);
   } catch {
-    return raw;
+    return plain;
   }
-  if (!Array.isArray(rows) || !rows.length) return raw;
+  if (!Array.isArray(rows) || !rows.length) return plain;
   const prefix = raw.slice(0, match.index);
-  const quotes = new Map<string, string>();
+  const quotes = new Map<string, ProsePart[]>();
   for (const row of rows) {
     const c = row?.citation;
     const id = row?.id;
     if (typeof id !== "string" || !/^assistant-quote-[1-9]\d*$/.test(id) || quotes.has(id) ||
         !prefix.includes(`[${id}]`) || c?.version !== 1 || typeof c.text !== "string" ||
-        (c.comment !== undefined && typeof c.comment !== "string")) return raw;
-    const comment = c.comment?.trim() ?? "";
-    quotes.set(id, forTerms ? `${comment}\n${c.text}` : `${comment}\n[quoted assistant: ${c.text}]`);
+        (c.comment !== undefined && typeof c.comment !== "string")) return plain;
+    quotes.set(id, [{ text: c.comment ?? "" }, { text: c.text, quoted: true }]);
   }
-  return prefix.replace(/\[(assistant-quote-\d+)\]/g, (marker, id) => {
-    const replacement = quotes.get(id);
-    quotes.delete(id);
-    return replacement ?? marker;
-  });
+  const parts: ProsePart[] = [];
+  let from = 0;
+  for (const marker of prefix.matchAll(/\[(assistant-quote-\d+)\]/g)) {
+    const value = quotes.get(marker[1]!);
+    if (!value) continue;
+    parts.push({ text: prefix.slice(from, marker.index) }, ...value);
+    quotes.delete(marker[1]!);
+    from = marker.index + marker[0].length;
+  }
+  parts.push({ text: prefix.slice(from) });
+  return parts;
+}
+
+const QUOTE_PREFIX = "[quoted assistant: ";
+function citationProse(raw: string, forTerms = false): string {
+  return citationParts(raw).map(p => p.quoted && !forTerms ? `${QUOTE_PREFIX}${p.text}]` : p.text).join("\n");
+}
+
+// A tail taken from inside a long quote must not read as the user's own statement.
+function clipProse(raw: string, width: number): string {
+  if (!raw.includes(QUOTE_PREFIX)) return clipFlex(raw, width);
+  const text = normalizePromptKey(raw);
+  if (text.length <= width) return text;
+  const tail = Math.floor((width - 3) / 2);
+  const start = text.length - tail;
+  const quote = text.lastIndexOf(QUOTE_PREFIX, start);
+  if (quote < 0 || text.lastIndexOf("]") < start) return clipFlex(text, width);
+  return `${text.slice(0, width - tail - 3)} … ${QUOTE_PREFIX}${text.slice(start + QUOTE_PREFIX.length)}`;
+}
+
+function focusProse(parts: ProsePart[], terms: readonly string[], width: number) {
+  if (parts.length > 1) {
+    const full = parts.map(p => p.quoted ? `${QUOTE_PREFIX}${p.text}]` : p.text).join(" ");
+    if (normalizePromptKey(full).length <= width) {
+      const score = focusedPassage(parts.map(p => p.text).join(" "), terms, width).score;
+      return { score, text: normalizePromptKey(full) };
+    }
+  }
+  let best = { score: 0, text: "" };
+  for (const part of parts) {
+    const hit = focusedPassage(part.text, terms, part.quoted ? width - QUOTE_PREFIX.length - 1 : width);
+    if (hit.score > best.score) best = part.quoted ? { ...hit, text: `${QUOTE_PREFIX}${hit.text}]` } : hit;
+  }
+  return best;
 }
 
 // Overlap windows so a cluster across a boundary can outrank a lone early mention.
@@ -504,7 +547,7 @@ function extractAssistantVisibleProse(
   if (entry.type !== "message" || entry.message.role !== "assistant") return "";
   if (replacements.has(entry.id)) {
     const rep = replacements.get(entry.id);
-    if (typeof rep === "string") return cleanText(rep).trim();
+    if (typeof rep === "string" || Array.isArray(rep)) return extractTextOnlyContent(rep);
     if (rep && typeof rep === "object") {
       const obj = rep as { content?: unknown; message?: { content?: unknown } };
       if (obj.content !== undefined) return extractTextOnlyContent(obj.content);
@@ -963,7 +1006,7 @@ function extractActiveBranchData(
   useRichExtraction = false,
 ): ActiveBranchData {
   const effective = sliceEffectiveBranch(activeBranch);
-  const clip = useRichExtraction ? clipFlex : clipText;
+  const clip = useRichExtraction ? clipProse : clipText;
   let carriedFromLastGraft: string | undefined;
 
   // 1. Scan visible branch_summary entries on effective window (newest first):
@@ -1087,14 +1130,14 @@ function renderActiveBranchWireSummary(
   if (carriedEntries.length > 0) {
     const refsObj: JsonObject = {};
     for (const [k, v] of carriedEntries) {
-      refsObj[k] = clipFlex(v, tier.activeCarriedRefChars);
+      refsObj[k] = clipProse(v, tier.activeCarriedRefChars);
     }
     out.carried_refs = refsObj;
   }
   const recentTurns: JsonObject = {};
   for (const t of data.recentTurns.slice(-tier.activeRecentTurnsMax)) {
     const turnObj: JsonObject = {
-      ...(t.user ? { user_ask: clipFlex(t.user, tier.activeTurnUserMax) } : {}),
+      ...(t.user ? { user_ask: clipProse(t.user, tier.activeTurnUserMax) } : {}),
       ...(t.asst ? { conclusion: clipTail(t.asst, tier.activeTurnAsstMax) } : {}),
       ...(t.touchedPaths.length > 0 ? { touched_paths: t.touchedPaths.map(formatPath).join(", ") } : {}),
     };
@@ -1316,7 +1359,7 @@ function buildArchiveCandidatesInternal(
 
     const exclUserRawTexts = contentExcl
       .filter((e) => entryRole(e) === "user")
-      .map((e) => citationProse(extractNodeText(e, branchIndex.replacements)))
+      .map((e) => extractNodeText(e, branchIndex.replacements))
       .filter((t) => cleanText(t).replace(/\s+/g, " ").trim().length > 0);
     const exclAsstProses = contentExcl
       .filter((e) => entryRole(e) === "assistant")
@@ -1344,7 +1387,7 @@ function buildArchiveCandidatesInternal(
           if (inheritedIds.has(uid) || branchIndex.hiddenIds.has(uid)) continue;
           const target = branchIndex.byId.get(uid);
           if (!target) continue;
-          const rawText = citationProse(extractNodeText(target, branchIndex.replacements));
+          const rawText = extractNodeText(target, branchIndex.replacements);
           if (cleanText(rawText).replace(/\s+/g, " ").trim().length === 0) continue;
           const line = branchIndex.lineById.get(uid) ?? -1;
           if (line > bestLine) {
@@ -1362,9 +1405,13 @@ function buildArchiveCandidatesInternal(
 
     // Public ArchiveCandidate fields always preserve standard 240-char / 3-error baseline defaults.
     // Rich fields are populated ONLY for internal L1 elastic tiering (rich/medium).
-    const userAsk = lastUserRaw ? clipText(lastUserRaw, L1_TIER_STANDARD.branchUserAskMax) : undefined;
-    const richUserAsk =
-      includeRichFields && lastUserRaw ? clipFlex(lastUserRaw, L1_TIER_RICH.branchUserAskMax) : undefined;
+    const userProse = lastUserRaw ? citationProse(lastUserRaw) : undefined;
+    const userAsk = userProse ? clipText(userProse, L1_TIER_STANDARD.branchUserAskMax) : undefined;
+    const richUserAsk = includeRichFields && userProse ? clipProse(userProse, L1_TIER_RICH.branchUserAskMax) : undefined;
+    // Display labels leave the classifier and reach the primary model.
+    const labelAsk = lastUserRaw && lastUserRaw !== userProse
+      ? lastUserRaw.slice(0, lastUserRaw.indexOf("<assistant_citations>")).replace(/\[assistant-quote-\d+\]/g, "").trim() || formatLine(tipLine)
+      : userAsk;
     const conclusion = lastAsstRaw
       ? extractTailConclusion(lastAsstRaw, L1_TIER_STANDARD.branchConclusionMax, false)
       : undefined;
@@ -1397,10 +1444,10 @@ function buildArchiveCandidatesInternal(
       let bestScore = 0;
       for (const [role, texts] of [["user", exclUserRawTexts], ["assistant", exclAsstProses]] as const) {
         for (const text of texts) {
-          const hit = focusedPassage(text, queryTerms, L1_TIER_MEDIUM.branchExcerptMax - 12);
-          if (hit.score <= bestScore) continue;
+          const hit = focusProse(role === "user" ? citationParts(text) : [{ text }], queryTerms, L1_TIER_MEDIUM.branchExcerptMax - 12);
+          if (hit.score <= bestScore || userAsk?.includes(hit.text) || conclusion?.includes(hit.text)) continue;
           bestScore = hit.score;
-          richExcerpt = userAsk?.includes(hit.text) || conclusion?.includes(hit.text) ? undefined : `[${role}] ${hit.text}`;
+          richExcerpt = `[${role}] ${hit.text}`;
         }
       }
     }
@@ -1413,7 +1460,7 @@ function buildArchiveCandidatesInternal(
 
     const tipStr = formatLine(tipLine);
     const asstLabel = !headline && !userAsk && lastAsstRaw ? (extractAssistantLabel(lastAsstRaw) || undefined) : undefined;
-    const labelSource = headline ?? userAsk ?? asstLabel ?? conclusion ?? excerpt ?? touchedPaths[0] ?? "";
+    const labelSource = headline ?? labelAsk ?? asstLabel ?? conclusion ?? excerpt ?? touchedPaths[0] ?? "";
     const displayLabel = previewText(labelSource, 72);
     if (!displayLabel) {
       redactedOmitted++;
@@ -1727,7 +1774,7 @@ function buildWireCard(
     ...(cand.status ? { status: cand.status } : {}),
     ...(cand.hasOpenAsk ? { has_open_ask: true } : {}),
     ...(userAskSrc
-      ? { user_ask: isStandard ? userAskSrc : clipFlex(userAskSrc, tier.branchUserAskMax) }
+      ? { user_ask: isStandard ? userAskSrc : clipProse(userAskSrc, tier.branchUserAskMax) }
       : {}),
     ...(conclusionSrc
       ? { conclusion: isStandard ? conclusionSrc : clipTail(conclusionSrc, tier.branchConclusionMax) }
@@ -1770,7 +1817,7 @@ function renderWirePayload(
   }
 
   const state: JsonObject = {
-    current_user_ask: clipFlex(rawUserAsk, tier.userPromptMax),
+    current_user_ask: clipProse(rawUserAsk, tier.userPromptMax),
     ...(pathBase ? { path_base: pathBase } : {}),
     active_branch: activeSummary,
     archived_branches: archivedMap,
@@ -2129,6 +2176,7 @@ const SHADOW_CJK_STOPWORDS = new Set([
 
 const CJK_SPLIT_RE = /[的了是在有和与就都也很把被对从给到吗呢吧啊呀哦嘛着过跟并而但又还再说看问]/g;
 const SHADOW_PAST_MAX_CHARS = 1400;
+const SHADOW_SEPARATOR = "\n---\n";
 const SHADOW_RECENT_MAX_CHARS = 2400;
 const SHADOW_NOW_MAX_CHARS = 500;
 
@@ -2222,6 +2270,7 @@ export function findArchiveKeywordMatches(
   rawPrompt: string,
   maxSnippets = 1,
   maxCandidates = DEFAULT_ARCHIVE_HINTS_CONFIG.maxCandidates,
+  remaining = Infinity,
 ): { queryTermCount: number; totalArchivedTips: number; matches: ArchiveKeywordMatch[] } {
   const terms = extractArchiveQueryTerms(rawPrompt);
   const { index, candidates, totalArchivedTips } = buildArchiveCandidatesInternal(
@@ -2277,7 +2326,7 @@ export function findArchiveKeywordMatches(
       if (role === "toolResult" && isStaleAcmReadToolResult(entry, branchIdx, readFreshness)) continue;
 
       const raw = extractNodeText(entry, branchIdx.replacements);
-      const text = role === "user" ? citationProse(raw) : raw;
+      const text = role === "user" ? citationProse(raw, true) : raw;
       if (!text) continue;
       const lower = text.toLowerCase();
 
@@ -2305,7 +2354,7 @@ export function findArchiveKeywordMatches(
           ...(cand.headline ? { headline: cand.headline } : {}),
           matchedTerms,
           weight,
-          text,
+          text: raw,
           role,
           branchIdx,
           tipEffective: effective,
@@ -2330,12 +2379,18 @@ export function findArchiveKeywordMatches(
     if (usedTips.has(item.tip)) continue;
     usedTips.add(item.tip);
 
-    const core = focusedPassage(item.text, terms, 900).text;
-    const parts: string[] = [`[${formatLine(item.line)} ${item.role}] ${core}`];
+    const label = `[${formatLine(item.line)} ${item.role}] `;
+    const width = Math.min(900, remaining - label.length);
+    if (width < 32) break;
+    const prose = item.role === "user" ? citationParts(item.text) : [{ text: item.text }];
+    const core = focusProse(prose, terms, width).text;
+    if (!core) continue;
+    const parts = [label + core];
 
     // Include one adjacent visible user/assistant reply if room permits
     const neighbor = item.tipEffective[item.posInEffective + 1] ?? item.tipEffective[item.posInEffective - 1];
     if (
+      remaining - parts[0]!.length >= 400 &&
       neighbor &&
       !activeSet.has(neighbor.id) &&
       !item.branchIdx.hiddenIds.has(neighbor.id) &&
@@ -2347,7 +2402,7 @@ export function findArchiveKeywordMatches(
         const raw = extractNodeText(neighbor, item.branchIdx.replacements);
         const nText = cleanText(nRole === "user" ? citationProse(raw) : raw).replace(/\s+/g, " ").trim();
         if (nText) {
-          parts.push(`[${formatLine(index.lineById.get(neighbor.id) ?? 0)} ${nRole}] ${clipFlex(nText, 360)}`);
+          parts.push(`[${formatLine(index.lineById.get(neighbor.id) ?? 0)} ${nRole}] ${clipProse(nText, 360)}`);
         }
       }
     }
@@ -2358,8 +2413,9 @@ export function findArchiveKeywordMatches(
       tipLine: item.tipLine,
       line: item.line,
       matchedTerms: item.matchedTerms,
-      snippet: clipFlex(parts.join("\n"), SHADOW_PAST_MAX_CHARS),
+      snippet: parts.join("\n"),
     });
+    remaining -= picked.at(-1)!.snippet.length + SHADOW_SEPARATOR.length;
   }
 
   return { queryTermCount: terms.length, totalArchivedTips, matches: picked };
@@ -2594,6 +2650,7 @@ export async function evaluateArchiveHintsShadow(
     input.userPrompt,
     input.config.maxSnippets,
     input.maxCandidates ?? DEFAULT_ARCHIVE_HINTS_CONFIG.maxCandidates,
+    SHADOW_PAST_MAX_CHARS,
   );
   if (totalArchivedTips === 0) {
     return finish({ outcome: "no_candidates", queryTermCount, matchedRefs: [], wouldSelectRefs: [] });
@@ -2635,23 +2692,9 @@ export async function evaluateArchiveHintsShadow(
     if (t.user) recentLines.push(`user: ${t.user}`);
     if (t.asst) recentLines.push(`assistant: ${t.asst}`);
   }
-  const recent = clipFlex(recentLines.join("\n") || "(empty)", SHADOW_RECENT_MAX_CHARS);
-  const now = clipFlex(cleanText(citationProse(input.userPrompt)).replace(/\s+/g, " ").trim(), SHADOW_NOW_MAX_CHARS);
-  const includedMatches: ArchiveKeywordMatch[] = [];
-  const pastParts: string[] = [];
-  let usedChars = 0;
-  const sep = "\n---\n";
-  for (const m of matches) {
-    const prefixLen = pastParts.length > 0 ? sep.length : 0;
-    const remaining = SHADOW_PAST_MAX_CHARS - usedChars - prefixLen;
-    if (remaining < 40) break;
-    const clipped = clipFlex(m.snippet, remaining);
-    if (!clipped) break;
-    pastParts.push(clipped);
-    usedChars += prefixLen + clipped.length;
-    includedMatches.push(m);
-  }
-  const past = pastParts.join(sep);
+  const recent = clipProse(recentLines.join("\n") || "(empty)", SHADOW_RECENT_MAX_CHARS);
+  const now = clipProse(citationProse(input.userPrompt), SHADOW_NOW_MAX_CHARS);
+  const past = matches.map(m => m.snippet).join(SHADOW_SEPARATOR);
   const state: JsonObject = { now, recent, past };
   const questions = buildShadowQuestions();
 
@@ -2742,7 +2785,7 @@ export async function evaluateArchiveHintsShadow(
     const extra = Math.round(raced.extra * 10_000) / 10_000;
     const gateScore = Math.round(rawGate * 10_000) / 10_000;
     const wouldSelectRefs = wouldHit
-      ? includedMatches.map((m) => ({ ref: m.ref, tip: m.tip, score: gateScore }))
+      ? matches.map((m) => ({ ref: m.ref, tip: m.tip, score: gateScore }))
       : [];
     return finish({
       outcome: wouldHit ? "would_hit" : "below_threshold",

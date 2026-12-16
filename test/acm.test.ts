@@ -8462,6 +8462,42 @@ ${shortClosing}`;
     expect(states[0]).not.toContain("SECRET");
     expect(result.hints).toEqual([]);
   });
+  test("Archive focus: attachments keep quote attribution without leaking labels or matching markup", async () => {
+    const { buildArchiveCandidates, findArchiveKeywordMatches } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("citation-attachment");
+    const root = sm.append({ type: "message", message: { role: "user", content: "Start" } } as any);
+    const row = { id: "assistant-quote-1", citation: { version: 1, messageId: "transportnonce", comment: "Note", text: "privatequote " + "filler ".repeat(200) + "silverleaf resistance 219 megohms" } };
+    const text = `Save [${row.id}]\n\n<assistant_citations>\nThe following citations refer to earlier assistant responses.\n${JSON.stringify([row])}\n</assistant_citations>`;
+    sm.append({ type: "message", message: { role: "user", content: [{ type: "text", text }, { type: "image", data: "AA==", mimeType: "image/png" }] } } as any);
+    sm.branchWithSummary(root.id, "next");
+    const args = [sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.leafId] as const;
+    const card = buildArchiveCandidates(...args).candidates[0]!;
+    expect(card.userAsk).toContain("[quoted assistant: privatequote");
+    expect(card.displayLabel).not.toContain("privatequote");
+    expect(findArchiveKeywordMatches(...args, "assistant quoted transportnonce").matches).toHaveLength(0);
+    expect(findArchiveKeywordMatches(...args, "silverleaf resistance").matches[0]?.snippet).toMatch(/quoted assistant:.*219 megohms/);
+  });
+
+  test("Archive focus: a repeated last question does not crowd out edited evidence", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("archived-edited-answer");
+    const root = sm.append({ type: "message", message: { role: "user", content: "Start" } } as any);
+    const question = "Citrine socket lease";
+    const old = sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "REPLACED" }] } } as any);
+    sm.append({ type: "context_edit", targetId: old.id, replacement: { content: [{ type: "text", text: question + ": retry after confirmation" }] } } as any);
+    sm.append({ type: "message", message: { role: "user", content: question } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Later." }] } } as any);
+    sm.branchWithSummary(root.id, "new task");
+    let state = "";
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: { state: unknown }) => {
+      state = JSON.stringify(req.state);
+      return { stopReason: "stop", answers: {} };
+    } } } as any;
+    await evaluateArchiveHintsWithDiagnostics({ allEntries: sm.getEntries(), activeBranch: sm.getBranch(), sessionId: sm.getSessionId(),
+      activeLeafId: sm.leafId, userPrompt: question, config: DEFAULT_ARCHIVE_HINTS_CONFIG, ctx });
+    expect(state).toContain("retry after confirmation");
+    expect(state).not.toContain("REPLACED");
+  });
   test("81. Archive hints shadow: opt-in config resolution, CJK/Latin term extraction, redaction-safe keyword recall, and content-free 2-question scoring", async () => {
     const {
       ARCHIVE_HINTS_SHADOW_PROMPT_VERSION,
