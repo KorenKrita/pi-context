@@ -763,8 +763,11 @@ export function dialogueText(entry: SessionEntry, index: SessionIndex): { role: 
     return { role: "outgoing", text, callerId: parent.id };
   }
   if (msg.role !== "user" && msg.role !== "assistant") return undefined;
-  const text = extractNodeContentBlocks(entry, index.replacements, false)
-    .map((part) => part.type === "text" ? part.text : `[image · ${part.mimeType} · omitted]`).join("\n");
+  const parts = extractNodeContentBlocks(entry, index.replacements, false);
+  const count = parts.filter(part => part.type === "image").length;
+  let ordinal = 0;
+  const text = parts.map(part => part.type === "text" ? part.text :
+    `[image ${++ordinal}/${count} · ${formatLine(index.lineById.get(entry.id)!)} · ${part.mimeType} · omitted]`).join("\n");
   if (msg.role === "user") {
     const original = index.replacements.has(entry.id) ? extractNodeText(entry) : text;
     if (isSyntheticUserPrompt(original)) {

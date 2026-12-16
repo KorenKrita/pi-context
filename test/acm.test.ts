@@ -1974,7 +1974,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const message = (role: string, content: unknown, extra = {}) => sm.append({ type: "message", message: { role, content, ...extra } } as any);
     const index = () => buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch());
     const image = { type: "image", data: "ZmFrZQ==", mimeType: "image/png" };
-    const user = message("user", [{ type: "text", text: "original question" }, image]);
+    const user = message("user", [{ type: "text", text: "original question" }, image, { type: "text", text: "between" }, image]);
     message("assistant", [{ type: "thinking", thinking: "hidden thought" }, { type: "text", text: "checking" },
       { type: "toolCall", id: "batch", name: "runner", arguments: { description: "private draft" } }]);
     const result = message("toolResult", [{ type: "text", text: "log".repeat(9000) }], {
@@ -2004,6 +2004,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       const render = () => JSON.stringify(buildProjectedContent(details, index()));
       const text = render();
       expect(text).toMatch(/L2.*original question.*image.*checking.*outgoing.*peer.*actual letter.*omitted.*incoming.*reply.*old decision/);
+      expect(JSON.parse(text)[0].text).toContain("[image 1/2 · L2 · image/png · omitted]\nbetween\n[image 2/2 · L2 · image/png · omitted]");
       expect(text).not.toMatch(/ZmFrZQ|private draft|hidden thought|failed draft|unrelated|noise|loglog/);
       sm.branchWithSummary(null, summary, { ...details });
       expect(estimateEntryTokens(sm.getBranch().at(-1)!, index())).toBeLessThan(1000);
@@ -2016,7 +2017,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       expect(follow.prepared.blocks[0]).toMatchObject({ ref: { entryId: user.id } });
       sm.appendContextEdit(result.id, { content: "replacement" });
       sm.appendContextEdit(user.id, null);
-      expect(render()).not.toMatch(/actual letter|original question/);
+      expect(render()).not.toMatch(/actual letter|original question|image 1\/2/);
     } finally {
       if (saved === undefined) delete process.env.PI_ACM_DIALOGUE_TOOLS;
       else process.env.PI_ACM_DIALOGUE_TOOLS = saved;
@@ -8456,6 +8457,9 @@ ${shortClosing}`;
     const row = { id: "assistant-quote-1", citation: { version: 1, text: "maple", comment: "orchid", messageId: "provider-thread-metadata" } };
     const prompt = `iris [${row.id}]\n\n<assistant_citations>\nThe following citations refer to earlier assistant responses.\n${JSON.stringify([row])}\n</assistant_citations>`;
     expect(extractArchiveQueryTerms(prompt).sort()).toEqual(["iris", "maple", "orchid"]);
+    for (const mark of ["[image · image/png · omitted]", "[image 1/2 · L37 · image/png · omitted]"]) {
+      expect(extractArchiveQueryTerms(`${prompt}\n${mark}`).sort()).toEqual(["iris", "maple", "orchid"]);
+    }
     expect(extractArchiveQueryTerms("<assistant_citations>literal_markup</assistant_citations>")).toContain("literal_markup");
   });
 

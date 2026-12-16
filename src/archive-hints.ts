@@ -391,7 +391,7 @@ function citationParts(raw: string): ProsePart[] {
   if (!match) return plain;
   // The SDK may append resize notes and the history renderer adds one placeholder per image.
   const suffix = match[2]!.trim().split(/\r?\n/).filter(Boolean);
-  if (suffix.some(line => !/^\[image(?: · [^\]]+ · omitted)?\]$|^\[Image converted from image\/[\w.+-]+ to image\/[\w.+-]+\.\]$|^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [\d.]+ to map to original image\.\]$/.test(line))) return plain;
+  if (suffix.some(line => !/^\[image(?:(?: \d+\/\d+ · L\d+)? · [^\]]+ · omitted)?\]$|^\[Image converted from image\/[\w.+-]+ to image\/[\w.+-]+\.\]$|^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [\d.]+ to map to original image\.\]$/.test(line))) return plain;
   let rows: unknown;
   try {
     rows = JSON.parse(match[1]!);
