@@ -8430,6 +8430,38 @@ ${shortClosing}`;
     }
   });
 
+  test("Archive focus: citation metadata does not outrank comments or quotes", async () => {
+    const { extractArchiveQueryTerms } = await import("../src/archive-hints.js");
+    const row = { id: "assistant-quote-1", citation: { version: 1, text: "maple", comment: "orchid", messageId: "provider-thread-metadata" } };
+    const prompt = `iris [${row.id}]\n\n<assistant_citations>\nThe following citations refer to earlier assistant responses.\n${JSON.stringify([row])}\n</assistant_citations>`;
+    expect(extractArchiveQueryTerms(prompt).sort()).toEqual(["iris", "maple", "orchid"]);
+    expect(extractArchiveQueryTerms("<assistant_citations>literal_markup</assistant_citations>")).toContain("literal_markup");
+  });
+
+  test("Archive focus: a buried passage reaches both keyword and live classifier inputs", async () => {
+    const { findArchiveKeywordMatches, evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("archive-focus");
+    const root = sm.append({ type: "message", message: { role: "user", content: "Start" } } as any);
+    const text = `gateway ${"noise ".repeat(300)}gateway rollback reason: failed probe. ${"noise ".repeat(500)}`;
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "gateway rollback reason: SECRET" }] } } as any);
+    sm.append({ type: "context_edit", targetId: sm.leafId, replacement: null } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Finished." }] } } as any);
+    sm.branchWithSummary(root.id, "new task");
+    const args = [sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.leafId, "gateway rollback reason"] as const;
+    expect(findArchiveKeywordMatches(...args).matches[0]?.snippet).toContain("failed probe");
+    const states: string[] = [];
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: { state: unknown }) => {
+      states.push(JSON.stringify(req.state));
+      return { stopReason: "stop", answers: {} };
+    } } } as any;
+    const result = await evaluateArchiveHintsWithDiagnostics({ allEntries: args[0], activeBranch: args[1], sessionId: args[2],
+      activeLeafId: args[3], userPrompt: args[4], config: { ...DEFAULT_ARCHIVE_HINTS_CONFIG, enabled: true }, ctx });
+    expect(states).toHaveLength(1);
+    expect(states[0]).toContain("failed probe");
+    expect(states[0]).not.toContain("SECRET");
+    expect(result.hints).toEqual([]);
+  });
   test("81. Archive hints shadow: opt-in config resolution, CJK/Latin term extraction, redaction-safe keyword recall, and content-free 2-question scoring", async () => {
     const {
       ARCHIVE_HINTS_SHADOW_PROMPT_VERSION,
