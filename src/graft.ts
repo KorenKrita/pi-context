@@ -1149,6 +1149,7 @@ function appendProjectedVerbatimRef(
   missingRefs?: ProjectionMissingRef[],
   summaryEntryId?: string,
   dialogue = false,
+  onToolTokens?: (tokens: number) => void,
 ): void {
   const resolvedLine = resolveDurableRefLine(ref, index);
   const entry = resolvedLine ? index.byId.get(ref.entryId) : undefined;
@@ -1174,7 +1175,7 @@ function appendProjectedVerbatimRef(
       if (!visited.has(entry.id)) {
         visited.add(entry.id);
         try {
-          appendProjectedBlocks(nested.blocks, index, content, visited, missingRefs, summaryEntryId, dialogue);
+          appendProjectedBlocks(nested.blocks, index, content, visited, missingRefs, summaryEntryId, dialogue, onToolTokens);
         } finally {
           visited.delete(entry.id);
         }
@@ -1188,6 +1189,7 @@ function appendProjectedVerbatimRef(
     return;
   }
   const role = entryRole(entry);
+  if (role === "toolResult" || role === "bashExecution") onToolTokens?.(estimateEntryTokens(entry, index));
   const parts = extractNodeContentBlocks(entry, index.replacements);
   const header = `[historical verbatim · ${resolvedLine} · ${role}]`;
   if (parts.length === 0) {
@@ -1225,14 +1227,15 @@ function appendProjectedBlocks(
   missingRefs?: ProjectionMissingRef[],
   summaryEntryId?: string,
   dialogue = false,
+  onToolTokens?: (tokens: number) => void,
 ): void {
   for (const block of blocks) {
     if (block.kind === "verbatim") {
-      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId, dialogue);
+      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId, dialogue, onToolTokens);
     } else if (block.kind === "verbatim_range") {
       const view = dialogueSourceView(index, block.source);
       for (const ref of block.refs) {
-        appendProjectedVerbatimRef(ref, view, content, visited, missingRefs, summaryEntryId, dialogue || block.view === "dialogue");
+        appendProjectedVerbatimRef(ref, view, content, visited, missingRefs, summaryEntryId, dialogue || block.view === "dialogue", onToolTokens);
       }
     } else {
       const refsLabel = block.refs?.length
@@ -1264,6 +1267,7 @@ export function buildProjectedContent(
   index: SessionIndex,
   missingRefs?: ProjectionMissingRef[],
   summaryEntryId?: string,
+  onToolTokens?: (tokens: number) => void,
 ): Array<TextContent | ImageContent> {
   let originLabel = "none";
   if (details.origin) {
@@ -1289,7 +1293,7 @@ export function buildProjectedContent(
       ].join("\n"),
     },
   ];
-  appendProjectedBlocks(details.blocks, index, content, new Set<string>(), missingRefs, summaryEntryId);
+  appendProjectedBlocks(details.blocks, index, content, new Set<string>(), missingRefs, summaryEntryId, false, onToolTokens);
   return coalesceAdjacentTextBlocks(content);
 }
 

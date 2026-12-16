@@ -2211,7 +2211,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           telemetryCfg,
           matchedHints,
           liveSystemProjection,
-          ambientCtx,
+          { ...ambientCtx, projectedMessages: messages },
         );
         if (diagnostics.decision === "injected_expanded" && diagnostics.boundaryId) {
           ambientJev.recordRenderedSlot2(
@@ -2370,7 +2370,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         sessionBaselines,
         telemetryCfg,
         liveSystemProjection,
-        midAmbientCtx,
+        { ...midAmbientCtx, projectedMessages: messages },
       );
       if (diagnostics.decision === "injected_expanded" && diagnostics.boundaryId) {
         ambientJev.recordRenderedSlot2(

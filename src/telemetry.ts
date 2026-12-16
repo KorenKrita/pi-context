@@ -224,6 +224,7 @@ export interface OpenLedgerItem {
 }
 
 export interface ViewportAmbientContext {
+  projectedMessages?: readonly unknown[];
   turnTags?: ReadonlyMap<string, TurnTagSummary>;
   openItems?: readonly OpenLedgerItem[];
   priorSlot2EntryId?: string | null;
@@ -351,12 +352,28 @@ function addFootprint(total: Footprint, entry: SessionEntry, index: SessionIndex
   // A verbatim graft can reintroduce images; dialogue ranges only project placeholders.
   const d = entry.type === "branch_summary" ? entry.details as AcmGraftDetails | undefined : undefined;
   const parts = d?.kind === "acm_graft" && Array.isArray(d.blocks)
-    ? buildProjectedContent(d, index) : extractNodeImages(entry, index.replacements);
+    ? buildProjectedContent(d, index, undefined, undefined, (tokens) => { total.tool += tokens; })
+    : extractNodeImages(entry, index.replacements);
   for (const part of parts) {
     if (part.type !== "image") continue;
     total.images++;
     total.bytes += part.data.length;
   }
+}
+
+function activeImages(fallback: Footprint, ambient?: ViewportAmbientContext): string {
+  if (!ambient?.projectedMessages) return formatImages(fallback);
+  const actual = { images: 0, bytes: 0, tool: 0 };
+  for (const msg of ambient.projectedMessages) {
+    const content = (msg as { content?: unknown }).content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (part?.type !== "image" || typeof part.data !== "string") continue;
+      actual.images++;
+      actual.bytes += part.data.length;
+    }
+  }
+  return formatImages(actual);
 }
 
 function formatImages({ images, bytes }: Footprint, showZero = false): string {
@@ -885,6 +902,7 @@ function collectBranchMetrics(
   }
   const items: BranchMetrics["visibleItems"] = [];
   const footprint = { images: 0, bytes: 0, tool: 0 };
+  let directToolTokens = 0;
   const rawSegments: BranchSegment[] = [];
   let curSeg: BranchSegment | null = null;
   let curSegPreCompaction = false;
@@ -917,7 +935,7 @@ function collectBranchMetrics(
     if (e.type === "compaction" && i > 0) continue;
 
     const pos = rawPos.get(e.id) ?? -1;
-    const tok = estimateEntryTokens(e, index);
+    const tok = estimateEntryTokens(e, index, undefined, false, true);
     const line = index.lineById.get(e.id) ?? 0;
     const itemIdx = items.length;
     addFootprint(footprint, e, index, tok);
@@ -927,6 +945,7 @@ function collectBranchMetrics(
     const role = entryRole(e);
     if (!role.startsWith("custom:")) lastNonCustomRole = role;
     const isTool = role === "toolResult" || role === "bashExecution";
+    if (isTool) directToolTokens += tok;
     if (role === "user") {
       userTokens += tok;
     } else if (role === "assistant") {
@@ -1250,7 +1269,7 @@ function collectBranchMetrics(
     estimatedTotal,
     footprint,
     segScale,
-    toolTokensScaled: Math.round(footprint.tool * segScale),
+    toolTokensScaled: Math.round(directToolTokens * segScale),
     assistantTokensScaled: Math.round(assistantTokens * segScale),
     userTokensScaled: Math.round(userTokens * segScale),
     safeLeaf,
@@ -1351,7 +1370,7 @@ function evaluateTargetAnchorProjection(
   const retained = { images: 0, bytes: 0, tool: 0 };
   let targetRawTokens = 0;
   for (const e of targetVisibleEntries) {
-    const tok = estimateEntryTokens(e, targetIndex);
+    const tok = estimateEntryTokens(e, targetIndex, undefined, false, true);
     targetRawTokens += tok;
     addFootprint(retained, e, targetIndex, tok);
   }
@@ -1809,7 +1828,7 @@ export function buildTurnViewportWithDiagnostics(
       : null;
     const text = [
       `<acm_view>`,
-      `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${formatImages(m.footprint)} · leaf ${leafRef}`,
+      `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
       ...hintLines,
       ...(footer ? [footer] : []),
       `</acm_view>`,
@@ -1836,7 +1855,7 @@ export function buildTurnViewportWithDiagnostics(
   if (!pastRedline && !pastFog && !crossedToolBucket) {
     const text = [
       `<acm_view>`,
-      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${formatImages(m.footprint)} · leaf ${leafRef}`,
+      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
       ...hintLines,
       `</acm_view>`,
     ].join("\n");
@@ -1882,7 +1901,7 @@ export function buildTurnViewportWithDiagnostics(
 
   const lines = [
     `<acm_view>`,
-    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${formatImages(m.footprint)} · leaf ${leafRef}`,
+    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
     `prior context (~${fmtK(priorTotalTokens)} tokens):`,
     ...shownPrior.map((s) => formatSegmentLine(s)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
@@ -2132,7 +2151,7 @@ export function evaluateMidTurnViewportWithDiagnostics(
 
   const lines = [
     `<acm_view>`,
-    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${formatImages(m.footprint)} · leaf ${leafRef}`,
+    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
   ];
 
   if (shownPrior.length > 0) {

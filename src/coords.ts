@@ -740,7 +740,7 @@ export function extractAssistantUsageTokens(entry: SessionEntry): AssistantUsage
 }
 
 /** Project only visible speech. Never reconstruct an outgoing message from executable source. */
-export function dialogueText(entry: SessionEntry, index: SessionIndex): { role: string; text: string; callerId?: string } | undefined {
+export function dialogueText(entry: SessionEntry, index: SessionIndex, numberImages = true): { role: string; text: string; callerId?: string } | undefined {
   if (index.hiddenIds.has(entry.id) || entry.type !== "message") return undefined;
   const msg = entry.message;
   if (msg.role === "toolResult") {
@@ -767,6 +767,7 @@ export function dialogueText(entry: SessionEntry, index: SessionIndex): { role: 
   const count = parts.filter(part => part.type === "image").length;
   let ordinal = 0;
   const text = parts.map(part => part.type === "text" ? part.text :
+    !numberImages ? `[image · ${part.mimeType} · omitted]` :
     `[image ${++ordinal}/${count} · ${formatLine(index.lineById.get(entry.id)!)} · ${part.mimeType} · omitted]`).join("\n");
   if (msg.role === "user") {
     const original = index.replacements.has(entry.id) ? extractNodeText(entry) : text;
@@ -784,6 +785,8 @@ export function estimateEntryTokens(
   indexOrReplacements?: SessionIndex | ReadonlyMap<string, unknown>,
   visited?: Set<string>,
   dialogue = false,
+  // Keep display-only image numbering out of anchor eligibility and preflight.
+  anchorEstimate = false,
 ): number {
   const isIndex = (v: SessionIndex | ReadonlyMap<string, unknown> | undefined): v is SessionIndex =>
     Boolean(v && "byId" in v);
@@ -814,11 +817,11 @@ export function estimateEntryTokens(
         for (const ref of refs) {
           const src = resolveDurableRefLine(ref, view) ? view.byId.get(ref.entryId) : undefined;
           if (src && filtered && src.type !== "branch_summary") {
-            const item = dialogueText(src, view);
+            const item = dialogueText(src, view, !anchorEstimate);
             if (item) tokens += estimateTextTokens(item.text) + 24;
             continue;
           }
-          if (src) tokens += estimateEntryTokens(src, view, filtered ? new Set(seen) : seen, filtered);
+          if (src) tokens += estimateEntryTokens(src, view, filtered ? new Set(seen) : seen, filtered, anchorEstimate);
           if (!filtered || src?.type !== "branch_summary") tokens += 24;
         }
       }
