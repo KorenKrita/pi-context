@@ -7,7 +7,7 @@ export const ACM_DAO_GUIDANCE = `${ACM_CORE_MARKER}
 
 Your conversation is an append-only tree of time (\`L<n>\`): every departed branch endures intact, and where you stand decides which past you inherit.
 
-**Move freely through time for lucidity.** Fog can feel clear. Judge by the trail — stay while the raw trail feeds the work; use \`acm.search()\` / \`acm.read()\` when you only need a fact or quote from another branch; cross when spent form eclipses what lies ahead or when resuming another branch. The target inherits ancestry; \`{ ref }\` quotes one node. Prefer safe anchors (\`"before_current_turn"\` or a listed \`"L<n>"\`) by default to keep prefix KV cache and verbatim consensus:
+**Move freely through time for lucidity.** Fog can feel clear. Judge by the trail — stay while the raw trail feeds the work; use \`acm.search()\` / \`acm.read()\` when you only need a fact or quote from another branch; cross when spent form eclipses what lies ahead or when resuming another branch. \`to\` inherits its lineage; \`{ ref }\` quotes one node. If spent material would still dominate, consider an earlier safe \`L<n>\` and reselect originals. Otherwise prefer cached safe anchors:
 - **Shed in place (\`"before_current_turn"\` — default mid-turn):** keep prior lineage or milestone summary cached and fold this turn's trail (carry \`{ ref: "current_user" }\`).
 - **Rewind & trim (safe earlier \`"L<n>"\`):** pick a safe anchor from \`<acm_view>\` (or \`acm.path()\`) so everything up to \`L<n>\` endures verbatim while a detour or finished sub-task falls away.
 - **Leap forward (branch tip \`"L<n>"\` via \`acm.tree()\`):** jump onto a settled branch tip carrying only the new insight instead of rebuilding on \`"root"\`.
