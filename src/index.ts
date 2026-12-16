@@ -175,7 +175,7 @@ export interface AcmExtensionOptions {
   telemetry?: Partial<TelemetryConfig>;
   /** Disable ephemeral <acm_view> injection (e.g. for short-lived subagents). */
   disableTelemetry?: boolean;
-  /** Single-pass L1 archive terrain reminder configuration (uses Pi's classifier registry). */
+  /** L1 archive terrain reminder configuration (uses Pi's classifier registry). */
   archiveHints?: ArchiveHintsConfig;
   /** Background ambient Jev turn tagging, graft preflight gate, and departed-branch indexing config. */
   ambientJev?: AmbientJevConfig;
@@ -1815,6 +1815,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         userPrompt: rawPrompt,
         ctx,
         config: archiveHintsCfg,
+        contextualRecall: process.env.PI_ACM_CONTEXTUAL_RECALL === "1",
         departedBranchMeta,
       });
 

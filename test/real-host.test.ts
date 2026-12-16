@@ -523,6 +523,45 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
+  test("Contextual recall: Pi rechecks a visible branch and delivers its coordinate, not its evidence", async () => {
+    const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
+    process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
+    const seen: string[] = [];
+    const queue: ScriptedReply[] = [];
+    const host = await createRealPiHost({
+      queue, ambientJev: { enabled: false }, archiveHints: { enabled: true },
+      onSystemOne(body) {
+        const state = body.state as any;
+        if (state.evidence) seen.push(state.evidence.passage);
+        return Object.fromEntries(Object.keys(body.questions ?? {}).map(k => {
+          if (k !== "which_archived_branch") return [k, { type: "noul", noul: ["recalls_archived", "same", "needed"].includes(k) ? 0.9 : 0.01 }];
+          const keys = Object.keys(state.archived_branches);
+          return [k, { type: "choice", choice: keys[0], confidence: 0.8,
+            probabilities: { [keys[0]!]: 0.8, [keys[1]!]: 0.1, current_only: 0.1 } }];
+        }));
+      },
+    });
+    try {
+      queue.push({ text: "Ready." }, { text: "The wrapper code was ZINC-48." }, { text: "Unrelated." }, { text: "Okay." }, { text: "Done." });
+      await host.session.prompt("Start");
+      const fork = host.sm.getLeafId()!;
+      await host.session.prompt("Check packaging");
+      await host.session.navigateTree(fork, { summarize: false });
+      await host.session.prompt("Switch focus");
+      await host.session.navigateTree(fork, { summarize: false });
+      await host.session.prompt("Let's return to the wrapper");
+      seen.length = 0;
+      await host.session.prompt("What was the code?");
+      expect(seen).toEqual(["The wrapper code was ZINC-48."]);
+      const wire = JSON.stringify(host.llm.requests.at(-1));
+      expect(wire).toContain("archived branches:");
+      expect(wire).not.toContain("ZINC-48");
+    } finally {
+      if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+      else process.env.PI_ACM_CONTEXTUAL_RECALL = previous;
+      await host.dispose();
+    }
+  });
   test("A27: /tree retry anchored on host system patch delivers archive hints with or without new sections patch", async () => {
     let sectionBody = "Review rules v1.";
     const patchFactory: ExtensionFactory = (pi) => {

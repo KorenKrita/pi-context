@@ -1015,11 +1015,16 @@ interface ActiveBranchData {
   recentTurns: Array<{ key: string; user: string; asst: string; touchedPaths: string[] }>;
 }
 
+function withoutPulse(s: string): string {
+  return s.replace(/(?:^|\n)<day_pulse(_tick)?>[\s\S]*?<\/day_pulse\1>\s*$/u, "").trimEnd();
+}
+
 function extractActiveBranchData(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
   tier: L1DetailTier = L1_TIER_STANDARD,
   useRichExtraction = false,
+  contextualRecall = false,
 ): ActiveBranchData {
   const effective = sliceEffectiveBranch(activeBranch);
   const clip = useRichExtraction ? clipFlex : clipText;
@@ -1092,9 +1097,10 @@ function extractActiveBranchData(
     const role = entryRole(e);
     if (role === "user") {
       if (cur) turns.push(cur);
+      const raw = extractNodeText(e, index.replacements);
       cur = {
         line: index.lineById.get(e.id) ?? 0,
-        user: userText(extractNodeText(e, index.replacements), tier.activeTurnUserMax),
+        user: userText(contextualRecall ? withoutPulse(raw) : raw, tier.activeTurnUserMax),
         asst: "",
         entries: [e],
       };
@@ -1118,6 +1124,7 @@ function extractActiveBranchData(
 
   const recentTurns: ActiveBranchData["recentTurns"] = [];
   for (const t of turns.slice(-tier.activeRecentTurnsMax)) {
+    if (contextualRecall && isSyntheticUserPrompt(t.user)) continue;
     const { touchedPaths } = extractTouchedPathsAndErrors(t.entries, index.hiddenIds, index.replacements, 8, 0);
     if (!t.user && !t.asst && touchedPaths.length === 0) continue;
     recentTurns.push({
@@ -1233,7 +1240,8 @@ function buildArchiveCandidatesInternal(
   departedBranchMeta?: ReadonlyMap<string, DepartedBranchMeta>,
   includeRichFields = false,
   queryTerms: readonly string[] = [],
-): { index: SessionIndex; candidates: InternalArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number } {
+  contextualRecall = false,
+): { index: SessionIndex; candidates: InternalArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number; priorData?: ActiveBranchData } {
   const index = buildSessionIndex(allEntries, sessionId, activeBranch);
   const activeSet = new Set(activeBranch.map((e) => e.id));
   const archivedTips: Array<{ entry: SessionEntry; line: number }> = [];
@@ -1254,6 +1262,12 @@ function buildArchiveCandidatesInternal(
   // then sort chronologically for timeline order.
   archivedTips.sort((a, b) => b.line - a.line);
 
+  const minTerms = contextualRecall ? 1 : 3;
+  const priorData = contextualRecall ? extractActiveBranchData(index, activeBranch, L1_TIER_RICH, true, true) : undefined;
+  const prior = priorData?.recentTurns.findLast(t => t.user)?.user;
+  if (prior && queryTerms.length < 16) {
+    queryTerms = [...new Set([...queryTerms, ...extractArchiveQueryTerms(prior)])].slice(0, 16);
+  }
   const headlineMaps = buildDepartedHeadlineMaps(index);
   const candidates: InternalArchiveCandidate[] = [];
   let redactedOmitted = 0;
@@ -1380,6 +1394,7 @@ function buildArchiveCandidatesInternal(
     const exclUserRawTexts = contentExcl
       .filter((e) => entryRole(e) === "user")
       .map((e) => extractNodeText(e, branchIndex.replacements))
+      .map(t => contextualRecall ? withoutPulse(t) : t)
       .filter((t) => cleanText(t).replace(/\s+/g, " ").trim().length > 0);
     const exclAsstProses = contentExcl
       .filter((e) => entryRole(e) === "assistant")
@@ -1466,8 +1481,8 @@ function buildArchiveCandidatesInternal(
       const hits: Array<{ score: number; role: string; text: string }> = [];
       for (const [role, texts] of [["user", exclUserRawTexts], ["assistant", exclAsstProses]] as const) {
         for (const text of texts) {
-          const hit = focusProse(role === "user" ? citationParts(text) : [{ text }], queryTerms, L1_TIER_MEDIUM.branchExcerptMax - 12, 3);
-          if (hit.termCount >= 3) hits.push({ ...hit, role });
+          const hit = focusProse(role === "user" ? citationParts(text) : [{ text }], queryTerms, L1_TIER_MEDIUM.branchExcerptMax - 12, minTerms);
+          if (hit.termCount >= minTerms) hits.push({ ...hit, role });
         }
       }
       hits.sort((a, b) => b.score - a.score);
@@ -1541,7 +1556,7 @@ function buildArchiveCandidatesInternal(
     c.semanticKey = key;
   }
 
-  return { index, candidates, totalArchivedTips: archivedTips.length, redactedOmitted };
+  return { index, candidates, totalArchivedTips: archivedTips.length, redactedOmitted, ...(priorData ? { priorData } : {}) };
 }
 
 function buildChoiceCriterion(cand: ArchiveCandidate, isDuplicateTitle: boolean, preferConclusion = false): string {
@@ -1595,19 +1610,24 @@ function buildBoolQuestions(): Record<string, ClassifierQuestion> {
   };
 }
 
-function buildClassifierQuestions(candidates: readonly ArchiveCandidate[]): Record<string, ClassifierQuestion> {
+function buildClassifierQuestions(candidates: readonly ArchiveCandidate[], cards?: JsonObject): Record<string, ClassifierQuestion> {
   const questions = buildBoolQuestions();
 
-  if (candidates.length >= 2) {
+  if (candidates.length >= 2 || (cards && candidates.length === 1)) {
     const titleCounts = new Map<string, number>();
     for (const c of candidates) {
       const norm = (c.headline ?? c.displayLabel).trim().toLowerCase();
       titleCounts.set(norm, (titleCounts.get(norm) ?? 0) + 1);
     }
     const criteria: Record<string, string> = {};
+    if (cards) criteria.current_only = "Use only the active conversation: a different project, person, event or task, an already answered question, or no specific past evidence.";
     for (const c of candidates) {
       const norm = (c.headline ?? c.displayLabel).trim().toLowerCase();
-      criteria[c.semanticKey] = buildChoiceCriterion(c, (titleCounts.get(norm) ?? 0) > 1, false);
+      const card = cards?.[c.semanticKey] as JsonObject | undefined;
+      const detail = card?.excerpt || card?.conclusion;
+      criteria[c.semanticKey] = detail && !c.excerpt && !c.hasOpenAsk && (!c.status || c.status === "completed")
+        ? clipText(String(detail), CHOICE_CRITERION_PART_MAX_CHARS)
+        : buildChoiceCriterion(c, (titleCounts.get(norm) ?? 0) > 1, false);
     }
     // Resolve any post-clip criteria collisions (e.g. long headlines sharing an 80-char prefix,
     // identical follow-up prompts, or a fallback conclusion colliding with a third branch's prompt)
@@ -1634,7 +1654,9 @@ function buildClassifierQuestions(candidates: readonly ArchiveCandidate[]): Reco
     }
     questions.which_archived_branch = {
       type: "choice",
-      instructions: CHOICE_INSTRUCTIONS,
+      instructions: cards
+        ? "Read `active_branch` first. Which ONE archived branch supplies the missing answer to `current_user_ask` in this particular context? Pick current_only if no branch answers that exact question, even when wording matches. Include requests to resume work or avoid a previous failure."
+        : CHOICE_INSTRUCTIONS,
       criteria,
     };
   }
@@ -1821,6 +1843,7 @@ function renderWirePayload(
   activeData: ActiveBranchData,
   selected: ReadonlyArray<{ cand: InternalArchiveCandidate; compact: boolean }>,
   tier: L1DetailTier = L1_TIER_STANDARD,
+  contextualRecall = false,
 ): { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } {
   const ordered = selected.slice().sort((a, b) => a.cand.tipLine - b.cand.tipLine);
   const outboundPaths: string[] = [];
@@ -1851,7 +1874,7 @@ function renderWirePayload(
     active_branch: activeSummary,
     archived_branches: archivedMap,
   };
-  const questions = buildClassifierQuestions(kept);
+  const questions = buildClassifierQuestions(kept, contextualRecall ? archivedMap : undefined);
   return { state, questions, kept };
 }
 
@@ -1860,6 +1883,7 @@ function fitCandidatesToBudget(
   richActiveData: ActiveBranchData,
   standardActiveData: ActiveBranchData,
   candidates: readonly InternalArchiveCandidate[],
+  contextualRecall: boolean,
 ): {
   state: JsonObject;
   questions: Record<string, ClassifierQuestion>;
@@ -1884,7 +1908,7 @@ function fitCandidatesToBudget(
   if (candidates.length > 0) {
     const allFull = candidates.map((cand) => ({ cand, compact: false }));
     for (const tier of [L1_TIER_RICH, L1_TIER_MEDIUM]) {
-      const trial = renderWirePayload(rawUserAsk, richActiveData, allFull, tier);
+      const trial = renderWirePayload(rawUserAsk, richActiveData, allFull, tier, contextualRecall);
       const m = measure(trial);
       if (m.fits) {
         const keptTips = trial.kept.map((cand) => ({
@@ -1905,6 +1929,7 @@ function fitCandidatesToBudget(
     }
   }
 
+  // Standard cards have no supplemental dialogue. Keep the single-pass route to preserve coverage.
   // Fallback: allocate budget newest-first at standard detail by evaluating the exact outbound wire
   // state (with path_base derived from actually retained paths) and exact choice questions.
   const newestFirst = candidates.slice().sort((a, b) => b.tipLine - a.tipLine);
@@ -1967,6 +1992,7 @@ function fitCandidatesToBudget(
 }
 
 export interface EvaluateArchiveHintsInput {
+  contextualRecall?: boolean;
   allEntries: readonly SessionEntry[];
   activeBranch: readonly SessionEntry[];
   sessionId: string;
@@ -2014,9 +2040,25 @@ export interface EvaluateArchiveHintsDiagnostics {
   errorMessage?: string;
 }
 
-/**
- * Single-pass L1 archive terrain evaluator with full decision diagnostics for out-of-band metrics.
- */
+const RECALL_CHECK: Record<string, ClassifierQuestion> = {
+  same: {
+    type: "bool",
+    instructions: "Is the archived evidence about exactly the same subject AND the requested detail in this conversation?",
+    criteria: {
+      true: "Same entity, activity, version and requested attribute, or clearly the relevant earlier step in the same exchange.",
+      false: "Different subject, attribute, time frame or usage, related words only, or no concrete evidence of a match.",
+    },
+  },
+  needed: {
+    type: "bool",
+    instructions: "Is the older information needed here given the active context?",
+    criteria: {
+      true: "It supplies a specific missing fact, earlier decision, or concrete shared reference.",
+      false: "The active context suffices, corrects the premise, asks a new question, or rules out this evidence.",
+    },
+  },
+};
+
 export async function evaluateArchiveHintsWithDiagnostics(
   input: EvaluateArchiveHintsInput,
 ): Promise<{ hints: ArchiveHint[]; diagnostics: EvaluateArchiveHintsDiagnostics }> {
@@ -2058,7 +2100,8 @@ export async function evaluateArchiveHintsWithDiagnostics(
   }
   if (!model) return finish([], { outcome: "no_classifier" });
 
-  const { index, candidates, totalArchivedTips, redactedOmitted } = buildArchiveCandidatesInternal(
+  const prompt = input.contextualRecall ? withoutPulse(input.userPrompt) : input.userPrompt;
+  const { index, candidates, totalArchivedTips, redactedOmitted, priorData } = buildArchiveCandidatesInternal(
     input.allEntries,
     input.activeBranch,
     input.sessionId,
@@ -2066,7 +2109,8 @@ export async function evaluateArchiveHintsWithDiagnostics(
     input.config.maxCandidates,
     input.departedBranchMeta,
     true,
-    extractArchiveQueryTerms(input.userPrompt),
+    extractArchiveQueryTerms(prompt),
+    input.contextualRecall,
   );
   if (candidates.length === 0) {
     return finish([], {
@@ -2077,7 +2121,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     });
   }
 
-  const rawUserAsk = cleanText(citationProse(input.userPrompt)).replace(/\s+/g, " ").trim();
+  const rawUserAsk = cleanText(citationProse(prompt)).replace(/\s+/g, " ").trim();
   if (!rawUserAsk) {
     return finish([], {
       outcome: "skipped_empty_prompt",
@@ -2087,10 +2131,10 @@ export async function evaluateArchiveHintsWithDiagnostics(
     });
   }
 
-  const richActiveData = extractActiveBranchData(index, input.activeBranch, L1_TIER_RICH, true);
-  const standardActiveData = extractActiveBranchData(index, input.activeBranch, L1_TIER_STANDARD, false);
+  const richActiveData = priorData ?? extractActiveBranchData(index, input.activeBranch, L1_TIER_RICH, true);
+  const standardActiveData = extractActiveBranchData(index, input.activeBranch, L1_TIER_STANDARD, false, input.contextualRecall);
   const { state, questions, kept, keptFull, keptCompact, droppedByBudget, wireStateChars, estJevTokens, keptTips } =
-    fitCandidatesToBudget(input.userPrompt, richActiveData, standardActiveData, candidates);
+    fitCandidatesToBudget(prompt, richActiveData, standardActiveData, candidates, !!input.contextualRecall);
   const packDiag = {
     totalArchivedTips,
     validCandidates: candidates.length,
@@ -2115,6 +2159,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     | { kind: "bad_response"; stopReason?: string; classifierAuthMissing?: true }
     | { kind: "scored"; stopReason: string; selected: SelectArchiveHintsResult };
 
+  const expires = performance.now() + input.config.timeoutMs;
   const deadline = new Promise<RaceResult>((resolve) => {
     timer = setTimeout(() => {
       ac.abort();
@@ -2140,11 +2185,41 @@ export async function evaluateArchiveHintsWithDiagnostics(
           : {}),
       };
     }
-    return {
-      kind: "scored",
-      stopReason: res.stopReason,
-      selected: selectArchiveHintsDetailed(kept, res.answers, input.config.threshold, input.config.maxHints),
-    };
+    const selected = selectArchiveHintsDetailed(kept, res.answers, input.config.threshold, input.config.maxHints);
+    const scored = (): RaceResult => ({ kind: "scored", stopReason: "stop", selected });
+    const choice = res.answers.which_archived_branch;
+    const options = questions.which_archived_branch;
+    if (options?.type !== "choice" || !options.criteria.current_only || !selected.hints.length) return scored();
+    // Resume and dead-end signals are not fact lookups. A record need not contain an answer.
+    const b = selected.boolProbs;
+    if (b.resumes_archived >= b.recalls_archived || b.repeats_dead_end >= b.recalls_archived) return scored();
+    if (choice?.type !== "choice" || choice.choice === "current_only") {
+      selected.hints = [];
+      return scored();
+    }
+    const candidate = kept.find(c => c.tip === selected.hints[0]!.tip)!;
+    const card = (state.archived_branches as JsonObject)[candidate.semanticKey] as JsonObject;
+    const passage = card.excerpt || card.conclusion || card.user_ask;
+    if (!passage || candidate.excerpt || candidate.hasOpenAsk || candidate.status === "paused_unfinished" || candidate.status === "dead_end_failed") return scored();
+    const evidence = { passage, ...(card.excerpt && card.conclusion ? { last_exchange: card.conclusion } : {}) };
+    selected.hints = selected.hints.slice(0, 1);
+    const p = choice.probabilities?.[candidate.semanticKey] ?? 0;
+    if (p < 0.70) {
+      selected.hints = [];
+      return scored();
+    }
+    if (p >= 0.98 && selected.gateScore >= 0.90) return scored();
+    const remaining = Math.floor(expires - performance.now());
+    if (remaining <= 0 || ac.signal.aborted) return { kind: "timeout" };
+    const check = await registry.classify!(model, {
+      state: { active: (state.active_branch as JsonObject).recent_turns ?? {}, question: state.current_user_ask!, evidence },
+      questions: RECALL_CHECK,
+    }, { signal: ac.signal, timeoutMs: remaining });
+    if (check.stopReason !== "stop" || !check.answers) return { kind: "bad_response" };
+    if (Math.min(readBoolProb(check.answers, "same"), readBoolProb(check.answers, "needed")) < 0.70) {
+      selected.hints = [];
+    }
+    return scored();
   })().catch((err): RaceResult => ({
     kind: "error",
     errorMessage: err instanceof Error ? err.message : String(err),
@@ -2181,8 +2256,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
 }
 
 /**
- * Single-pass L1 archive terrain evaluator. Runs at most one classifier call per user turn
- * when archived branches exist; fails open silently on missing classifier, timeout, or error.
+ * A missing classifier, timeout or error leaves the turn without reminders.
  */
 export async function evaluateArchiveHints(input: EvaluateArchiveHintsInput): Promise<ArchiveHint[]> {
   return (await evaluateArchiveHintsWithDiagnostics(input)).hints;

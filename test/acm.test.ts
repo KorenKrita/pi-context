@@ -8463,6 +8463,95 @@ ${shortClosing}`;
     expect(extractArchiveQueryTerms("<assistant_citations>literal_markup</assistant_citations>")).toContain("literal_markup");
   });
 
+  test("Contextual recall: use the last visible turn, allow abstention and check ambiguous evidence", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("contextual-recall");
+    const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+    const say = (text: string) => sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } } as any);
+    const root = user("Start");
+    user("Earlier");
+    say("The ferris wheel wrapper says happy arc.");
+    say("The silverpine secret is hidden.");
+    user("Finished?");
+    say("Done.");
+    sm.leafId = root.id;
+    user("Other work");
+    say("Different result.");
+    sm.leafId = root.id;
+    user("ferris\n<day_pulse_tick>silverpine</day_pulse_tick>");
+    user("[T3 Code: the agent sent this message, not the user.]\nsilverpine");
+    const hidden = user("silverpine");
+    sm.append({ type: "context_edit", targetId: hidden.id, replacement: null } as any);
+    const calls: any[] = [];
+    let p = 0.81, match = 0.69, abstain = false, resume = false;
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any, opts: any) => {
+      calls.push({ req, opts });
+      const key = Object.keys(req.state.archived_branches ?? {})[0]!;
+      const yes = (probability: number) => ({ type: "bool", probability });
+      return { stopReason: "stop", answers: req.questions.same ? { same: yes(match), needed: yes(0.91) } : {
+        recalls_archived: yes(0.93), resumes_archived: yes(resume ? 0.99 : 0),
+        which_archived_branch: { type: "choice", choice: abstain ? "current_only" : key,
+          probabilities: { [key]: abstain ? 0.01 : p, current_only: abstain ? 0.99 : 1 - p } },
+      } };
+    } } } as any;
+    const run = async () => {
+      calls.length = 0;
+      return (await evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+        activeLeafId: sm.leafId, sessionId: sm.getSessionId(), config: DEFAULT_ARCHIVE_HINTS_CONFIG,
+        contextualRecall: true, userPrompt: "What did it say?" })).hints;
+    };
+    expect(await run()).toEqual([]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].req.questions.which_archived_branch.criteria.current_only).toBeDefined();
+    expect(calls[1].req.state.evidence.passage).toContain("happy arc");
+    expect(calls[1].req.state.evidence.last_exchange).toBe("Done.");
+    expect(JSON.stringify(calls.map(c => c.req))).not.toContain("silverpine");
+    expect(calls[1].opts.signal).toBe(calls[0].opts.signal);
+    expect(calls[1].opts.timeoutMs).toBeLessThanOrEqual(calls[0].opts.timeoutMs);
+    match = 0.7;
+    expect(await run()).toHaveLength(1);
+    abstain = true;
+    expect(await run()).toEqual([]);
+    expect(calls).toHaveLength(1);
+    abstain = false;
+    p = 0.99;
+    expect(await run()).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+    p = 0.6;
+    expect(await run()).toEqual([]);
+    expect(calls).toHaveLength(1);
+    resume = true;
+    abstain = true;
+    expect(await run()).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+  });
+  test("Contextual recall: a lone branch can be declined and a late check cannot emit a hint", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("lone-recall");
+    const root = sm.append({ type: "message", message: { role: "user", content: "Start" } } as any);
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "North office: 7." }] } } as any);
+    sm.branchWithSummary(root.id, "Next");
+    let decline = true, aborted = false;
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any, opts: any) => {
+      if (req.questions.same) return new Promise(resolve => opts.signal.addEventListener("abort", () => {
+        aborted = true;
+        resolve({ stopReason: "error" });
+      }));
+      const key = Object.keys(req.state.archived_branches)[0]!;
+      return { stopReason: "stop", answers: { recalls_archived: { type: "bool", probability: 0.9 },
+        which_archived_branch: { type: "choice", choice: decline ? "current_only" : key,
+          probabilities: { [key]: decline ? 0.1 : 0.8, current_only: decline ? 0.9 : 0.2 } } } };
+    } } } as any;
+    const run = () => evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(), activeLeafId: sm.leafId, userPrompt: "Which office?", contextualRecall: true,
+      config: { ...DEFAULT_ARCHIVE_HINTS_CONFIG, timeoutMs: 50 } });
+    expect((await run()).hints).toEqual([]);
+    decline = false;
+    const r = await run();
+    expect(r.diagnostics.outcome).toBe("timeout");
+    expect(r.hints).toEqual([]);
+    expect(aborted).toBe(true);
+  });
   test("Archive focus: a buried passage reaches both keyword and live classifier inputs", async () => {
     const { findArchiveKeywordMatches, evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
     const sm = createFakeSession("archive-focus");

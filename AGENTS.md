@@ -16,7 +16,7 @@
 | `src/coords.ts` | 会话索引（`buildSessionIndex`、`createBranchIndexView`）与 `L<n>`（1-indexed `.jsonl` 行号，`n >= 2`）坐标解析；`resolveSetupRootId`、`sliceEffectiveBranch`、`isSafeGraftTarget`、`findNearestSafeEntry`、效果/页/图文提取与 token 估算 |
 | `src/graft.ts` | `prepareGraft`（校验目标、语义别名、payload 块与 92% 预算保护）、`collectDepartedPageIds`、`formatPlainGraftSummary`、`projectAcmContext`（相邻 `TextContent` 以 `"\n\n"` 合并、保留图文交错顺序、校验 `context_edit(null)` 与跨会话 `/fork` 缺失引用） |
 | `src/telemetry.ts` | 共享分支拓扑计算、用户回合边界临时 `<acm_view>` 视口（含 `branch_summary` 标题/摘要预览与归档地形提示渲染）与单轮中段步骤拆解临时 `<acm_view>`（纯内存基准、4 步冷却下限、`min(60k, max(20k, 12% window))` 步长 / 10 步兜底 / 48% 起雾线 / 84% 红线豁免） |
-| `src/archive-hints.ts` | 单次 L1 全树归档坐标提示（在 `before_agent_start` 仅针对 `messageType === "user"` 调用 Pi 分类器注册表，独占工作卡并融合离枝后台 `status`/`hasOpenAsk`、3 道原子是非门控 + 纯多选分支路由、统一 0.65 门槛、`context_edit(null)` 脱敏隔离、4000ms 超时 fail-open） |
+| `src/archive-hints.ts` | L1 全树归档坐标提示（默认单次；`PI_ACM_CONTEXTUAL_RECALL=1` 参考上轮可见提问，可弃选或在同一超时内复核一次事实候选）（在 `before_agent_start` 仅针对 `messageType === "user"` 调用 Pi 分类器注册表，独占工作卡并融合离枝后台 `status`/`hasOpenAsk`、3 道原子是非门控 + 纯多选分支路由、统一 0.65 门槛、`context_edit(null)` 脱敏隔离、4000ms 超时 fail-open） |
 | `src/ambient-jev.ts` | 后台常态化 Jev 协调器（`agent_settled` 轮级语义打标与未决账本派生、`acm_graft` 严厉版 A 预检安检门与 HARD REDLINE 豁免、离枝后台状态索引、零 `.jsonl` 写入的去抖原子 sidecar JSON 缓存及 `context_edit` 指纹失效保护） |
 | `src/metrics.ts` | 外置按月追加 JSONL 遥测写入器（`~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl`）、公共现场还原信封（`sessionFile`/`entriesCount`/`leafId`/`leafLine`/`runId`）与 12 类判断/输出事件 Schema |
 | `src/guidance.ts` | 注入给模型的英文 `<acm_core>` 引导文案（`ACM_DAO_GUIDANCE`）与导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS` |
