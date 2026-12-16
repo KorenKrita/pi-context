@@ -7,6 +7,9 @@ import {
   buildSessionIndex,
   collectCarriedUserIdsInGraft,
   createBranchIndexView,
+  dialogueSourceView,
+  dialogueText,
+  sliceEffectiveBranch,
   estimateEntryTokens,
   extractNodeText,
   findContainingAssistantBatch,
@@ -276,6 +279,7 @@ const GraftBlockSchema = Type.Union([
   ),
   Type.Object(
     {
+      view: Type.Optional(Type.Literal("dialogue", { description: "Keep conversation text and image references, not tool logs; applies recursively to prior ACM grafts." })),
       range: Type.Array(Type.String({ minLength: 2 }), {
         minItems: 2,
         maxItems: 2,
@@ -486,32 +490,45 @@ function collectGraftExposedIds(
   targetId: string | null,
   blocks: readonly GraftBlock[],
 ): Set<string> {
-  const exposed = new Set<string>();
-  if (targetId) {
-    exposed.add(targetId);
-    for (const entry of getPathToEntry(index.byId, targetId)) {
-      exposed.add(entry.id);
-    }
-  }
+  const path = getPathToEntry(index.byId, targetId);
+  const exposed = new Set(path.map((e) => e.id));
+  const target = createBranchIndexView(index, path);
   const visited = new Set<string>();
-  const walk = (list: readonly GraftBlock[]) => {
+  const walk = (list: readonly GraftBlock[], ancestors: boolean, parent = target, inheritedDialogue = false) => {
     for (const block of list) {
+      const dialogue = inheritedDialogue || (block.kind === "verbatim_range" && block.view === "dialogue");
+      const view = block.kind === "verbatim_range" ? dialogueSourceView(parent, block.source) : parent;
       const refs = block.kind === "verbatim" ? [block.ref] : block.kind === "verbatim_range" ? block.refs : [];
       for (const ref of refs) {
         if (ref.sessionId !== index.sessionId) continue;
-        exposed.add(ref.entryId);
+        if (!ancestors) exposed.add(ref.entryId);
+        if (view.hiddenIds.has(ref.entryId)) continue;
         const src = index.byId.get(ref.entryId);
-        if (src?.type === "branch_summary" && !visited.has(src.id)) {
+        if (dialogue && src?.type === "message" && src.message.role === "toolResult") {
+          const caller = dialogueText(src, view)?.callerId;
+          if (caller) {
+            exposed.add(ref.entryId);
+            exposed.add(caller);
+          }
+        }
+        const key = `${ref.entryId}:${dialogue}`;
+        if (src?.type === "branch_summary" && !visited.has(key)) {
           const nested = src.details as Partial<AcmGraftDetails> | undefined;
           if (nested?.kind === "acm_graft" && Array.isArray(nested.blocks)) {
-            visited.add(src.id);
-            walk(nested.blocks);
+            visited.add(key);
+            walk(nested.blocks, ancestors, view, dialogue);
+            visited.delete(key);
           }
         }
       }
     }
   };
-  walk(blocks);
+  for (const entry of sliceEffectiveBranch(path)) {
+    if (entry.type !== "branch_summary" || target.hiddenIds.has(entry.id)) continue;
+    const nested = entry.details as Partial<AcmGraftDetails> | undefined;
+    if (nested?.kind === "acm_graft" && Array.isArray(nested.blocks)) walk(nested.blocks, true);
+  }
+  walk(blocks, false);
   return exposed;
 }
 
@@ -1045,6 +1062,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+        index.extensionUserIds = ambientJev.extensionUserIds(sm as object, index.sessionId);
         const res = buildPathPayload(index, activeBranch, params);
         const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
         const envOpts = {
@@ -1314,7 +1332,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "before_current_turn", safe "L<n>", or "root" with departed `headline` and a summary string or ordered { ref } / { range: [start, end] } / { text, refs? } blocks ("current_user", "leaf" supported). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
+        'Graft onto "before_current_turn", safe "L<n>", or "root" with departed `headline` and a summary string or ordered { ref } / { range: [start, end], view?: "dialogue" } / { text, refs? } blocks ("current_user", "leaf" supported). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
       promptSnippet: 'Graft onto "before_current_turn", safe "L<n>", or "root" with departed headline and ordered payload',
       parameters: GraftParams,
       prepareArguments(args: unknown) {
@@ -1370,6 +1388,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           };
         }
         const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+        index.extensionUserIds = ambientJev.extensionUserIds(sm as object, index.sessionId);
         const winInfo = resolveContextWindowInfo(ctx);
         const prep = prepareGraft(
           index,
@@ -1978,6 +1997,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         branch,
         allEntries,
         sessionId,
+        ambientJev.extensionUserIds(sm as object, sessionId),
       );
       if (projDiag.missingRefs.length > 0) {
         const anomalyKey = `${sm.getLeafId() ?? "root"}::${projDiag.missingRefs

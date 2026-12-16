@@ -473,6 +473,7 @@ export function buildPathPayload(
               const missingCount = b.refs.filter((r) => !resolveDurableRefLine(r, pathIndex)).length;
               return {
                 range: [startLine, endLine],
+                ...(b.view ? { view: b.view } : {}),
                 count: b.refs.length,
                 ...(missingCount > 0 ? { missingCount } : {}),
               };

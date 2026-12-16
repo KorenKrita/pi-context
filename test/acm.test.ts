@@ -1946,6 +1946,74 @@ describe("pi-context (ACM time-tree primitives)", () => {
     }
   });
 
+  test("dialogue range reprojects earlier grafts without logs or images and respects later edits", async () => {
+    const { buildProjectedContent, formatPlainGraftSummary } = await import("../src/graft.js");
+    const { estimateEntryTokens } = await import("../src/coords.js");
+    const sm = createFakeSession("dialogue");
+    const message = (role: string, content: unknown, extra = {}) => sm.append({ type: "message", message: { role, content, ...extra } } as any);
+    const index = () => buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch());
+    const image = { type: "image", data: "ZmFrZQ==", mimeType: "image/png" };
+    const user = message("user", [{ type: "text", text: "original question" }, image]);
+    message("assistant", [{ type: "thinking", thinking: "hidden thought" }, { type: "text", text: "checking" },
+      { type: "toolCall", id: "batch", name: "runner", arguments: { description: "private draft" } }]);
+    const result = message("toolResult", [{ type: "text", text: "log".repeat(9000) }], {
+      toolCallId: "batch", toolName: "runner", nestedCalls: { complete: false, calls: [
+        { name: "deliver", status: "ok", arguments: { threadId: "peer", message: "actual letter" } },
+        { name: "deliver", status: "error", arguments: { message: "failed draft" } },
+        { name: "other", status: "ok", arguments: { message: "unrelated" } },
+        { name: "deliver", status: "ok", argumentsBytes: 9000 },
+      ] },
+    });
+    const peer = message("user", '[T3 Code: the agent in T3 thread "peer" sent this message, not the user.]\n\nreply');
+    message("user", "Delegated task node:delegated-task:xyz [completed]:\nnoise");
+    const full = prepareGraft(index(), sm.getBranch(), "root", "old", [{ range: ["L2", "leaf"] }]);
+    if (!full.ok) throw Error(full.message);
+    sm.branchWithSummary(null, "old", { kind: "acm_graft", blocks: [...full.prepared.blocks, { kind: "synthesis", text: "old decision" }] });
+    const project = (view: string) => prepareGraft(index(), sm.getBranch(), "root", "new", [{ range: ["L7", "leaf"], view } as any], 3000);
+    expect(project("unknown").ok).toBe(false);
+    const saved = process.env.PI_ACM_DIALOGUE_TOOLS;
+    try {
+      process.env.PI_ACM_DIALOGUE_TOOLS = "deliver";
+      const next = project("dialogue");
+      if (!next.ok) throw Error(next.message);
+      const summary = formatPlainGraftSummary(index(), next.prepared, null);
+      expect(summary).not.toContain("actual letter");
+      const details: AcmGraftDetails = { kind: "acm_graft", version: 1, origin: null, preserveVm: false,
+        target: "root", targetId: null, blocks: next.prepared.blocks };
+      const render = () => JSON.stringify(buildProjectedContent(details, index()));
+      const text = render();
+      expect(text).toMatch(/L2.*original question.*image.*checking.*outgoing.*peer.*actual letter.*omitted.*incoming.*reply.*old decision/);
+      expect(text).not.toMatch(/ZmFrZQ|private draft|hidden thought|failed draft|unrelated|noise|loglog/);
+      sm.branchWithSummary(null, summary, { ...details });
+      expect(estimateEntryTokens(sm.getBranch().at(-1)!, index())).toBeLessThan(1000);
+      sm.appendContextEdit(peer.id, { content: "redacted reply" });
+      expect(render()).toContain("incoming agent (not user)]\\nredacted reply");
+      expect(render()).not.toContain("sent this message");
+      message("user", "Delegated task node:delegated-task:later [completed]:\nnoise");
+      const follow = prepareGraft(index(), sm.getBranch(), "root", "continue", [{ ref: "current_user" }]);
+      if (!follow.ok) throw Error(follow.message);
+      expect(follow.prepared.blocks[0]).toMatchObject({ ref: { entryId: user.id } });
+      sm.appendContextEdit(result.id, { content: "replacement" });
+      sm.appendContextEdit(user.id, null);
+      expect(render()).not.toMatch(/actual letter|original question/);
+    } finally {
+      if (saved === undefined) delete process.env.PI_ACM_DIALOGUE_TOOLS;
+      else process.env.PI_ACM_DIALOGUE_TOOLS = saved;
+    }
+  });
+
+  test("dialogue range filters before the range limit and never treats tool arguments as dialogue", () => {
+    const sm = createFakeSession("dialogue-limit");
+    sm.append({ type: "message", message: { role: "user", content: "hello" } } as any);
+    for (let i = 0; i < 260; i++) sm.append({ type: "message", message: { role: "toolResult", content: "output" } } as any);
+    const idx = buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch());
+    const range: [string, string] = ["L2", "leaf"];
+    expect(prepareGraft(idx, sm.getBranch(), "root", "full", [{ range }]).ok).toBe(false);
+    const next = prepareGraft(idx, sm.getBranch(), "root", "filtered", [{ range, view: "dialogue" }]);
+    if (!next.ok) throw Error(next.message);
+    expect(next.prepared.blocks[0]).toMatchObject({ view: "dialogue", refs: [{ line: 2 }] });
+  });
+
   test('16. Causal { range: [start, end] } carries hot tails verbatim with "leaf", skips excluded-bash/redacted, spans archive, and enforces validation/redaction/budget', async () => {
     const h = createHarness();
     const graftTool = h.tools.get("acm_graft")!;

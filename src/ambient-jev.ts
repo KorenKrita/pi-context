@@ -1370,7 +1370,11 @@ export class AmbientJevCoordinator {
     return items;
   }
 
-  /** Builds a synchronous ViewportAmbientContext snapshot for <acm_view> rendering (0ms). */
+  extensionUserIds(smKey: object, sessionId: string): ReadonlySet<string> | undefined {
+    const state = this.states.get(smKey);
+    return state?.sessionId === sessionId ? state.extensionUserIds : undefined;
+  }
+
   markExtensionUserEntry(smKey: object, sessionId: string, persisted: boolean, entryId: string): void {
     this.getState(smKey, sessionId, persisted).extensionUserIds.add(entryId);
   }

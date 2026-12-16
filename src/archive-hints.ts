@@ -5,6 +5,8 @@ import {
   cleanText,
   collectCarriedUserIdsInGraft,
   createBranchIndexView,
+  dialogueSourceView,
+  dialogueText,
   entryRole,
   extractNodeEffects,
   extractNodeText,
@@ -918,15 +920,15 @@ function extractActiveBranchData(
   //    keep synthesis ONLY from the newest visible summary, while collecting carried verbatim refs
   //    across all visible summaries in the effective window.
   const carriedRefs: Record<string, string> = {};
-  const seenCarried = new Set<string>();
-  const appendCarriedRef = (ref: DurableRef) => {
-    if (Object.keys(carriedRefs).length >= tier.activeCarriedRefsMax) return;
-    const resolvedLine = resolveDurableRefLine(ref, index);
-    if (!resolvedLine || seenCarried.has(ref.entryId) || index.hiddenIds.has(ref.entryId)) return;
-    seenCarried.add(ref.entryId);
+  const fullRefs = new Set<string>();
+  const appendCarriedRef = (ref: DurableRef, dialogue = false, view = index) => {
+    const resolvedLine = resolveDurableRefLine(ref, view);
+    if (!resolvedLine || fullRefs.has(ref.entryId)) return;
+    if (!(resolvedLine in carriedRefs) && Object.keys(carriedRefs).length >= tier.activeCarriedRefsMax) return;
     const src = index.byId.get(ref.entryId);
-    if (!src) return;
-    const text = clip(extractNodeText(src, index.replacements), tier.activeCarriedRefChars);
+    if (!src || (dialogue && entryRole(src) === "toolResult")) return;
+    if (!dialogue) fullRefs.add(ref.entryId);
+    const text = clip(dialogue ? dialogueText(src, view)?.text ?? "" : extractNodeText(src, index.replacements), tier.activeCarriedRefChars);
     if (text) carriedRefs[resolvedLine] = text;
   };
 
@@ -949,7 +951,9 @@ function extractActiveBranchData(
           if (b.kind === "verbatim") {
             appendCarriedRef(b.ref);
           } else if (b.kind === "verbatim_range") {
-            for (const r of b.refs) appendCarriedRef(r);
+            // Dialogue may retain a nested send, never its enclosing tool output.
+            const view = dialogueSourceView(index, b.source);
+            for (const r of b.refs) appendCarriedRef(r, b.view === "dialogue", view);
           }
         }
       }

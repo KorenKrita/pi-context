@@ -19,6 +19,7 @@ export interface SessionIndex {
   lineById: Map<string, number>;
   idByLine: Map<number, string>;
   childrenByParent: Map<string | null, SessionEntry[]>;
+  extensionUserIds?: ReadonlySet<string> | undefined;
   hiddenIds: Set<string>;
   replacements: Map<string, unknown>;
   /** Session-wide context_edit table shared across lightweight branch views. */
@@ -158,6 +159,7 @@ export function createBranchIndexView(
   for (const [id, rep] of local.replacements) replacements.set(id, rep);
 
   return {
+    extensionUserIds: base.extensionUserIds,
     sessionId: base.sessionId,
     entries: base.entries,
     byId: base.byId,
@@ -168,6 +170,15 @@ export function createBranchIndexView(
     replacements,
     globalEdits,
   };
+}
+
+/** A dialogue quote must respect edits on both its source path and its destination. */
+export function dialogueSourceView(index: SessionIndex, source?: DurableRef): SessionIndex {
+  if (!source || source.sessionId !== index.sessionId) return index;
+  const edits = collectBranchEdits(getPathToEntry(index.byId, source.entryId));
+  const hiddenIds = new Set([...index.hiddenIds, ...edits.hiddenIds]);
+  const replacements = new Map([...edits.replacements, ...index.replacements]);
+  return { ...index, hiddenIds, replacements };
 }
 
 export function getPathToEntry(byId: ReadonlyMap<string, SessionEntry>, leafId: string | null): SessionEntry[] {
@@ -517,6 +528,7 @@ export function extractNodeText(
 export function extractNodeContentBlocks(
   entry: SessionEntry,
   replacements?: ReadonlyMap<string, unknown>,
+  includeToolCalls = true,
 ): Array<TextContent | ImageContent> {
   const raw = replacements?.has(entry.id)
     ? replacements.get(entry.id)
@@ -548,7 +560,7 @@ export function extractNodeContentBlocks(
     const b = part as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown; data?: unknown; mimeType?: unknown };
     if (b.type === "text" && typeof b.text === "string") {
       if (b.text.trim()) blocks.push({ type: "text", text: b.text });
-    } else if (b.type === "toolCall" && typeof b.name === "string") {
+    } else if (includeToolCalls && b.type === "toolCall" && typeof b.name === "string") {
       const desc =
         b.arguments && typeof b.arguments === "object" && typeof (b.arguments as { description?: unknown }).description === "string"
           ? ` (${(b.arguments as { description: string }).description.trim()})`
@@ -727,51 +739,91 @@ export function extractAssistantUsageTokens(entry: SessionEntry): AssistantUsage
   return { inputTokens: inputTokens || totalTokens, totalTokens };
 }
 
+/** Project only visible speech. Never reconstruct an outgoing message from executable source. */
+export function dialogueText(entry: SessionEntry, index: SessionIndex): { role: string; text: string; callerId?: string } | undefined {
+  if (index.hiddenIds.has(entry.id) || entry.type !== "message") return undefined;
+  const msg = entry.message;
+  if (msg.role === "toolResult") {
+    if (!msg.nestedCalls || index.replacements.has(entry.id)) return undefined;
+    const tools = process.env.PI_ACM_DIALOGUE_TOOLS?.split(",").map((name) => name.trim());
+    const calls = msg.nestedCalls.calls.filter((call) => call.status === "ok" && tools?.includes(call.name));
+    if (!calls.length) return undefined;
+    // An edit to the invoking batch can hide the same text as an edit to its result.
+    let parent = entry.parentId && index.byId.get(entry.parentId);
+    while (parent && (parent.type !== "message" || parent.message.role === "toolResult")) {
+      parent = parent.parentId && index.byId.get(parent.parentId);
+    }
+    if (!parent || index.hiddenIds.has(parent.id) || index.replacements.has(parent.id) ||
+        !getAssistantToolCallIds(parent).includes(msg.toolCallId)) return undefined;
+    const text = calls.map(({ name, arguments: args }) => {
+      const to = typeof args?.threadId === "string" ? ` to ${args.threadId}` : "";
+      const body = typeof args?.message === "string" ? args.message : "[message omitted by host]";
+      return `[outgoing · ${name}${to} · tool ok]\n${body}`;
+    }).join("\n\n");
+    return { role: "outgoing", text, callerId: parent.id };
+  }
+  if (msg.role !== "user" && msg.role !== "assistant") return undefined;
+  const text = extractNodeContentBlocks(entry, index.replacements, false)
+    .map((part) => part.type === "text" ? part.text : `[image · ${part.mimeType} · omitted]`).join("\n");
+  if (msg.role === "user") {
+    const original = index.replacements.has(entry.id) ? extractNodeText(entry) : text;
+    if (isSyntheticUserPrompt(original)) {
+      return /^\s*\[[^\]\n]+ sent this message, not the user\.\]/.test(original) && text
+        ? { role: "incoming agent (not user)", text } : undefined;
+    }
+    if (index.extensionUserIds?.has(entry.id)) return undefined;
+  }
+  return text ? { role: msg.role, text } : undefined;
+}
+
 export function estimateEntryTokens(
   entry: SessionEntry,
   indexOrReplacements?: SessionIndex | ReadonlyMap<string, unknown>,
   visited?: Set<string>,
+  dialogue = false,
 ): number {
   const isIndex = (v: SessionIndex | ReadonlyMap<string, unknown> | undefined): v is SessionIndex =>
     Boolean(v && "byId" in v);
   const index = isIndex(indexOrReplacements) ? indexOrReplacements : undefined;
   const replacements: ReadonlyMap<string, unknown> | undefined = index ? index.replacements : (indexOrReplacements as ReadonlyMap<string, unknown> | undefined);
 
-  if (index && entry.type === "branch_summary") {
+  if (index && entry.type === "branch_summary" && !(dialogue && index.replacements.has(entry.id))) {
     const d = entry.details as
       | {
           kind?: unknown;
-          blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef; refs?: DurableRef[] }>;
+          blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef; refs?: DurableRef[]; view?: string; source?: DurableRef }>;
         }
       | undefined;
     if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
       const seen = visited ?? new Set<string>();
       if (seen.has(entry.id)) return 0;
       seen.add(entry.id);
-      let tokens = 80;
+      let tokens = dialogue ? 0 : 80;
       for (const b of d.blocks) {
         if (b.kind === "synthesis" && typeof b.text === "string") {
           tokens += estimateTextTokens(b.text) + 16;
-        } else if (b.kind === "verbatim" && b.ref) {
-          if (b.ref.sessionId === index.sessionId && !index.hiddenIds.has(b.ref.entryId)) {
-            const src = index.byId.get(b.ref.entryId);
-            if (src) tokens += estimateEntryTokens(src, index, seen);
+          continue;
+        }
+        const refs = b.kind === "verbatim" && b.ref ? [b.ref] : b.kind === "verbatim_range" ? b.refs : undefined;
+        if (!Array.isArray(refs)) continue;
+        const filtered = dialogue || b.view === "dialogue";
+        const view = dialogueSourceView(index, b.source);
+        for (const ref of refs) {
+          const src = resolveDurableRefLine(ref, view) ? view.byId.get(ref.entryId) : undefined;
+          if (src && filtered && src.type !== "branch_summary") {
+            const item = dialogueText(src, view);
+            if (item) tokens += estimateTextTokens(item.text) + 24;
+            continue;
           }
-          tokens += 24;
-        } else if (b.kind === "verbatim_range" && Array.isArray(b.refs)) {
-          for (const ref of b.refs) {
-            if (ref && ref.sessionId === index.sessionId && !index.hiddenIds.has(ref.entryId)) {
-              const src = index.byId.get(ref.entryId);
-              if (src) tokens += estimateEntryTokens(src, index, seen);
-            }
-            tokens += 24;
-          }
+          if (src) tokens += estimateEntryTokens(src, view, filtered ? new Set(seen) : seen, filtered);
+          if (!filtered || src?.type !== "branch_summary") tokens += 24;
         }
       }
       return tokens;
     }
   }
 
+  if (dialogue) return 0;
   const text = extractNodeText(entry, replacements);
   const extrasTokens = estimateAssistantExtrasTokens(entry, replacements);
   const images = extractNodeImages(entry, replacements);

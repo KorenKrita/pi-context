@@ -6,6 +6,8 @@ import {
   cleanText,
   collectCarriedUserIdsInGraft,
   createBranchIndexView,
+  dialogueSourceView,
+  dialogueText,
   entryRole,
   estimateContentBlocksTokens,
   estimateEntryTokens,
@@ -33,14 +35,14 @@ import {
 
 export type RawGraftPayloadItem =
   | { ref: string }
-  | { range: [string, string] }
+  | { range: [string, string]; view?: "dialogue" }
   | { text: string; refs?: string[] };
 
 export type RawGraftPayload = string | RawGraftPayloadItem[];
 
 export type GraftBlock =
   | { kind: "verbatim"; ref: DurableRef }
-  | { kind: "verbatim_range"; start: DurableRef; end: DurableRef; refs: DurableRef[] }
+  | { kind: "verbatim_range"; start: DurableRef; end: DurableRef; refs: DurableRef[]; view?: "dialogue"; source?: DurableRef }
   | { kind: "synthesis"; text: string; refs?: DurableRef[] };
 
 export interface PrepareGraftOptions {
@@ -285,26 +287,28 @@ function findLatestCarriedUserInGraft(
   index: SessionIndex,
   graftEntry: SessionEntry,
   visited: Set<string>,
+  dialogue = false,
 ): { entry: SessionEntry; line: number } | null {
   if (visited.has(graftEntry.id) || index.hiddenIds.has(graftEntry.id)) return null;
   visited.add(graftEntry.id);
-  if (graftEntry.type !== "branch_summary") return null;
+  if (graftEntry.type !== "branch_summary" || (dialogue && index.replacements.has(graftEntry.id))) return null;
   const details = (graftEntry as { details?: unknown }).details as Partial<AcmGraftDetails> | undefined;
   if (!details || details.kind !== "acm_graft" || !Array.isArray(details.blocks)) return null;
 
   let best: { entry: SessionEntry; line: number } | null = null;
-  const considerRef = (ref: DurableRef) => {
+  const considerRef = (ref: DurableRef, inDialogue: boolean, index: SessionIndex) => {
     const resolvedLineStr = resolveDurableRefLine(ref, index);
     const resolvedLine = index.lineById.get(ref.entryId);
     if (!resolvedLineStr || resolvedLine === undefined || index.hiddenIds.has(ref.entryId)) return;
     const target = index.byId.get(ref.entryId);
     if (!target) return;
     if (target.type === "message" && target.message.role === "user") {
+      if (inDialogue && dialogueText(target, index)?.role !== "user") return;
       if (!best || resolvedLine > best.line) best = { entry: target, line: resolvedLine };
       return;
     }
     if (target.type === "branch_summary") {
-      const nested = findLatestCarriedUserInGraft(index, target, visited);
+      const nested = findLatestCarriedUserInGraft(index, target, visited, inDialogue);
       if (nested && (!best || nested.line > best.line)) best = nested;
     }
   };
@@ -312,9 +316,10 @@ function findLatestCarriedUserInGraft(
   for (const block of details.blocks) {
     if (!block || typeof block !== "object") continue;
     if (block.kind === "verbatim" && block.ref) {
-      considerRef(block.ref);
+      considerRef(block.ref, dialogue, index);
     } else if (block.kind === "verbatim_range" && Array.isArray(block.refs)) {
-      for (const r of block.refs) considerRef(r);
+      const view = dialogueSourceView(index, block.source);
+      for (const r of block.refs) considerRef(r, dialogue || block.view === "dialogue", view);
     }
   }
   return best;
@@ -332,15 +337,17 @@ export { collectCarriedUserIdsInGraft };
 export function findLatestVisibleUserEntry(
   index: SessionIndex,
   effectiveBranch: readonly SessionEntry[],
+  dialogue = false,
 ): { entry: SessionEntry; anchorEntry: SessionEntry; idx: number } | null {
   for (let i = effectiveBranch.length - 1; i >= 0; i--) {
     const entry = effectiveBranch[i]!;
     if (index.hiddenIds.has(entry.id)) continue;
     if (entry.type === "message" && entry.message.role === "user") {
+      if (dialogueText(entry, index)?.role !== "user") continue;
       return { entry, anchorEntry: entry, idx: i };
     }
     if (entry.type === "branch_summary") {
-      const carried = findLatestCarriedUserInGraft(index, entry, new Set<string>());
+      const carried = findLatestCarriedUserInGraft(index, entry, new Set<string>(), dialogue);
       if (carried) {
         return { entry: carried.entry, anchorEntry: entry, idx: i };
       }
@@ -624,7 +631,7 @@ export function prepareGraft(
     const trimmed = rawRef.trim();
     const lower = trimmed.toLowerCase();
     if (lower === "current_user") {
-      const latestUser = findLatestVisibleUserEntry(index, effectiveActive);
+      const latestUser = findLatestVisibleUserEntry(index, effectiveActive, hasDialogue);
       if (!latestUser) {
         return {
           ok: false,
@@ -691,6 +698,9 @@ export function prepareGraft(
   }
 
   // Resolve & validate payload references (shape already verified by validateRawGraftPayload)
+  const hasDialogue = Array.isArray(rawPayload) && rawPayload.some((b) => "view" in b && b.view === "dialogue");
+  const targetPath = getPathToEntry(index.byId, targetId);
+  const targetIndex = createBranchIndexView(index, targetPath);
   const blocks: GraftBlock[] = [];
   if (typeof rawPayload === "string") {
     blocks.push({ kind: "synthesis", text: cleanText(rawPayload) });
@@ -761,9 +771,19 @@ export function prepareGraft(
         }
 
         const endIndex = createBranchIndexView(index, endPath);
+        const source = rec.view === "dialogue" && endPath.some((e) => e.type === "context_edit")
+          ? makeDurableRef(index, endRes.entryId)! : undefined;
+        const selection = dialogueSourceView(targetIndex, source);
         const slice = endPath
           .slice(startIdx)
-          .filter((e) => isEligibleRangeEntry(e, index) && !endIndex.hiddenIds.has(e.id));
+          .filter((e) => isEligibleRangeEntry(e, index) && !endIndex.hiddenIds.has(e.id))
+          .filter((e) => {
+            if (rec.view !== "dialogue") return true;
+            if (e.type !== "branch_summary") return Boolean(dialogueText(e, selection));
+            const parts: Array<TextContent | ImageContent> = [];
+            appendProjectedVerbatimRef(makeDurableRef(index, e.id)!, selection, parts, new Set(), undefined, undefined, true);
+            return parts.some((part) => part.type === "text" && !part.text.startsWith("[missing ref ·"));
+          });
         if (slice.length === 0) {
           const sLine = index.lineById.get(startRes.entryId);
           const eLine = index.lineById.get(endRes.entryId);
@@ -785,6 +805,8 @@ export function prepareGraft(
         const refs = slice.map((e) => makeDurableRef(index, e.id)!);
         blocks.push({
           kind: "verbatim_range",
+          ...(rec.view === "dialogue" ? { view: "dialogue" } : {}),
+          ...(source ? { source } : {}),
           start: refs[0]!,
           end: refs[refs.length - 1]!,
           refs,
@@ -811,8 +833,6 @@ export function prepareGraft(
   }
 
   // Budget pre-check: ensure system/tools overhead + calibrated target ancestry + expanded graft payload fits safe input budget
-  const targetPath = getPathToEntry(index.byId, targetId);
-  const targetIndex = createBranchIndexView(index, targetPath);
   const targetAncestry = sliceEffectiveBranch(targetPath);
   let targetRawTokens = 0;
   for (const e of targetAncestry) {
@@ -979,7 +999,7 @@ export function validateRawGraftPayload(
         message: `Payload block #${i} "refs" is only allowed on { text, refs? } synthesis blocks.`,
       };
     }
-    const allowed = hasRef ? ["ref"] : hasRange ? ["range"] : ["text", "refs"];
+    const allowed = hasRef ? ["ref"] : hasRange ? ["range", "view"] : ["text", "refs"];
     const extraKeys = Object.keys(rec).filter((k) => rec[k] !== undefined && !allowed.includes(k));
     if (extraKeys.length > 0) {
       return {
@@ -992,6 +1012,9 @@ export function validateRawGraftPayload(
         return { code: "INVALID_REF", message: `Payload block #${i} ref must be a string.` };
       }
     } else if (hasRange) {
+      if (rec.view !== undefined && rec.view !== "dialogue") {
+        return { code: "INVALID_BLOCK", message: `Payload block #${i} range view must be "dialogue".` };
+      }
       const rawRange = rec.range;
       if (
         !Array.isArray(rawRange) ||
@@ -1083,7 +1106,7 @@ export function formatPlainGraftSummary(
     } else if (block.kind === "verbatim_range") {
       // Never bake static verbatim source text into summary: keeps context_edit(null) enforceable.
       lines.push(
-        `[verbatim range ${formatLine(block.start.line)}..${formatLine(block.end.line)} · ${block.refs.length} node(s)]`,
+        `[${block.view ?? "verbatim"} range ${formatLine(block.start.line)}..${formatLine(block.end.line)} · ${block.refs.length} node(s)]`,
       );
     } else {
       const refTag = block.refs?.length ? ` (refs: ${block.refs.map((r) => formatLine(r.line)).join(", ")})` : "";
@@ -1125,6 +1148,7 @@ function appendProjectedVerbatimRef(
   visited: Set<string>,
   missingRefs?: ProjectionMissingRef[],
   summaryEntryId?: string,
+  dialogue = false,
 ): void {
   const resolvedLine = resolveDurableRefLine(ref, index);
   const entry = resolvedLine ? index.byId.get(ref.entryId) : undefined;
@@ -1144,19 +1168,24 @@ function appendProjectedVerbatimRef(
     return;
   }
   // If a verbatim ref points to a prior acm_graft branch_summary, expand its structured blocks (matching budget accounting).
-  if (entry.type === "branch_summary") {
+  if (entry.type === "branch_summary" && !(dialogue && index.replacements.has(entry.id))) {
     const nested = entry.details as Partial<AcmGraftDetails> | undefined;
     if (nested?.kind === "acm_graft" && Array.isArray(nested.blocks)) {
       if (!visited.has(entry.id)) {
         visited.add(entry.id);
         try {
-          appendProjectedBlocks(nested.blocks, index, content, visited, missingRefs, summaryEntryId);
+          appendProjectedBlocks(nested.blocks, index, content, visited, missingRefs, summaryEntryId, dialogue);
         } finally {
           visited.delete(entry.id);
         }
       }
       return;
     }
+  }
+  if (dialogue) {
+    const item = dialogueText(entry, index);
+    if (item) content.push({ type: "text", text: `[historical dialogue · ${resolvedLine} · ${item.role}]\n${cleanText(item.text)}` });
+    return;
   }
   const role = entryRole(entry);
   const parts = extractNodeContentBlocks(entry, index.replacements);
@@ -1195,13 +1224,15 @@ function appendProjectedBlocks(
   visited: Set<string>,
   missingRefs?: ProjectionMissingRef[],
   summaryEntryId?: string,
+  dialogue = false,
 ): void {
   for (const block of blocks) {
     if (block.kind === "verbatim") {
-      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId);
+      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId, dialogue);
     } else if (block.kind === "verbatim_range") {
+      const view = dialogueSourceView(index, block.source);
       for (const ref of block.refs) {
-        appendProjectedVerbatimRef(ref, index, content, visited, missingRefs, summaryEntryId);
+        appendProjectedVerbatimRef(ref, view, content, visited, missingRefs, summaryEntryId, dialogue || block.view === "dialogue");
       }
     } else {
       const refsLabel = block.refs?.length
@@ -1302,6 +1333,7 @@ export function projectAcmContextWithDiagnostics(
   branch: readonly SessionEntry[],
   allEntries: readonly SessionEntry[],
   sessionId: string,
+  extensionUserIds?: ReadonlySet<string>,
 ): { messages: AgentMessage[]; diagnostics: ProjectAcmContextDiagnostics } {
   const graftByKey = new Map<string, { entryId: string; details: AcmGraftDetails }>();
   for (const entry of branch) {
@@ -1331,13 +1363,14 @@ export function projectAcmContextWithDiagnostics(
       const matched = graftByKey.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
       if (matched) {
         projectedCount++;
-        const cacheKey = `${sessionId}\0${matched.entryId}\0${editStamp}`;
+        const cacheKey = `${sessionId}\0${matched.entryId}\0${editStamp}\0${process.env.PI_ACM_DIALOGUE_TOOLS ?? ""}`;
         const cached = projectedGraftCache.get(msg);
         if (cached && cached.key === cacheKey && cached.firstEntry === firstEntry) {
           out.push(cached.projected);
           continue;
         }
         index ??= buildSessionIndex(allEntries, sessionId, branch);
+        index.extensionUserIds = extensionUserIds;
         const localMissing: ProjectionMissingRef[] = [];
         const projected: AgentMessage = {
           role: "custom",
