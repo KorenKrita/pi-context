@@ -1946,6 +1946,27 @@ describe("pi-context (ACM time-tree primitives)", () => {
     }
   });
 
+  test("viewport counts projected media in active history and retained anchor prefixes", () => {
+    const sm = createFakeSession("media");
+    const image = { type: "image", data: "AAAA".repeat(250000), mimeType: "image/png" };
+    const msg = (role: string, content: unknown, extra = {}) => sm.append({ type: "message", message: { role, content, ...extra } } as any);
+    const old = msg("user", [image]);
+    const ref = { sessionId: sm.sessionId, entryId: old.id, line: 2 };
+    sm.branchWithSummary(null, "prior", { kind: "acm_graft", target: "root", blocks: [
+      { kind: "verbatim", ref }, { kind: "verbatim_range", refs: [ref], view: "dialogue" },
+    ] });
+    msg("user", "inspect");
+    msg("assistant", [{ type: "toolCall", id: "see", name: "read", arguments: {} }], { stopReason: "toolUse" });
+    const result = msg("toolResult", [image, image, { type: "text", text: "x".repeat(300000) }], { toolName: "read", toolCallId: "see" });
+    msg("assistant", [{ type: "text", text: "done" }], { stopReason: "stop" });
+    msg("user", "next");
+    const view = () => buildTurnViewportWithDiagnostics(sm.getBranch(), sm.entries, sm.sessionId, 150_000).text;
+    expect(view()).toContain("3 imgs 3.00 MB b64");
+    expect(view()).toMatch(/L3 .*keeps 0 tool · 1 img 1.00 MB b64/);
+    sm.appendContextEdit(result.id, { content: [image] });
+    expect(view()).toContain("2 imgs 2.00 MB b64");
+  });
+
   test("dialogue range reprojects earlier grafts without logs or images and respects later edits", async () => {
     const { buildProjectedContent, formatPlainGraftSummary } = await import("../src/graft.js");
     const { estimateEntryTokens } = await import("../src/coords.js");

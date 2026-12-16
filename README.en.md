@@ -150,6 +150,8 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 
 ## Archive Hints & Out-of-Band Telemetry
 
+`<acm_view>` shows image counts and Base64 size (decimal MB) when images are present. `keeps` reports estimated tool-result tokens and images retained by each anchor prefix before adding a new payload. Images in tool results also count toward image size. These figures describe the session projection, not provider-side usage or remaining quota.
+
 - **L1 Archive Terrain Reminders (`archiveHints`)**: When archived branches exist and a classifier model is registered in Pi's model registry, `pi-context` surfaces relevant archived branch coordinates inside `<acm_view>` (enabled by default; configure `enabled`, `provider`, `model`, `threshold`, `timeoutMs`, `maxHints`, and `maxCandidates` via `createAcmExtension({ archiveHints })`). The classifier uses comments and quoted prose without recognized citation transport metadata. When the budget fits, branch cards include a query-focused excerpt of visible dialogue. The same classifier decides whether to suggest a branch.
 - **Out-of-Band JSONL Telemetry & Offline Stats (`metrics`)**: Persisted sessions write metric events to `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl` by default (configurable via `PI_ACM_TELEMETRY=0|1`, `PI_ACM_TELEMETRY_DIR`, or `createAcmExtension({ metrics })`). Raw monthly JSONL files may retain redacted, length-capped `<acm_view>` previews (`viewText`) and error snippets, so do not share raw files directly; the offline stats CLI produces strictly content-free text and `--json` reports to inspect graft effectiveness, archive recall rates, and token deltas:
 

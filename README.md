@@ -150,6 +150,8 @@ await acm.graft(
 
 ## 归档地形提醒与带外遥测
 
+`<acm_view>` 在有图片时显示张数和 Base64 体积（十进制 MB）。`keeps` 显示锚点原有前缀保留的工具结果 token 估算和图片量，不含新交接内容。工具结果中的图片也计入图片量。数字来自会话投影，不代表上游处理后的请求大小或剩余额度。
+
 - **L1 归档分支提醒（Archive Hints）**：在会话存在归档分支且宿主注册了分类器模型时，`pi-context` 会在 `<acm_view>` 中按需提示与当前诉求相关的归档分支坐标（默认启用，可通过 `createAcmExtension({ archiveHints })` 调整 `enabled`、`provider`、`model`、`threshold`、`timeoutMs`、`maxHints`、`maxCandidates`）。分类器读取批注与引用正文，跳过识别出的引用协议元数据。预算允许时，分支卡片会补充与当前问题匹配的可见对话片段；仍由原分类器决定是否提示坐标。
 - **带外 JSONL 遥测与离线统计**：持久化会话默认将遥测事件写入 `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl`（可通过 `PI_ACM_TELEMETRY=0|1`、`PI_ACM_TELEMETRY_DIR` 或 `createAcmExtension({ metrics })` 控制）。注意原始月文件可能包含脱敏限长后的 `<acm_view>` 视口预览（`viewText`）及错误片段，请勿直接对外分享；离线统计脚本输出的文本与 `--json` 报告严格不含对话正文，用于查看切枝效果、归档回捞率与 token 变化：
 

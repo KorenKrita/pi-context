@@ -11,6 +11,7 @@ import {
   estimateTextTokens,
   extractAssistantUsageTokens,
   extractNodeEffects,
+  extractNodeImages,
   extractNodeText,
   findNearestSafeEntry,
   getAssistantToolCallIds,
@@ -241,6 +242,7 @@ export interface SafeAnchorRecommendation {
   line: number;
   targetTokens: number;
   shedTokens: number;
+  retained: Footprint;
   shedToolTokens: number;
   shedNonToolTokens: number;
   droppedUserTurns: number;
@@ -337,7 +339,35 @@ interface ScaledTurnStep extends RawTurnStep {
   scaledTokens: number;
 }
 
+interface Footprint {
+  images: number;
+  bytes: number;
+  tool: number;
+}
+
+function addFootprint(total: Footprint, entry: SessionEntry, index: SessionIndex, tokens: number): void {
+  const role = entryRole(entry);
+  if (role === "toolResult" || role === "bashExecution") total.tool += tokens;
+  // A verbatim graft can reintroduce images; dialogue ranges only project placeholders.
+  const d = entry.type === "branch_summary" ? entry.details as AcmGraftDetails | undefined : undefined;
+  const parts = d?.kind === "acm_graft" && Array.isArray(d.blocks)
+    ? buildProjectedContent(d, index) : extractNodeImages(entry, index.replacements);
+  for (const part of parts) {
+    if (part.type !== "image") continue;
+    total.images++;
+    total.bytes += part.data.length;
+  }
+}
+
+function formatImages({ images, bytes }: Footprint, showZero = false): string {
+  if (!images) return showZero ? " · 0 imgs" : "";
+  const size = bytes < 10000 ? `${bytes} B` : `${(bytes / 1e6).toFixed(2)} MB`;
+  return ` · ${images} img${images === 1 ? "" : "s"} ${size} b64`;
+}
+
 interface BranchMetrics {
+  segScale: number;
+  footprint: Footprint;
   index: SessionIndex;
   boundaryId: string;
   totalTokens: number;
@@ -356,7 +386,7 @@ interface BranchMetrics {
   currentTurnFirstUsageInput: number | null;
   currentTurnPreUsageTokensScaled: number;
   currentTurnNonUserTokensScaled: number;
-  visibleItems: Array<{ id: string; pos: number; tok: number }>;
+  visibleItems: Array<{ id: string; pos: number; tok: number; prefix: Footprint }>;
   lastVisibleEntryId: string | null;
 }
 
@@ -834,7 +864,6 @@ function collectBranchMetrics(
   const { rawPos, boundaryRawIdx } = scanBranchBoundaries(branch);
 
   let estimatedTotal = 0;
-  let toolTokens = 0;
   let userTokens = 0;
   let assistantTokens = 0;
 
@@ -854,7 +883,8 @@ function collectBranchMetrics(
       effectiveSystemEvents.push({ pos: compactionRawIdx, msg: compSys });
     }
   }
-  const items: Array<{ id: string; pos: number; tok: number }> = [];
+  const items: BranchMetrics["visibleItems"] = [];
+  const footprint = { images: 0, bytes: 0, tool: 0 };
   const rawSegments: BranchSegment[] = [];
   let curSeg: BranchSegment | null = null;
   let curSegPreCompaction = false;
@@ -890,15 +920,14 @@ function collectBranchMetrics(
     const tok = estimateEntryTokens(e, index);
     const line = index.lineById.get(e.id) ?? 0;
     const itemIdx = items.length;
-    items.push({ id: e.id, pos, tok });
+    addFootprint(footprint, e, index, tok);
+    items.push({ id: e.id, pos, tok, prefix: { ...footprint } });
     estimatedTotal += tok;
 
     const role = entryRole(e);
     if (!role.startsWith("custom:")) lastNonCustomRole = role;
     const isTool = role === "toolResult" || role === "bashExecution";
-    if (isTool) {
-      toolTokens += tok;
-    } else if (role === "user") {
+    if (role === "user") {
       userTokens += tok;
     } else if (role === "assistant") {
       assistantTokens += tok;
@@ -1219,7 +1248,9 @@ function collectBranchMetrics(
     overheadTokens,
     hasBranchUsage,
     estimatedTotal,
-    toolTokensScaled: Math.round(toolTokens * segScale),
+    footprint,
+    segScale,
+    toolTokensScaled: Math.round(footprint.tool * segScale),
     assistantTokensScaled: Math.round(assistantTokens * segScale),
     userTokensScaled: Math.round(userTokens * segScale),
     safeLeaf,
@@ -1254,7 +1285,7 @@ function evaluateTargetAnchorProjection(
   m: BranchMetrics,
   targetEntryId: string,
   cumTokensByEndEntryId: ReadonlyMap<string, number>,
-): { targetTokens: number; prefixCached: boolean; retainedUserIds: Set<string> } {
+) {
   const targetRawPath = getPathToEntry(m.index.byId, targetEntryId);
   const targetIndex = createBranchIndexView(m.index, targetRawPath);
   const targetEffective = sliceEffectiveBranch(targetRawPath);
@@ -1299,9 +1330,11 @@ function evaluateTargetAnchorProjection(
   }
 
   if (prefixCached) {
+    const prefix = m.visibleItems[targetVisibleEntries.length - 1]?.prefix ?? { images: 0, bytes: 0, tool: 0 };
+    const retained = { ...prefix, tool: Math.round(prefix.tool * m.segScale) };
     const segTok = cumTokensByEndEntryId.get(targetEntryId);
     if (segTok !== undefined) {
-      return { targetTokens: segTok, prefixCached: true, retainedUserIds };
+      return { targetTokens: segTok, prefixCached: true, retainedUserIds, retained };
     }
     let rawSum = 0;
     for (let i = 0; i < targetVisibleEntries.length; i++) {
@@ -1310,17 +1343,22 @@ function evaluateTargetAnchorProjection(
     return {
       targetTokens: Math.max(m.overheadTokens, m.overheadTokens + Math.round(rawSum * m.liveScale)),
       prefixCached: true,
+      retained,
       retainedUserIds,
     };
   }
 
+  const retained = { images: 0, bytes: 0, tool: 0 };
   let targetRawTokens = 0;
   for (const e of targetVisibleEntries) {
-    targetRawTokens += estimateEntryTokens(e, targetIndex);
+    const tok = estimateEntryTokens(e, targetIndex);
+    targetRawTokens += tok;
+    addFootprint(retained, e, targetIndex, tok);
   }
   return {
     targetTokens: Math.max(m.overheadTokens, m.overheadTokens + Math.round(targetRawTokens * m.liveScale)),
     prefixCached: false,
+    retained: { ...retained, tool: Math.round(retained.tool * m.liveScale) },
     retainedUserIds,
   };
 }
@@ -1452,6 +1490,7 @@ function selectSafeAnchorsFromMetrics(
         targetTokens,
         shedTokens,
         ...bctBreak,
+        retained: proj.retained,
         prefixCached: proj.prefixCached,
         reason: isSummary ? "before_current_turn (keeps prior summary)" : "before_current_turn (keeps prior turns)",
         preview: segForBct?.preview ?? "",
@@ -1504,6 +1543,7 @@ function selectSafeAnchorsFromMetrics(
       targetTokens,
       shedTokens,
       ...phaseBreak,
+      retained: proj.retained,
       prefixCached: proj.prefixCached,
       reason,
       preview: seg.preview,
@@ -1552,6 +1592,7 @@ function selectSafeAnchorsFromMetrics(
       targetTokens,
       shedTokens,
       ...msBreak,
+      retained: proj.retained,
       prefixCached: proj.prefixCached,
       reason: `prior milestone${msTitle}`,
       preview: seg.preview,
@@ -1640,7 +1681,7 @@ function formatSafeAnchorsLines(
     const msWarn = formatCrossedMilestonesClause(a.crossedMilestones, true);
     const warn = a.dropsOpenRefs.length > 0 ? ` · drops open ${a.dropsOpenRefs.join(", ")}` : "";
     lines.push(
-      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (${comp}${turns} · ${cacheTag}${msWarn}${warn})`,
+      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (${comp}${turns} · ${cacheTag} · keeps ${fmtK(a.retained.tool)} tool${formatImages(a.retained, true)}${msWarn}${warn})`,
     );
   }
   const rootShed = Math.max(0, totalTokens - overheadTokens);
@@ -1648,7 +1689,7 @@ function formatSafeAnchorsLines(
   const rootNote = pastRedline
     ? `0% cached · redline bypass${rootMs}`
     : `0% cached${rootMs} · clean-slate reset (topic pivot, or confirm { forceRoot: true } if prompted)`;
-  lines.push(`  root  resets ancestry -> ~${fmtK(overheadTokens)} tok (sheds ~${fmtK(rootShed)} · ${rootNote})`);
+  lines.push(`  root  resets ancestry -> ~${fmtK(overheadTokens)} tok (sheds ~${fmtK(rootShed)} · ${rootNote} · keeps 0 tool · 0 imgs)`);
   return lines;
 }
 
@@ -1768,7 +1809,7 @@ export function buildTurnViewportWithDiagnostics(
       : null;
     const text = [
       `<acm_view>`,
-      `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+      `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${formatImages(m.footprint)} · leaf ${leafRef}`,
       ...hintLines,
       ...(footer ? [footer] : []),
       `</acm_view>`,
@@ -1795,7 +1836,7 @@ export function buildTurnViewportWithDiagnostics(
   if (!pastRedline && !pastFog && !crossedToolBucket) {
     const text = [
       `<acm_view>`,
-      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${formatImages(m.footprint)} · leaf ${leafRef}`,
       ...hintLines,
       `</acm_view>`,
     ].join("\n");
@@ -1841,7 +1882,7 @@ export function buildTurnViewportWithDiagnostics(
 
   const lines = [
     `<acm_view>`,
-    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${formatImages(m.footprint)} · leaf ${leafRef}`,
     `prior context (~${fmtK(priorTotalTokens)} tokens):`,
     ...shownPrior.map((s) => formatSegmentLine(s)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
@@ -2091,7 +2132,7 @@ export function evaluateMidTurnViewportWithDiagnostics(
 
   const lines = [
     `<acm_view>`,
-    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)}) · leaf ${leafRef}`,
+    `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${formatImages(m.footprint)} · leaf ${leafRef}`,
   ];
 
   if (shownPrior.length > 0) {
