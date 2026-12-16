@@ -391,7 +391,17 @@ function citationParts(raw: string): ProsePart[] {
   if (!match) return plain;
   // The SDK may append resize notes and the history renderer adds one placeholder per image.
   const suffix = match[2]!.trim().split(/\r?\n/).filter(Boolean);
-  if (suffix.some(line => !/^\[image(?:(?: \d+\/\d+ · L\d+)? · [^\]]+ · omitted)?\]$|^\[Image converted from image\/[\w.+-]+ to image\/[\w.+-]+\.\]$|^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [\d.]+ to map to original image\.\]$/.test(line))) return plain;
+  const imageIds = new Set<string>();
+  if (suffix[0] === '<t3_context version="1">') {
+    const end = suffix.indexOf("</t3_context>");
+    if (end < 0) return plain;
+    const envelope = suffix.splice(0, end + 1).slice(1, -1).join("\n");
+    const image = /<context kind="image" id="([^"\n]+)">\nname: [^\n]+\nmimeType: image\/[^\n]+\nsizeBytes: \d+\nattachmentId: [^\n]+\n<\/context>/g;
+    for (const m of envelope.matchAll(image)) imageIds.add(m[1]!);
+    if (!imageIds.size || envelope.replace(image, "").trim()) return plain;
+  }
+  const omitted = "[Image omitted: could not be resized below the inline image size limit.]";
+  if (suffix.some(line => line !== omitted && !/^\[image(?:(?: \d+\/\d+ · L\d+)? · [^\]]+ · omitted)?\]$|^\[Image converted from image\/[\w.+-]+ to image\/[\w.+-]+\.\]$|^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [\d.]+ to map to original image\.\]$/.test(line))) return plain;
   let rows: unknown;
   try {
     rows = JSON.parse(match[1]!);
@@ -399,7 +409,8 @@ function citationParts(raw: string): ProsePart[] {
     return plain;
   }
   if (!Array.isArray(rows) || !rows.length) return plain;
-  const prefix = raw.slice(0, match.index);
+  const prefix = raw.slice(0, match.index).replace(/\[Image: [^\]\r\n]+; ref=([^\]\r\n]+)\]/g, (marker, id) =>
+    imageIds.has(id) ? "" : marker);
   const quotes = new Map<string, ProsePart[]>();
   for (const row of rows) {
     const c = row?.citation;
@@ -1124,7 +1135,7 @@ function extractActiveBranchData(
 
   const recentTurns: ActiveBranchData["recentTurns"] = [];
   for (const t of turns.slice(-tier.activeRecentTurnsMax)) {
-    if (contextualRecall && isSyntheticUserPrompt(t.user)) continue;
+    if (contextualRecall && (isSyntheticUserPrompt(t.user) || index.extensionUserIds?.has(t.entries[0]!.id))) continue;
     const { touchedPaths } = extractTouchedPathsAndErrors(t.entries, index.hiddenIds, index.replacements, 8, 0);
     if (!t.user && !t.asst && touchedPaths.length === 0) continue;
     recentTurns.push({
@@ -1241,6 +1252,7 @@ function buildArchiveCandidatesInternal(
   includeRichFields = false,
   queryTerms: readonly string[] = [],
   contextualRecall = false,
+  extensionUserIds?: ReadonlySet<string>,
 ): { index: SessionIndex; candidates: InternalArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number; priorData?: ActiveBranchData } {
   const index = buildSessionIndex(allEntries, sessionId, activeBranch);
   const activeSet = new Set(activeBranch.map((e) => e.id));
@@ -1262,10 +1274,22 @@ function buildArchiveCandidatesInternal(
   // then sort chronologically for timeline order.
   archivedTips.sort((a, b) => b.line - a.line);
 
+  if (contextualRecall) index.extensionUserIds = extensionUserIds;
   const minTerms = contextualRecall ? 1 : 3;
   const priorData = contextualRecall ? extractActiveBranchData(index, activeBranch, L1_TIER_RICH, true, true) : undefined;
-  const prior = priorData?.recentTurns.findLast(t => t.user)?.user;
-  if (prior && queryTerms.length < 16) {
+  let prior: string | undefined;
+  if (contextualRecall && queryTerms.length < 16) {
+    const effective = sliceEffectiveBranch(activeBranch);
+    for (let i = effective.length - 1; i >= 0; i--) {
+      const e = effective[i]!;
+      if (entryRole(e) !== "user" || index.hiddenIds.has(e.id) || extensionUserIds?.has(e.id)) continue;
+      const text = withoutPulse(extractNodeText(e, index.replacements));
+      if (!text || isSyntheticUserPrompt(text)) continue;
+      prior = text;
+      break;
+    }
+  }
+  if (prior) {
     queryTerms = [...new Set([...queryTerms, ...extractArchiveQueryTerms(prior)])].slice(0, 16);
   }
   const headlineMaps = buildDepartedHeadlineMaps(index);
@@ -1993,6 +2017,7 @@ function fitCandidatesToBudget(
 
 export interface EvaluateArchiveHintsInput {
   contextualRecall?: boolean;
+  extensionUserIds?: ReadonlySet<string> | undefined;
   allEntries: readonly SessionEntry[];
   activeBranch: readonly SessionEntry[];
   sessionId: string;
@@ -2111,6 +2136,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     true,
     extractArchiveQueryTerms(prompt),
     input.contextualRecall,
+    input.extensionUserIds,
   );
   if (candidates.length === 0) {
     return finish([], {
@@ -2190,17 +2216,17 @@ export async function evaluateArchiveHintsWithDiagnostics(
     const choice = res.answers.which_archived_branch;
     const options = questions.which_archived_branch;
     if (options?.type !== "choice" || !options.criteria.current_only || !selected.hints.length) return scored();
-    // Resume and dead-end signals are not fact lookups. A record need not contain an answer.
-    const b = selected.boolProbs;
-    if (b.resumes_archived >= b.recalls_archived || b.repeats_dead_end >= b.recalls_archived) return scored();
     if (choice?.type !== "choice" || choice.choice === "current_only") {
       selected.hints = [];
       return scored();
     }
+    // Only a request to resume or revisit a dead end bypasses factual verification.
+    const b = selected.boolProbs;
+    if (b.resumes_archived >= b.recalls_archived || b.repeats_dead_end >= b.recalls_archived) return scored();
     const candidate = kept.find(c => c.tip === selected.hints[0]!.tip)!;
     const card = (state.archived_branches as JsonObject)[candidate.semanticKey] as JsonObject;
     const passage = card.excerpt || card.conclusion || card.user_ask;
-    if (!passage || candidate.excerpt || candidate.hasOpenAsk || candidate.status === "paused_unfinished" || candidate.status === "dead_end_failed") return scored();
+    if (!passage || candidate.excerpt) return scored();
     const evidence = { passage, ...(card.excerpt && card.conclusion ? { last_exchange: card.conclusion } : {}) };
     selected.hints = selected.hints.slice(0, 1);
     const p = choice.probabilities?.[candidate.semanticKey] ?? 0;
@@ -2211,8 +2237,13 @@ export async function evaluateArchiveHintsWithDiagnostics(
     if (p >= 0.98 && selected.gateScore >= 0.90) return scored();
     const remaining = Math.floor(expires - performance.now());
     if (remaining <= 0 || ac.signal.aborted) return { kind: "timeout" };
+    const active = state.active_branch as JsonObject;
     const check = await registry.classify!(model, {
-      state: { active: (state.active_branch as JsonObject).recent_turns ?? {}, question: state.current_user_ask!, evidence },
+      state: {
+        active: active.recent_turns ?? {},
+        ...(active.carried_from_last_graft ? { carried_from_last_graft: active.carried_from_last_graft } : {}),
+        question: state.current_user_ask!, evidence,
+      },
       questions: RECALL_CHECK,
     }, { signal: ac.signal, timeoutMs: remaining });
     if (check.stopReason !== "stop" || !check.answers) return { kind: "bad_response" };

@@ -1816,6 +1816,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         ctx,
         config: archiveHintsCfg,
         contextualRecall: process.env.PI_ACM_CONTEXTUAL_RECALL === "1",
+        extensionUserIds: ambientJev.extensionUserIds(smKey, sm.getSessionId()),
         departedBranchMeta,
       });
 
