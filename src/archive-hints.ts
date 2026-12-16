@@ -443,11 +443,11 @@ function focusProse(parts: ProsePart[], terms: readonly string[], width: number)
   if (parts.length > 1) {
     const full = parts.map(p => p.quoted ? `${QUOTE_PREFIX}${p.text}]` : p.text).join(" ");
     if (normalizePromptKey(full).length <= width) {
-      const score = focusedPassage(parts.map(p => p.text).join(" "), terms, width).score;
-      return { score, text: normalizePromptKey(full) };
+      const hit = focusedPassage(parts.map(p => p.text).join(" "), terms, width);
+      return { ...hit, text: normalizePromptKey(full) };
     }
   }
-  let best = { score: 0, text: "" };
+  let best = { score: 0, termCount: 0, text: "" };
   for (const part of parts) {
     const hit = focusedPassage(part.text, terms, part.quoted ? width - QUOTE_PREFIX.length - 1 : width);
     if (hit.score > best.score) best = part.quoted ? { ...hit, text: `${QUOTE_PREFIX}${hit.text}]` } : hit;
@@ -459,17 +459,20 @@ function focusProse(parts: ProsePart[], terms: readonly string[], width: number)
 function focusedPassage(raw: string, terms: readonly string[], width: number) {
   const text = cleanText(raw).replace(/\s+/g, " ").trim();
   const stride = Math.floor(width / 3);
-  let best = { score: 0, text: "" };
+  let best = { score: 0, termCount: 0, text: "" };
   for (let offset = 0; offset < text.length; offset += stride) {
     const part = text.slice(offset, offset + width);
     const lower = part.toLowerCase();
     const middle = lower.slice(stride, 2 * stride);
     let score = 0;
+    let termCount = 0;
     for (const term of terms) {
       // At most 16 terms: the center bonus only breaks ties.
-      if (lower.includes(term)) score += Math.min(8, term.length) + (middle.includes(term) ? 0.01 : 0);
+      if (!lower.includes(term)) continue;
+      termCount++;
+      score += Math.min(8, term.length) + (middle.includes(term) ? 0.01 : 0);
     }
-    if (score > best.score) best = { score, text: part };
+    if (score > best.score) best = { score, termCount, text: part };
     if (offset + width >= text.length) break;
   }
   return best;
@@ -1446,6 +1449,8 @@ function buildArchiveCandidatesInternal(
         for (const text of texts) {
           const hit = focusProse(role === "user" ? citationParts(text) : [{ text }], queryTerms, L1_TIER_MEDIUM.branchExcerptMax - 12);
           if (hit.score <= bestScore || userAsk?.includes(hit.text) || conclusion?.includes(hit.text)) continue;
+          // Weak lexical overlaps can pull unrelated events into a live decision.
+          if (hit.termCount < 3) continue;
           bestScore = hit.score;
           richExcerpt = `[${role}] ${hit.text}`;
         }
