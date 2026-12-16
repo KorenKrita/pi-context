@@ -21,7 +21,7 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
 
 **Primitives** (\`acm.*\` in \`codemode\`; \`help("acm")\`):
 - \`acm.tree()\` -> \`{ branches: [{ tip, forkFrom, tokens, status?, hasOpenAsk? }] }\`
-- \`acm.path({ from?, view?: "nodes" | "turns", offset? })\` -> \`nodes | turns\` (1-based \`offset\`; negative=tail)
+- \`acm.path({ from?, view?: "nodes" | "turns", offset? })\` (1-based; negative=tail): \`(await acm.path()).nodes\` or \`(await acm.path({view:"turns"})).turns\`
 - \`acm.search(pattern, opts?)\` & \`acm.read("L<n>", opts?)\` incl. toolCall code/args (\`callRef?\`, \`nonContent?\`, \`adjacent?\`)
 - \`await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)\` — barrier: string or \`[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
 

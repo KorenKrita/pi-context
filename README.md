@@ -137,7 +137,7 @@ await acm.graft(
 
 **原语**（`codemode` 中的 `acm.*`；`help("acm")`）：
 - `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、`tokens`（估算）、`lastGraftOrigin`
-- `acm.path({ from?, view?: "nodes" | "turns", offset?, limit? })` — 祖先链路（1-based `offset`，负数从尾部倒数如 `-20`，返回 `nodes` 或 `turns`）
+- `acm.path({ from?, view?: "nodes" | "turns", offset?, limit? })` — 祖先链路（`offset` 从 1 起，负数从尾部倒数）。取节点用 `(await acm.path()).nodes`，取轮次用 `(await acm.path({view:"turns"})).turns`。
 - `acm.search(pattern, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索正文与 `toolCall` 代码/参数；原文读取（含 `toolCall` 代码/参数与图片，`toolResult` 附 `callRef`，元数据节点返 `nonContent`/`adjacent`；1-based 行 `offset`、0-based `charOffset`）
 - `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
