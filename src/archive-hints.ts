@@ -1261,7 +1261,7 @@ function buildArchiveCandidatesInternal(
   queryTerms: readonly string[] = [],
   contextualRecall = false,
   extensionUserIds?: ReadonlySet<string>,
-): { index: SessionIndex; candidates: InternalArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number; priorData?: ActiveBranchData } {
+): { index: SessionIndex; candidates: InternalArchiveCandidate[]; totalArchivedTips: number; redactedOmitted: number; priorData?: ActiveBranchData; queryTerms: readonly string[] } {
   const index = buildSessionIndex(allEntries, sessionId, activeBranch);
   const activeSet = new Set(activeBranch.map((e) => e.id));
   const archivedTips: Array<{ entry: SessionEntry; line: number }> = [];
@@ -1275,7 +1275,7 @@ function buildArchiveCandidatesInternal(
   }
 
   if (archivedTips.length === 0 || maxCandidates <= 0) {
-    return { index, candidates: [], totalArchivedTips: archivedTips.length, redactedOmitted: 0 };
+    return { index, candidates: [], totalArchivedTips: archivedTips.length, redactedOmitted: 0, queryTerms };
   }
 
   // Evaluate newest-first and only count valid, non-redacted candidates toward maxCandidates,
@@ -1565,7 +1565,10 @@ function buildArchiveCandidatesInternal(
         return { excerpt: `[${hit.role}] ${hit.text}`, refs: dialogueRefs(hit.entry), score: hit.score };
       };
       ({ excerpt: richExcerpt, refs: richRefs } = supplemental(richUserAsk, richConclusion));
-      ({ excerpt: mediumExcerpt, refs: mediumRefs, score: matchScore = 0 } = supplemental(mediumUserAsk, richConclusion && clipTail(richConclusion, L1_TIER_MEDIUM.branchConclusionMax)));
+      // The smaller tier can omit text still present in a medium-length answer.
+      ({ excerpt: mediumExcerpt, refs: mediumRefs, score: matchScore = 0 } = contextualRecall
+        ? supplemental(userAsk, conclusion)
+        : supplemental(mediumUserAsk, richConclusion && clipTail(richConclusion, L1_TIER_MEDIUM.branchConclusionMax)));
     }
 
     // If the entire exclusive tail was redacted (no headline, userAsk, conclusion, paths, or excerpt), omit candidate.
@@ -1634,7 +1637,7 @@ function buildArchiveCandidatesInternal(
     c.semanticKey = key;
   }
 
-  return { index, candidates, totalArchivedTips: archivedTips.length, redactedOmitted, ...(priorData ? { priorData } : {}) };
+  return { index, candidates, totalArchivedTips: archivedTips.length, redactedOmitted, queryTerms, ...(priorData ? { priorData } : {}) };
 }
 
 function buildChoiceCriterion(cand: ArchiveCandidate, isDuplicateTitle: boolean, preferConclusion = false): string {
@@ -1656,7 +1659,7 @@ function buildChoiceCriterion(cand: ArchiveCandidate, isDuplicateTitle: boolean,
   return parts.join(" | ") || clipText(cand.displayLabel, CHOICE_CRITERION_PART_MAX_CHARS);
 }
 
-function buildBoolQuestions(): Record<string, ClassifierQuestion> {
+function buildBoolQuestions(contextual: boolean): Record<string, ClassifierQuestion> {
   return {
     resumes_archived: {
       type: "bool",
@@ -1672,8 +1675,12 @@ function buildBoolQuestions(): Record<string, ClassifierQuestion> {
       instructions:
         "Does `current_user_ask` ask to retrieve earlier findings or review/summarize earlier session history stored in `archived_branches` that is absent from `active_branch`?",
       criteria: {
-        true: "User asks about concrete earlier findings, discussions, or file analysis, or asks to review/summarize the session's earlier timeline or history recorded in `archived_branches` that is NOT already stated in `active_branch`; an explicit change from the old value in `active_branch` to a new answer for the requested detail counts as missing information.",
-        false: "`active_branch` already gives the applicable answer, the archive changes only a different detail, or the question is general or fresh.",
+        true: contextual
+          ? "User asks about concrete earlier findings, discussions, or file analysis, or asks to review/summarize the session's earlier timeline or history recorded in `archived_branches` that is NOT already stated in `active_branch`; an explicit change from the old value in `active_branch` to a new answer for the requested detail counts as missing information."
+          : "User asks about concrete earlier findings, discussions, or file analysis, or asks to review/summarize the session's earlier timeline or history recorded in `archived_branches` that is NOT already stated in `active_branch`",
+        false: contextual
+          ? "`active_branch` already gives the applicable answer, the archive changes only a different detail, or the question is general or fresh."
+          : "`active_branch` already states the answer, or user is asking a general/fresh question without needing details from `archived_branches`",
       },
     },
     repeats_dead_end: {
@@ -1689,7 +1696,7 @@ function buildBoolQuestions(): Record<string, ClassifierQuestion> {
 }
 
 function buildClassifierQuestions(candidates: readonly ArchiveCandidate[], cards?: JsonObject): Record<string, ClassifierQuestion> {
-  const questions = buildBoolQuestions();
+  const questions = buildBoolQuestions(!!cards);
 
   if (candidates.length >= 2 || (cards && candidates.length === 1)) {
     const titleCounts = new Map<string, number>();
@@ -1962,6 +1969,7 @@ function fitCandidatesToBudget(
   standardActiveData: ActiveBranchData,
   candidates: readonly InternalArchiveCandidate[],
   contextualRecall: boolean,
+  terms: readonly string[],
 ): {
   state: JsonObject;
   tier: L1DetailTier;
@@ -1987,8 +1995,27 @@ function fitCandidatesToBudget(
   if (candidates.length > 0) {
     const allFull = candidates.map((cand) => ({ cand, compact: false }));
     for (const tier of [L1_TIER_RICH, L1_TIER_MEDIUM]) {
-      const trial = renderWirePayload(rawUserAsk, richActiveData, allFull, tier, contextualRecall);
-      const m = measure(trial);
+      let trial = renderWirePayload(rawUserAsk, richActiveData, allFull, tier, contextualRecall);
+      let m = measure(trial);
+      // Trim supporting material only after choosing a tier. Keep matching passages,
+      // current prompt and active turns identical, even for a long request.
+      if (contextualRecall && m.fits && m.tokens > 16_000) {
+        const relevant = (text: string) => {
+          const lower = text.toLowerCase();
+          return terms.some(term => lower.includes(term));
+        };
+        const lean = allFull.map(({ cand }) => ({ compact: false, cand: {
+          ...cand, touchedPaths: cand.touchedPaths.filter((p, i) => i < 3 || relevant(p)),
+          ...(cand.richErrors ? { richErrors: cand.richErrors.filter((e, i) => !i || relevant(e)) } : {}),
+          ...(cand.richConclusion && !relevant(cand.richConclusion) ? { richConclusion: clipTail(cand.richConclusion, L1_TIER_STANDARD.branchConclusionMax) } : {}),
+        } }));
+        const reduced = renderWirePayload(rawUserAsk, richActiveData, lean, tier, true);
+        const cost = measure(reduced);
+        if (cost.fits && cost.tokens < m.tokens) {
+          trial = reduced;
+          m = cost;
+        }
+      }
       if (m.fits) {
         const keptTips = trial.kept.map((cand) => ({
           tip: cand.tip,
@@ -2184,7 +2211,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
   if (!model) return finish([], { outcome: "no_classifier" });
 
   const prompt = input.contextualRecall ? withoutPulse(input.userPrompt) : input.userPrompt;
-  const { index, candidates, totalArchivedTips, redactedOmitted, priorData } = buildArchiveCandidatesInternal(
+  const { index, candidates, totalArchivedTips, redactedOmitted, priorData, queryTerms } = buildArchiveCandidatesInternal(
     input.allEntries,
     input.activeBranch,
     input.sessionId,
@@ -2218,7 +2245,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
   const richActiveData = priorData ?? extractActiveBranchData(index, input.activeBranch, L1_TIER_RICH, true);
   const standardActiveData = extractActiveBranchData(index, input.activeBranch, L1_TIER_STANDARD, false, input.contextualRecall);
   const { state, questions, tier, kept, keptFull, keptCompact, droppedByBudget, wireStateChars, estJevTokens, keptTips } =
-    fitCandidatesToBudget(prompt, richActiveData, standardActiveData, candidates, !!input.contextualRecall);
+    fitCandidatesToBudget(prompt, richActiveData, standardActiveData, candidates, !!input.contextualRecall, queryTerms);
   const packDiag = {
     totalArchivedTips,
     validCandidates: candidates.length,

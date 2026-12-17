@@ -8647,6 +8647,32 @@ ${shortClosing}`;
     expect(result.diagnostics.wireStateChars).toBeLessThanOrEqual(72_000);
   });
 
+  test("Contextual recall: trim long unrelated conclusions without losing a matching final answer or the current question", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("lean-context");
+    const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+    const root = user("Start");
+    for (let i = 0; i < 18; i++) {
+      sm.leafId = root.id;
+      user(`服务 ${i}`);
+      const text = (i === 1 ? "摄影展门票改交小栩。" : "无关材料。") + "订单处理正常。".repeat(130);
+      sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } } as any);
+    }
+    sm.leafId = root.id;
+    const userPrompt = "摄影展门票交给谁？" + "额外说明".repeat(520);
+    let packet: any;
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any) => {
+      packet = req;
+      return { stopReason: "stop", answers: {} };
+    } } } as any;
+    const { diagnostics } = await evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+      activeLeafId: sm.leafId, sessionId: sm.getSessionId(), config: DEFAULT_ARCHIVE_HINTS_CONFIG, contextualRecall: true, userPrompt });
+    expect(packet.state.current_user_ask).toBe(userPrompt);
+    expect(Object.keys(packet.state.archived_branches)).toHaveLength(18);
+    expect(JSON.stringify(packet.state.archived_branches)).toContain("改交小栩");
+    expect(diagnostics.estJevTokens).toBeLessThan(16_000);
+  });
+
   test("Contextual recall: use the last visible turn, allow abstention and check ambiguous evidence", async () => {
     const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
     const sm = createFakeSession("contextual-recall");

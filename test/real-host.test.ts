@@ -843,7 +843,7 @@ describe("pi-context real Pi host integration regressions", () => {
         await say("Continue.", "We need the packaging label.");
         await say(mode === "pronoun" ? "What was it?" : "Which label?", "Done.");
         const req = host.llm.systemOneRequests.at(-1)!;
-        if (mode === "standard") expect(JSON.stringify(req.questions)).not.toContain("current_only");
+        if (mode === "standard") expect(JSON.stringify(req.questions)).toContain("current_only");
         const prompt = JSON.stringify(host.llm.requests.at(-1)?.messages);
         const expected = stopped ? `L${question}` : `L${question}, L${question + 1}`;
         expect(prompt).toContain(`(dialogue ${expected})`);
