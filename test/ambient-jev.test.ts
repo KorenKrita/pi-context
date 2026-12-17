@@ -156,6 +156,22 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     }
   });
 
+  test("<acm_view> keeps folded turn labels valid when an emoji crosses the limit", () => {
+    const sm = createFakeSession("fold-unicode");
+    const prefix = "x".repeat(25);
+    for (let i = 0; i < 10; i++) {
+      sm.append({ type: "message", message: { role: "user", content: `${prefix}🐉 turn ${i}` } } as any);
+      if (i === 9) {
+        sm.append({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "a", name: "read", arguments: {} }] } } as any);
+        sm.append({ type: "message", message: { role: "toolResult", toolCallId: "a", toolName: "read", content: [{ type: "text", text: padText("log", 300_000) }] } } as any);
+      }
+      sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "done" }] } } as any);
+    }
+    sm.append({ type: "message", message: { role: "user", content: "Next?" } } as any);
+    const view = buildTurnViewportWithDiagnostics(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 128_000);
+    expect(view.text).toContain(`${prefix} (+`);
+  });
+
   test("2. <acm_view> renders role-labeled safe anchors, open/deferred reminders, pins open coordinates against folding, and applies Slot 2 hysteresis", () => {
     const sm = createFakeSession("sess-anchors-view");
     sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);

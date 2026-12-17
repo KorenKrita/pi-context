@@ -21,6 +21,7 @@ import {
   isSafeGraftTarget,
   isSyntheticUserPrompt,
   previewText,
+  sliceText,
   resolveBeforeCurrentTurnTarget,
   sliceEffectiveBranch,
   type AssistantUsageTokens,
@@ -590,7 +591,7 @@ function compactSegments(
       a.isSyntheticUser = false;
     }
     a.replyPreview = "";
-    a.preview = `${a.basePreview.slice(0, 26)} (+${a.turnCount - 1} turns)`;
+    a.preview = `${sliceText(a.basePreview, 0, 26)} (+${a.turnCount - 1} turns)`;
     head.splice(bestIdx + 1, 1);
   }
   return [...head, ...tail];
