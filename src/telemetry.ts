@@ -203,6 +203,7 @@ export function computeBranchCalibration(
 
 export interface ArchiveHint {
   tip: string;
+  refs?: string[];
   forkTip?: string;
   label: string;
   score: number;
@@ -1296,7 +1297,8 @@ function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[
     `archived branches:`,
     ...archiveHints.map((h) => {
       const forkPart = h.forkTip ? ` (fork ${h.forkTip})` : "";
-      return `  ${h.tip}${forkPart} "${previewText(h.label, 72)}"`;
+      const dialogue = h.refs?.length ? ` (dialogue ${h.refs.join(", ")})` : "";
+      return `  ${h.tip}${forkPart} "${previewText(h.label, 72)}"${dialogue}`;
     }),
   ];
 }

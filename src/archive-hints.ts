@@ -1222,10 +1222,17 @@ export function buildActiveBranchSummary(index: SessionIndex, activeBranch: read
  * are never sent to external classifier APIs. Intentionally omits carried `branch_summary`
  * synthesis to avoid repeating standing constraints across archived branches.
  */
+function cancelled(entry: SessionEntry): boolean {
+  return entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "aborted";
+}
+
 interface InternalArchiveCandidate extends ArchiveCandidate {
   richUserAsk?: string;
   mediumUserAsk?: string;
   mediumExcerpt?: string;
+  lastRefs?: string[];
+  mediumRefs?: string[];
+  richRefs?: string[];
   richConclusion?: string;
   /** Extra matched dialogue only when the rich/medium tier fits; standard preserves branch coverage. */
   richExcerpt?: string;
@@ -1418,17 +1425,27 @@ function buildArchiveCandidatesInternal(
         !isGraftOnlyAssistantEntry(e, branchIndex.replacements),
     );
 
-    const exclUserRawTexts = contentExcl
-      .filter((e) => entryRole(e) === "user")
-      .map((e) => extractNodeText(e, branchIndex.replacements))
-      .map(t => contextualRecall ? withoutPulse(t) : t)
-      .filter((t) => cleanText(t).replace(/\s+/g, " ").trim().length > 0);
-    const exclAsstProses = contentExcl
-      .filter((e) => entryRole(e) === "assistant")
-      .map((e) => extractAssistantVisibleProse(e, branchIndex.replacements))
-      .filter(Boolean);
+    const asks: Array<{ entry: SessionEntry; text: string }> = [];
+    const replies: typeof asks = [];
+    let lastDialogue: SessionEntry | undefined;
+    for (const entry of contentExcl) {
+      if (entryRole(entry) === "user") {
+        const raw = extractNodeText(entry, branchIndex.replacements);
+        const text = contextualRecall ? withoutPulse(raw) : raw;
+        if (cleanText(text).trim()) {
+          asks.push({ entry, text });
+          lastDialogue = entry;
+        }
+      } else if (entryRole(entry) === "assistant") {
+        const text = extractAssistantVisibleProse(entry, branchIndex.replacements);
+        if (text) {
+          replies.push({ entry, text });
+          if (!cancelled(entry)) lastDialogue = entry;
+        }
+      }
+    }
 
-    let lastUserRaw = exclUserRawTexts.length > 0 ? exclUserRawTexts[exclUserRawTexts.length - 1] : undefined;
+    let lastUserRaw = asks.at(-1)?.text;
     if (!lastUserRaw && (contentExcl.length > 0 || touchedPaths.length > 0 || extractedErrors.length > 0)) {
       const inheritedIds = new Set(path.slice(0, Math.max(0, forkIdx + 1)).map((e) => e.id));
       for (let i = effective.length - 1; i >= 0; i--) {
@@ -1463,7 +1480,7 @@ function buildArchiveCandidatesInternal(
         }
       }
     }
-    const lastAsstRaw = exclAsstProses.length > 0 ? exclAsstProses[exclAsstProses.length - 1] : undefined;
+    const lastAsstRaw = replies.at(-1)?.text;
 
     // Public ArchiveCandidate fields always preserve standard 240-char / 3-error baseline defaults.
     // Rich fields are populated ONLY for internal L1 elastic tiering (rich/medium).
@@ -1504,21 +1521,31 @@ function buildArchiveCandidatesInternal(
     // The last exchange may be unrelated to the current question. Only use visible
     // dialogue from this branch; never promote a keyword hit in a tool log to L1.
     let mediumExcerpt = richExcerpt;
+    let richRefs: string[] | undefined, mediumRefs: string[] | undefined;
+    // Pair only a direct exchange, never adjacent JSONL lines from unrelated branches.
+    const dialogueRefs = (entry?: SessionEntry) => {
+      if (!contextualRecall || !entry || index.hiddenIds.has(entry.id) || cancelled(entry)) return undefined;
+      const user = entryRole(entry) === "user" ? entry : asks.find(a => a.entry.id === entry.parentId)?.entry;
+      const reply = entryRole(entry) === "assistant" ? entry : replies.find(a => a.entry.parentId === entry.id && !cancelled(a.entry))?.entry;
+      return [user, reply].flatMap(e => e && !index.hiddenIds.has(e.id) ? [formatLine(index.lineById.get(e.id)!)] : []);
+    };
+    const lastRefs = dialogueRefs(lastDialogue);
     if (queryTerms.length && (userAsk || conclusion)) {
-      const hits: Array<{ score: number; role: string; text: string }> = [];
-      for (const [role, texts] of [["user", exclUserRawTexts], ["assistant", exclAsstProses]] as const) {
-        for (const text of texts) {
+      const hits: Array<{ score: number; role: string; text: string; entry: SessionEntry }> = [];
+      for (const [role, texts] of [["user", asks], ["assistant", replies]] as const) {
+        for (const { entry, text } of texts) {
           const hit = focusProse(role === "user" ? citationParts(text) : [{ text }], queryTerms, L1_TIER_MEDIUM.branchExcerptMax - 12, minTerms);
-          if (hit.termCount >= minTerms) hits.push({ ...hit, role });
+          if (hit.termCount >= minTerms) hits.push({ ...hit, role, entry });
         }
       }
       hits.sort((a, b) => b.score - a.score);
       const supplemental = (ask?: string, answer?: string) => {
         const hit = hits.find(h => !ask?.includes(h.text) && !answer?.includes(h.text));
-        return hit ? `[${hit.role}] ${hit.text}` : undefined;
+        if (!hit) return {};
+        return { excerpt: `[${hit.role}] ${hit.text}`, refs: dialogueRefs(hit.entry) };
       };
-      richExcerpt = supplemental(richUserAsk, richConclusion);
-      mediumExcerpt = supplemental(mediumUserAsk, richConclusion && clipTail(richConclusion, L1_TIER_MEDIUM.branchConclusionMax));
+      ({ excerpt: richExcerpt, refs: richRefs } = supplemental(richUserAsk, richConclusion));
+      ({ excerpt: mediumExcerpt, refs: mediumRefs } = supplemental(mediumUserAsk, richConclusion && clipTail(richConclusion, L1_TIER_MEDIUM.branchConclusionMax)));
     }
 
     // If the entire exclusive tail was redacted (no headline, userAsk, conclusion, paths, or excerpt), omit candidate.
@@ -1554,6 +1581,9 @@ function buildArchiveCandidatesInternal(
       ...(richUserAsk ? { richUserAsk } : {}),
       ...(mediumUserAsk ? { mediumUserAsk } : {}),
       ...(mediumExcerpt ? { mediumExcerpt } : {}),
+      ...(lastRefs ? { lastRefs } : {}),
+      ...(mediumRefs ? { mediumRefs } : {}),
+      ...(richRefs ? { richRefs } : {}),
       ...(richConclusion ? { richConclusion } : {}),
       ...(richExcerpt ? { richExcerpt } : {}),
       ...(richErrors ? { richErrors } : {}),
@@ -1913,6 +1943,7 @@ function fitCandidatesToBudget(
   contextualRecall: boolean,
 ): {
   state: JsonObject;
+  tier: L1DetailTier;
   questions: Record<string, ClassifierQuestion>;
   kept: ArchiveCandidate[];
   keptFull: number;
@@ -1945,6 +1976,7 @@ function fitCandidatesToBudget(
         }));
         return {
           ...trial,
+          tier,
           keptFull: trial.kept.length,
           keptCompact: 0,
           droppedByBudget: 0,
@@ -2009,6 +2041,7 @@ function fitCandidatesToBudget(
 
   return {
     ...finalPayload,
+    tier: L1_TIER_STANDARD,
     keptFull,
     keptCompact,
     droppedByBudget: Math.max(0, candidates.length - selected.length),
@@ -2162,7 +2195,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
 
   const richActiveData = priorData ?? extractActiveBranchData(index, input.activeBranch, L1_TIER_RICH, true);
   const standardActiveData = extractActiveBranchData(index, input.activeBranch, L1_TIER_STANDARD, false, input.contextualRecall);
-  const { state, questions, kept, keptFull, keptCompact, droppedByBudget, wireStateChars, estJevTokens, keptTips } =
+  const { state, questions, tier, kept, keptFull, keptCompact, droppedByBudget, wireStateChars, estJevTokens, keptTips } =
     fitCandidatesToBudget(prompt, richActiveData, standardActiveData, candidates, !!input.contextualRecall);
   const packDiag = {
     totalArchivedTips,
@@ -2226,7 +2259,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     // Only a request to resume or revisit a dead end bypasses factual verification.
     const b = selected.boolProbs;
     if (b.resumes_archived >= b.recalls_archived || b.repeats_dead_end >= b.recalls_archived) return scored();
-    const candidate = kept.find(c => c.tip === selected.hints[0]!.tip)!;
+    const candidate = candidates.find(c => c.tip === selected.hints[0]!.tip)!;
     const card = (state.archived_branches as JsonObject)[candidate.semanticKey] as JsonObject;
     const passage = card.excerpt || card.conclusion || card.user_ask;
     if (!passage || candidate.excerpt) return scored();
@@ -2277,6 +2310,16 @@ export async function evaluateArchiveHintsWithDiagnostics(
       });
     }
     const { hints, boolProbs, gateScore, choiceTopK } = raced.selected;
+    if (input.contextualRecall && boolProbs.recalls_archived > Math.max(boolProbs.resumes_archived, boolProbs.repeats_dead_end)) {
+      for (const hint of hints) {
+        const candidate = candidates.find(c => c.tip === hint.tip)!;
+        const card = (state.archived_branches as JsonObject)[candidate.semanticKey] as JsonObject;
+        const refs = card.excerpt
+          ? (tier === L1_TIER_RICH ? candidate.richRefs : candidate.mediumRefs)
+          : candidate.lastRefs;
+        if (refs) hint.refs = refs;
+      }
+    }
     return finish(hints, {
       outcome: hints.length > 0 ? "hit" : "below_threshold",
       ...packDiag,

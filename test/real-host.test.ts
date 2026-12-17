@@ -19,6 +19,7 @@ type ScriptedReply =
   | {
       text: string;
       streamError?: boolean;
+      holdOpen?: boolean;
       delayMs?: number;
       usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
     }
@@ -130,6 +131,7 @@ async function startLoopbackLlm(
         }
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(pkt(delta, null));
+        if ("holdOpen" in next && next.holdOpen) return;
         res.write(pkt({}, finish, next.usage));
         res.end("data: [DONE]\n\n");
       };
@@ -665,6 +667,7 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.session.prompt("Start");
       const fork = host.sm.getLeafId()!;
       await host.session.prompt("Check packaging");
+      const answer = host.sm.getLeafId()!;
       await host.session.navigateTree(fork, { summarize: false });
       await host.session.prompt("Switch focus");
       await host.session.navigateTree(fork, { summarize: false });
@@ -674,6 +677,9 @@ describe("pi-context real Pi host integration regressions", () => {
       expect(seen).toEqual(["The wrapper code was ZINC-48."]);
       const wire = JSON.stringify(host.llm.requests.at(-1));
       expect(wire).toContain("archived branches:");
+      const index = buildSessionIndex(host.sm.getEntries(), host.sm.getSessionId(), host.sm.getBranch());
+      const question = index.byId.get(answer)!.parentId!;
+      expect(wire).toContain(`(dialogue L${index.lineById.get(question)}, L${index.lineById.get(answer)})`);
       expect(wire).not.toContain("ZINC-48");
     } finally {
       if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
@@ -681,6 +687,75 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+  for (const mode of ["unanswered", "cancelled", "pronoun", "standard"]) {
+    test(`Contextual recall: factual dialogue coordinates for ${mode}`, async () => {
+      const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
+      process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
+      const queue: ScriptedReply[] = [];
+      const host = await createRealPiHost({
+        queue, ambientJev: { enabled: false }, archiveHints: { enabled: true, shadow: { enabled: false } },
+        onSystemOne(body) {
+          const cards = (body.state as any).archived_branches;
+          const key = Object.keys(cards).find(k => cards[k].user_ask?.startsWith("Packaging")) ?? Object.keys(cards)[0]!;
+          return Object.fromEntries(Object.keys(body.questions ?? {}).map(k => [k, k === "which_archived_branch"
+            ? { type: "choice", choice: key, confidence: 1, probabilities: { [key]: 1 } }
+            : { type: "noul", noul: k === "recalls_archived" ? 1 : 0 }]));
+        },
+      });
+      const say = async (user: string, text: string) => {
+        queue.push({ text });
+        await host.session.prompt(user);
+      };
+      try {
+        await say("Start", "Ready.");
+        const fork = host.sm.getLeafId()!;
+        if (mode === "standard") {
+          for (let i = 0; i < 32; i++) {
+            await say("库存核对".repeat(280) + i, "库存核对完毕。".repeat(260));
+            await host.session.navigateTree(fork, { summarize: false });
+          }
+        }
+        const stopped = mode === "unanswered" || mode === "cancelled";
+        if (stopped || mode === "standard") await say("Inspect wrapper", "Wrapper pending.");
+        const question = host.sm.getEntries().length + 2;
+        if (mode === "unanswered") {
+          const sent = host.llm.requests.length;
+          queue.push({ text: "No reply yet.", delayMs: 2500 });
+          const pending = host.session.prompt("Packaging: label Z14");
+          const deadline = Date.now() + 1500;
+          while (host.llm.requests.length === sent && Date.now() < deadline) await new Promise(r => setTimeout(r, 5));
+          try { expect(host.llm.requests.length).toBe(sent + 1); }
+          finally { await host.session.abort(); await pending; }
+        } else if (mode === "cancelled") {
+          const ready = Promise.withResolvers<void>();
+          const unsub = host.session.subscribe(ev => {
+            if (ev.type === "message_update" && JSON.stringify(ev.message).includes("partial draft")) ready.resolve();
+          });
+          queue.push({ text: "partial draft", holdOpen: true });
+          const pending = host.session.prompt("Packaging: label Z14");
+          const timer = setTimeout(() => ready.reject(new Error("No partial reply")), 2500);
+          try { await ready.promise; }
+          finally { clearTimeout(timer); unsub(); await host.session.abort(); await pending; }
+          await say("Packaging: done", "Noted.");
+        } else {
+          await say("Packaging discussion", "Code Z14.");
+        }
+        await host.session.navigateTree(fork, { summarize: false });
+        await say("Continue.", "We need the packaging label.");
+        await say(mode === "pronoun" ? "What was it?" : "Which label?", "Done.");
+        const req = host.llm.systemOneRequests.at(-1)!;
+        if (mode === "standard") expect(JSON.stringify(req.questions)).not.toContain("current_only");
+        const prompt = JSON.stringify(host.llm.requests.at(-1)?.messages);
+        const expected = stopped ? `L${question}` : `L${question}, L${question + 1}`;
+        expect(prompt).toContain(`(dialogue ${expected})`);
+        expect(prompt).not.toContain("partial draft");
+      } finally {
+        if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+        else process.env.PI_ACM_CONTEXTUAL_RECALL = previous;
+        await host.dispose();
+      }
+    });
+  }
   test("A27: /tree retry anchored on host system patch delivers archive hints with or without new sections patch", async () => {
     let sectionBody = "Review rules v1.";
     const patchFactory: ExtensionFactory = (pi) => {
