@@ -282,7 +282,15 @@ function resolveActiveTurnAtTail(
   seenSummaries = new Set<string>(),
 ): ActiveTailState {
   let state: ActiveTailState = { kind: "none" };
-  for (const e of effective) {
+  // Both boundaries replace the prior state. Expanding earlier summaries here would
+  // recursively revisit their shared prefixes on every subsequent graft.
+  const boundary = effective.findLastIndex(
+    (e) =>
+      (e.type === "message" && e.message.role === "user") ||
+      (e.type === "branch_summary" && !viewIndex.hiddenIds.has(e.id) && !rootIndex.hiddenIds.has(e.id)),
+  );
+  for (let i = Math.max(0, boundary); i < effective.length; i++) {
+    const e = effective[i]!;
     if (e.type === "message" && e.message.role === "user") {
       if (viewIndex.hiddenIds.has(e.id) || rootIndex.hiddenIds.has(e.id)) {
         state = { kind: "non_human" };

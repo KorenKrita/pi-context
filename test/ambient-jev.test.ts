@@ -390,6 +390,36 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     expect(coord.computeActiveOpenItems(sm, sm.getSessionId(), false, idx3, sm.getBranch().slice(0, 3))).toHaveLength(0);
   });
 
+  test("settled turn ownership does not re-expand shared graft prefixes", async () => {
+    const sm = createFakeSession();
+    const user = sm.append({ type: "message", message: { role: "user", content: "Continue this request" } } as any);
+    let anchor = user.id;
+    let reads = 0;
+    const depth = 10;
+    for (let i = 0; i < depth; i++) {
+      sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [] } } as any);
+      const source = sm.getLeafId();
+      anchor = sm.branchWithSummary(anchor, "Continue", { kind: "acm_graft", blocks: [] });
+      Object.defineProperty(sm.entries.at(-1)!, "fromId", {
+        get() {
+          reads++;
+          return source;
+        },
+      });
+    }
+    sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: "Done" } } as any);
+    let tagged: string | undefined;
+    const coord = new AmbientJevCoordinator({ cacheDir: null }, (_ctx, _sm, event) => { tagged = event.targetEntryId; });
+    coord.scheduleTurnTagging({
+      smKey: sm, sm, ctx: {} as any, sessionId: sm.getSessionId(), persisted: false,
+      allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+    });
+    await coord.waitForIdle(sm);
+    expect(tagged).toBe(user.id);
+    // Both initial selection and background refresh can inspect each continuation's source chain.
+    expect(reads).toBeLessThan(4 * depth * depth);
+  });
+
   test("4. Call Site B: acm_graft preflight enforces DROPPED_OPEN_USER_THREAD, PREFER_SAFE_ANCHOR (+ forceRoot), 0ms fast_pass, HARD REDLINE bypass, and fail-open", async () => {
     const h = createHarness({ ambientJev: { cacheDir: null } });
     const sm = createFakeSession("sess-site-b");
