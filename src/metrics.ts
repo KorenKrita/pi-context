@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { sliceText } from "./coords.js";
 
 export const ACM_VERSION = "4.0.0";
 export const ACM_METRICS_SCHEMA_VERSION = 1;
@@ -454,7 +455,7 @@ const SECRET_RE =
 export function sanitizeMetricText(value: string, maxChars: number): string {
   const redacted = value.replace(SECRET_RE, "[REDACTED]");
   if (redacted.length <= maxChars) return redacted;
-  return `${redacted.slice(0, Math.max(0, maxChars - 1))}…`;
+  return `${sliceText(redacted, 0, Math.max(0, maxChars - 1))}…`;
 }
 
 function monthFileName(now: Date): string {

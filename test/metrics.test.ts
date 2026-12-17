@@ -252,6 +252,7 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
       );
       expect(sanitizeMetricText("key=sk-proj1234567890abcdef", 200)).toBe("key=[REDACTED]");
       expect(sanitizeMetricText("a".repeat(20), 10)).toBe(`${"a".repeat(9)}…`);
+      expect(sanitizeMetricText("notes.🐉data", 8)).toBe("notes.…");
 
       // A6: Async sink must not run synchronously inside hook/tool stack, and shutdown flush drains async promises + swallows rejections
       const records: AcmMetricRecord[] = [];
