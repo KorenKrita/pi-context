@@ -8554,6 +8554,29 @@ ${shortClosing}`;
     expect(prompts[1]).toContain("最多并发 6 个");
   });
 
+  test("Contextual recall: keep the current topic after an unrelated long prior turn", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("current-topic");
+    const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+    const say = (text: string) => sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } } as any);
+    const root = user("Start");
+    user("周六多出来那张直接转给林舟吧。");
+    say("收到。");
+    user("排查完成了吗？");
+    say("已完成。");
+    sm.leafId = root.id;
+    user("嗯，先喘口气，整理下桌面上明后天出门要带的东西。");
+    let cards = "";
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any) => {
+      cards = JSON.stringify(req.state.archived_branches);
+      return { stopReason: "stop", answers: {} };
+    } } } as any;
+    await evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+      sessionId: sm.getSessionId(), activeLeafId: sm.leafId, config: DEFAULT_ARCHIVE_HINTS_CONFIG,
+      userPrompt: "明天出门别忘带票，对了多出来那张最后是给谁来着？", contextualRecall: true });
+    expect(cards).toContain("转给林舟");
+  });
+
   test("Contextual recall: a lone branch can be declined and a late check cannot emit a hint", async () => {
     const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
     const sm = createFakeSession("lone-recall");

@@ -591,6 +591,57 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
+  test("Contextual recall: recheck retains the last user fact when the assistant never answered", async () => {
+    const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
+    process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
+    const queue: ScriptedReply[] = [];
+    const host = await createRealPiHost({
+      queue, archiveHints: { enabled: true, shadow: { enabled: false } },
+      onSystemOne(body) {
+        const state = body.state as any;
+        if (state.evidence) {
+          const noul = JSON.stringify(state.evidence).includes("Z14 and Z15") ? 0.85 : 0.05;
+          return { same: { type: "noul", noul }, needed: { type: "noul", noul } };
+        }
+        return Object.fromEntries(Object.keys(body.questions ?? {}).map(k => {
+          if (k !== "which_archived_branch") return [k, { type: "noul", noul: k === "recalls_archived" ? 0.85 : 0.01 }];
+          const key = Object.keys(state.archived_branches)[0]!;
+          return [k, { type: "choice", choice: key, confidence: 0.8, probabilities: { [key]: 0.8, current_only: 0.2 } }];
+        }));
+      },
+    });
+    try {
+      const stopBeforeReply = async (text: string) => {
+        const before = host.llm.requests.length;
+        queue.push({ text: "Okay.", delayMs: 2500 });
+        const pending = host.session.prompt(text);
+        const deadline = Date.now() + 1500;
+        while (host.llm.requests.length === before && Date.now() < deadline) await new Promise(r => setTimeout(r, 5));
+        try { expect(host.llm.requests.length).toBe(before + 1); }
+        finally { await host.session.abort(); await pending; }
+      };
+      queue.push({ text: "Ready." });
+      await host.session.prompt("Travel notebook");
+      const fork = host.sm.getLeafId()!;
+      await stopBeforeReply("Do those station lockers take coins?");
+      // Keep the fact beyond the 72-character branch label derived from the user message.
+      await stopBeforeReply("I checked the receipt in the pocket of my winter coat and found the following note: our bags were stowed in Z14 and Z15.");
+      await host.session.navigateTree(fork, { summarize: false });
+      queue.push({ text: "Done." });
+      await host.session.prompt("Which lockers did we use?");
+      const state = host.llm.systemOneRequests.at(-1)!.state as any;
+      expect(state.evidence.passage).toContain("take coins");
+      expect(state.evidence.last_exchange).toContain("Z14 and Z15");
+      const prompt = JSON.stringify(host.llm.requests.at(-1));
+      expect(prompt).toContain("archived branches:");
+      expect(prompt).not.toContain("Z14 and Z15");
+    } finally {
+      if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+      else process.env.PI_ACM_CONTEXTUAL_RECALL = previous;
+      await host.dispose();
+    }
+  });
+
   test("Contextual recall: Pi rechecks a visible branch and delivers its coordinate, not its evidence", async () => {
     const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
     process.env.PI_ACM_CONTEXTUAL_RECALL = "1";

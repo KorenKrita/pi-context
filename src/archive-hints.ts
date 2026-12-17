@@ -1290,9 +1290,9 @@ function buildArchiveCandidatesInternal(
     }
   }
   if (prior) {
-    // Leave room for the prior topic even when the follow-up fills the current term budget.
+    // Prior context can fill extra slots but must not evict the current topic.
     const priorTerms = queryTermsForRecall(prior, true, 24);
-    queryTerms = [...new Set([...queryTerms.slice(0, 8), ...priorTerms, ...queryTerms.slice(8)])].slice(0, 28);
+    queryTerms = [...new Set([...queryTerms, ...priorTerms])].slice(0, 28);
   }
   const headlineMaps = buildDepartedHeadlineMaps(index);
   const candidates: InternalArchiveCandidate[] = [];
@@ -2229,7 +2229,8 @@ export async function evaluateArchiveHintsWithDiagnostics(
     const card = (state.archived_branches as JsonObject)[candidate.semanticKey] as JsonObject;
     const passage = card.excerpt || card.conclusion || card.user_ask;
     if (!passage || candidate.excerpt) return scored();
-    const evidence = { passage, ...(card.excerpt && card.conclusion ? { last_exchange: card.conclusion } : {}) };
+    const lastExchange = card.conclusion || card.user_ask;
+    const evidence = { passage, ...(card.excerpt && lastExchange ? { last_exchange: lastExchange } : {}) };
     selected.hints = selected.hints.slice(0, 1);
     const p = choice.probabilities?.[candidate.semanticKey] ?? 0;
     if (p < 0.70) {
