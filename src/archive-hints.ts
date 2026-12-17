@@ -491,7 +491,7 @@ function focusedPassage(raw: string, terms: readonly string[], width: number, mi
     let score = 0;
     let termCount = 0;
     for (const term of terms) {
-      // At most 16 terms: the center bonus only breaks ties.
+      // Even with 28 terms the center bonus only breaks ties.
       if (!lower.includes(term)) continue;
       termCount++;
       score += Math.min(8, term.length) + (middle.includes(term) ? 0.01 : 0);
@@ -1278,7 +1278,7 @@ function buildArchiveCandidatesInternal(
   const minTerms = contextualRecall ? 1 : 3;
   const priorData = contextualRecall ? extractActiveBranchData(index, activeBranch, L1_TIER_RICH, true, true) : undefined;
   let prior: string | undefined;
-  if (contextualRecall && queryTerms.length < 16) {
+  if (contextualRecall) {
     const effective = sliceEffectiveBranch(activeBranch);
     for (let i = effective.length - 1; i >= 0; i--) {
       const e = effective[i]!;
@@ -1290,7 +1290,9 @@ function buildArchiveCandidatesInternal(
     }
   }
   if (prior) {
-    queryTerms = [...new Set([...queryTerms, ...extractArchiveQueryTerms(prior)])].slice(0, 16);
+    // Leave room for the prior topic even when the follow-up fills the current term budget.
+    const priorTerms = queryTermsForRecall(prior, true, 24);
+    queryTerms = [...new Set([...queryTerms.slice(0, 8), ...priorTerms, ...queryTerms.slice(8)])].slice(0, 28);
   }
   const headlineMaps = buildDepartedHeadlineMaps(index);
   const candidates: InternalArchiveCandidate[] = [];
@@ -2134,7 +2136,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     input.config.maxCandidates,
     input.departedBranchMeta,
     true,
-    extractArchiveQueryTerms(prompt),
+    queryTermsForRecall(prompt, input.contextualRecall ?? false),
     input.contextualRecall,
     input.extensionUserIds,
   );
@@ -2318,9 +2320,15 @@ const SHADOW_NOW_MAX_CHARS = 500;
  * Extracts distinctive CJK and Latin query terms for local archive keyword recall.
  */
 export function extractArchiveQueryTerms(rawPrompt: string): string[] {
+  return queryTermsForRecall(rawPrompt, false);
+}
+
+function queryTermsForRecall(rawPrompt: string, contextual: boolean, limit = 16): string[] {
   const cleaned = cleanText(citationProse(rawPrompt, true)).replace(/\s+/g, " ").trim();
   if (!cleaned) return [];
   const terms: string[] = [];
+  const bigrams = new Set<string>();
+  const trigrams = new Set<string>();
   const seen = new Set<string>();
   const add = (t: string) => {
     const k = t.toLowerCase();
@@ -2369,18 +2377,28 @@ export function extractArchiveQueryTerms(rawPrompt: string): string[] {
         // Add 2-char and 3-char sliding sub-terms for longer unpunctuated CJK phrases
         for (let i = 0; i <= p.length - 3; i++) {
           const tri = p.slice(i, i + 3);
-          if (!SHADOW_CJK_STOPWORDS.has(tri)) add(tri);
+          if (!SHADOW_CJK_STOPWORDS.has(tri)) {
+            if (contextual) trigrams.add(tri);
+            else add(tri);
+          }
         }
         for (let i = 0; i <= p.length - 2; i++) {
           const bi = p.slice(i, i + 2);
-          if (!SHADOW_CJK_STOPWORDS.has(bi)) add(bi);
+          if (!SHADOW_CJK_STOPWORDS.has(bi)) {
+            if (contextual) bigrams.add(bi);
+            else add(bi);
+          }
         }
       }
     }
   }
 
   terms.sort((a, b) => b.length - a.length);
-  return terms.slice(0, 16);
+  if (!contextual) return terms.slice(0, limit);
+  // Two-character topic names otherwise lose to overlapping fragments of longer phrases.
+  const isShort = (t: string) => t.length <= 4 || /^[a-z0-9._/-]+$/i.test(t);
+  const ranked = [...terms.filter(isShort), ...bigrams, ...terms.filter(t => !isShort(t)), ...trigrams];
+  return [...new Set(ranked)].slice(0, limit);
 }
 
 export interface ArchiveKeywordMatch {

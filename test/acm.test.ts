@@ -8528,6 +8528,32 @@ ${shortClosing}`;
     expect(await run()).toHaveLength(1);
     expect(calls).toHaveLength(1);
   });
+  test("Contextual recall: retain short topic terms from the prior turn even when the prompt fills the budget", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("prior-topic");
+    const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+    const say = (text: string) => sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } } as any);
+    const root = user("Start");
+    user("压测结束");
+    say("青禾的缩略图任务最多并发 6 个。");
+    user("楼道的灯修好了吗？");
+    say("灯泡已经换掉了。");
+    sm.leafId = root.id;
+    user("先交接青禾缩略图队列，备注还有个空格。");
+    const prompts: string[] = [];
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any) => {
+      prompts.push(JSON.stringify(req.state.archived_branches));
+      return { stopReason: "stop", answers: {} };
+    } } } as any;
+    for (const contextualRecall of [false, true]) {
+      await evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+        sessionId: sm.getSessionId(), activeLeafId: sm.leafId, config: DEFAULT_ARCHIVE_HINTS_CONFIG,
+        userPrompt: "交接备注里那个上限填几？", contextualRecall });
+    }
+    expect(prompts[0]).not.toContain("最多并发");
+    expect(prompts[1]).toContain("最多并发 6 个");
+  });
+
   test("Contextual recall: a lone branch can be declined and a late check cannot emit a hint", async () => {
     const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
     const sm = createFakeSession("lone-recall");

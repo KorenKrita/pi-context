@@ -260,6 +260,7 @@ interface SessionMetricState {
   lastProjectionAnomalyKey: string | null;
   runSystemPromptOptions: { hiddenTools?: unknown } | null;
   pendingInputSource: string | null;
+  queuedSources: { steer: boolean[]; followUp: boolean[] };
   runRealUserTriggered: boolean;
   runExtensionUserTriggered: boolean;
   runLeafIdBeforeUser: string | null;
@@ -777,6 +778,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     const activeShadowControllers = new WeakMap<object, AbortController>();
     const activeShadowPromises = new WeakMap<object, Promise<void>>();
     const metricStates = new WeakMap<object, SessionMetricState>();
+    const queuedExtensionMessages = new WeakSet<object>();
 
     const abortActiveShadow = (smKey: object): void => {
       const prev = activeShadowControllers.get(smKey);
@@ -844,6 +846,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           lastProjectionAnomalyKey: null,
           runSystemPromptOptions: null,
           pendingInputSource: null,
+          queuedSources: { steer: [], followUp: [] },
           runRealUserTriggered: false,
           runExtensionUserTriggered: false,
           runLeafIdBeforeUser: null,
@@ -1663,11 +1666,23 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     pi.on("input", (event, ctx) => {
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return { action: "continue" as const };
-      const ev = event as { source?: unknown; streamingBehavior?: unknown };
-      if (ev.streamingBehavior === undefined) {
-        getMetricState(sm as object).pendingInputSource = typeof ev.source === "string" ? ev.source : null;
+      const state = getMetricState(sm as object);
+      if (event.streamingBehavior === undefined) {
+        state.pendingInputSource = event.source;
+      } else if (process.env.PI_ACM_CONTEXTUAL_RECALL === "1") {
+        state.queuedSources[event.streamingBehavior].push(event.source === "extension");
       }
       return { action: "continue" as const };
+    });
+
+    // Pi drains steering before follow-ups. The delivered message object is the one
+    // appended to the session, but no longer carries the input event's source.
+    pi.on("message_start", (event, ctx) => {
+      if (event.message.role !== "user") return;
+      const state = metricStates.get(ctx.sessionManager);
+      if (!state || (state.runPromptUserId === null && state.turnSeq === 1)) return;
+      const { steer, followUp } = state.queuedSources;
+      if (steer.shift() ?? followUp.shift()) queuedExtensionMessages.add(event.message);
     });
 
     pi.on("before_agent_start", async (event, ctx) => {
@@ -1807,6 +1822,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const preBranch = sm.getBranch();
       const preIndex = buildSessionIndex(preEntries, sm.getSessionId(), preBranch);
       const departedBranchMeta = ambientJev.getDepartedBranchMetaMap(smKey, sm.getSessionId(), persisted, preIndex);
+      const contextualRecall = process.env.PI_ACM_CONTEXTUAL_RECALL === "1";
+      const extensionUserIds = new Set(ambientJev.extensionUserIds(smKey, sm.getSessionId()));
+      if (contextualRecall) {
+        for (const e of preBranch) {
+          if (e.type === "message" && queuedExtensionMessages.has(e.message)) extensionUserIds.add(e.id);
+        }
+      }
       const { hints, diagnostics } = await evaluateArchiveHintsWithDiagnostics({
         allEntries: preEntries,
         activeBranch: preBranch,
@@ -1815,8 +1837,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         userPrompt: rawPrompt,
         ctx,
         config: archiveHintsCfg,
-        contextualRecall: process.env.PI_ACM_CONTEXTUAL_RECALL === "1",
-        extensionUserIds: ambientJev.extensionUserIds(smKey, sm.getSessionId()),
+        contextualRecall,
+        extensionUserIds,
         departedBranchMeta,
       });
 
@@ -2914,6 +2936,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         state.lastProjectionAnomalyKey = null;
         state.runSystemPromptOptions = null;
         state.pendingInputSource = null;
+        state.queuedSources.steer.length = 0;
+        state.queuedSources.followUp.length = 0;
         state.runRealUserTriggered = false;
         state.runLeafIdBeforeUser = null;
         state.runPromptUserId = null;

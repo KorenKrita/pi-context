@@ -523,6 +523,74 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
+  test("Contextual recall: explicit short topics outrank earlier sliding fragments", async () => {
+    const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
+    process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
+    const queue: ScriptedReply[] = [];
+    const host = await createRealPiHost({ queue, archiveHints: { enabled: true } });
+    try {
+      const say = async (text: string, reply = "收到。") => {
+        queue.push({ text: reply });
+        await host.session.prompt(text);
+      };
+      await say("开始。");
+      const fork = host.sm.getLeafId()!;
+      await say("备案。", "青禾：上限 6。");
+      await say("灯修好了吗？", "修好了。");
+      const topic = "请复核生产环境中缩略图异步任务队列容量配置变更影响范围以及现行部署计划细节，另外确认青禾方案。重点：青禾？";
+      for (const prior of [false, true]) {
+        await host.session.navigateTree(fork, { summarize: false });
+        await say(topic);
+        if (prior) await say("那上限是多少？");
+        const state = host.llm.systemOneRequests.filter(r => r.model === "jev-latest").at(-1)!.state as any;
+        expect(JSON.stringify(state.archived_branches)).toContain("青禾：上限 6。");
+      }
+    } finally {
+      if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+      else process.env.PI_ACM_CONTEXTUAL_RECALL = previous;
+      await host.dispose();
+    }
+  });
+
+  test("Contextual recall: queued extension and user follow-ups with identical text have different provenance", async () => {
+    const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
+    process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
+    const queue: ScriptedReply[] = [];
+    let fromExtension = false;
+    const host = await createRealPiHost({ queue, archiveHints: { enabled: true }, extraFactories: [pi => {
+      pi.on("tool_execution_start", async e => {
+        if (e.toolName !== "acm_tree") return;
+        if (fromExtension) pi.sendUserMessage("霞光？", { deliverAs: "followUp" });
+        else await host.session.followUp("霞光？");
+      });
+    }] });
+    try {
+      queue.push({ text: "收到。" });
+      await host.session.prompt("开始。");
+      const fork = host.sm.getLeafId()!;
+      for (const record of ["青禾：上限 6。", "霞光：标记 9。"]) {
+        queue.push({ text: record }, { text: "修好了。" });
+        await host.session.prompt("备案。");
+        await host.session.prompt("灯修好了吗？");
+        await host.session.navigateTree(fork, { summarize: false });
+      }
+      for (fromExtension of [false, true]) {
+        queue.push({ tool: "acm_tree", args: {} }, { text: "查完了。" }, { text: "收到。" }, { text: "好了。" });
+        await host.session.prompt("青禾？");
+        expect(queue).toHaveLength(1);
+        await host.session.prompt("请复核生产环境中缩略图异步任务队列容量配置变更影响范围。数值是多少？");
+        const state = host.llm.systemOneRequests.filter(r => r.model === "jev-latest").at(-1)!.state as any;
+        const cards = JSON.stringify(state.archived_branches);
+        expect(cards).toContain(fromExtension ? "青禾：上限 6。" : "霞光：标记 9。");
+        expect(cards).not.toContain(fromExtension ? "霞光：标记 9。" : "青禾：上限 6。");
+      }
+    } finally {
+      if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+      else process.env.PI_ACM_CONTEXTUAL_RECALL = previous;
+      await host.dispose();
+    }
+  });
+
   test("Contextual recall: Pi rechecks a visible branch and delivers its coordinate, not its evidence", async () => {
     const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
     process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
