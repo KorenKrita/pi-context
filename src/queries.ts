@@ -490,6 +490,7 @@ export function buildPathPayload(
               };
             }
             if (b.kind === "verbatim_range") {
+              if (b.sparse) return { view: "dialogue", refs: b.refs.map(r => resolveDurableRefLine(r, pathIndex) ?? `${formatLine(r.line)} (missing)`) };
               const startLine = resolveDurableRefLine(b.start, pathIndex) ?? `${formatLine(b.start.line)} (missing)`;
               const endLine = resolveDurableRefLine(b.end, pathIndex) ?? `${formatLine(b.end.line)} (missing)`;
               const missingCount = b.refs.filter((r) => !resolveDurableRefLine(r, pathIndex)).length;

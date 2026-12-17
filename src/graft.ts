@@ -37,6 +37,7 @@ import {
 
 export type RawGraftPayloadItem =
   | { ref: string; images?: boolean | number[] }
+  | { refs: string[]; view: "dialogue" }
   | { range: [string, string]; view?: "dialogue" }
   | { text: string; refs?: string[] };
 
@@ -44,7 +45,7 @@ export type RawGraftPayload = string | RawGraftPayloadItem[];
 
 export type GraftBlock =
   | { kind: "verbatim"; ref: DurableRef; images?: boolean | number[] }
-  | { kind: "verbatim_range"; start: DurableRef; end: DurableRef; refs: DurableRef[]; view?: "dialogue"; source?: DurableRef }
+  | { kind: "verbatim_range"; sparse?: true; start: DurableRef; end: DurableRef; refs: DurableRef[]; view?: "dialogue"; source?: DurableRef }
   | { kind: "synthesis"; text: string; refs?: DurableRef[] };
 
 export interface PrepareGraftOptions {
@@ -275,7 +276,7 @@ export type PrepareGraftResult =
   | { ok: false; code: string; message: string; diagnostics?: PrepareGraftDiagnostics };
 
 const MAX_GRAFT_BLOCKS = 64;
-const MAX_RANGE_NODES = 256;
+export const MAX_RANGE_NODES = 256;
 const BUDGET_GUARD_RATIO = 0.92;
 
 function isEligibleRangeEntry(entry: SessionEntry, index: SessionIndex): boolean {
@@ -730,6 +731,22 @@ export function prepareGraft(
           if (invalid) return failWithTarget({ ok: false, code: "INVALID_BLOCK", message: invalid });
         }
         blocks.push({ kind: "verbatim", ref: durable, ...(images !== undefined ? { images } : {}) });
+      } else if (rec.view === "dialogue" && Array.isArray(rec.refs)) {
+        const source = activeBranch.some(e => e.type === "context_edit") && activeLeafId
+          ? makeDurableRef(index, activeLeafId)! : undefined;
+        const selection = dialogueSourceView(targetIndex, source);
+        const refs: DurableRef[] = [];
+        for (const coord of rec.refs) {
+          const resolved = resolveRefEntryId(coord, i, "ref");
+          if (!resolved.ok) return failWithTarget(resolved);
+          const entry = index.byId.get(resolved.entryId)!;
+          if (!dialogueText(entry, selection)) {
+            return failWithTarget({ ok: false, code: "REF_NOT_CONTENT", message: `Payload block #${i}: ${coord} is not visible dialogue. Use { ref } for tool evidence.` });
+          }
+          refs.push(makeDurableRef(index, entry.id)!);
+        }
+        blocks.push({ kind: "verbatim_range", sparse: true, view: "dialogue", refs,
+          start: refs[0]!, end: refs[refs.length - 1]!, ...(source ? { source } : {}) });
       } else if (Array.isArray(rec.range)) {
         const rawRange = rec.range as [string, string];
         const startRes = resolveRefEntryId(rawRange[0], i, "range start", false);
@@ -947,7 +964,7 @@ export function prepareGraft(
 /**
  * Validates raw graft payload shape before host schema coercion or staging.
  * Rejects non-string/non-array payloads, out-of-range block counts, ambiguous
- * or unknown block keys (including `refs` on non-synthesis blocks), and
+ * or unknown block keys, and
  * non-string field values that AJV coerceTypes could otherwise silently cast.
  */
 export function validateRawGraftPayload(
@@ -987,23 +1004,26 @@ export function validateRawGraftPayload(
     const hasRange = "range" in rec && rec.range !== undefined;
     const hasText = "text" in rec && rec.text !== undefined;
     const hasRefs = "refs" in rec && rec.refs !== undefined;
+    if (hasRefs && !hasText) {
+      if (rec.view !== "dialogue" || Object.keys(rec).some(k => k !== "refs" && k !== "view")) {
+        return { code: "INVALID_BLOCK", message: `Payload block #${i}: use { refs, view: "dialogue" } or { text, refs }.` };
+      }
+      if (!Array.isArray(rec.refs) || !rec.refs.length || rec.refs.length > MAX_RANGE_NODES || rec.refs.some(r => typeof r !== "string")) {
+        return { code: "INVALID_REFS", message: `Payload block #${i} expects 1–${MAX_RANGE_NODES} dialogue coordinates.` };
+      }
+      continue;
+    }
     const kindCount = (hasRef ? 1 : 0) + (hasRange ? 1 : 0) + (hasText ? 1 : 0);
     if (kindCount === 0) {
       return {
         code: "INVALID_BLOCK",
-        message: `Payload block #${i} must contain "ref", "range", or "text".`,
+        message: `Payload block #${i} must contain "ref", "range", "text", or dialogue "refs".`,
       };
     }
     if (kindCount > 1) {
       return {
         code: "INVALID_BLOCK",
         message: `Payload block #${i} must specify exactly one of { ref }, { range: [start, end] }, or { text, refs? }.`,
-      };
-    }
-    if (hasRefs && !hasText) {
-      return {
-        code: "INVALID_BLOCK",
-        message: `Payload block #${i} "refs" is only allowed on { text, refs? } synthesis blocks.`,
       };
     }
     const allowed = hasRef ? ["ref", "images"] : hasRange ? ["range", "view"] : ["text", "refs"];
@@ -1111,6 +1131,10 @@ export function formatPlainGraftSummary(
       const role = entry ? entryRole(entry) : "unknown";
       lines.push(`[verbatim ${formatLine(block.ref.line)} · ${role}]`);
     } else if (block.kind === "verbatim_range") {
+      if (block.sparse) {
+        lines.push(`[dialogue refs ${block.refs.map(r => formatLine(r.line)).join(", ")}]`);
+        continue;
+      }
       // Never bake static verbatim source text into summary: keeps context_edit(null) enforceable.
       lines.push(
         `[${block.view ?? "verbatim"} range ${formatLine(block.start.line)}..${formatLine(block.end.line)} · ${block.refs.length} node(s)]`,

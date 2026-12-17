@@ -27,6 +27,7 @@ import {
   normalizeHeadline,
   prepareGraft,
   projectAcmContextWithDiagnostics,
+  MAX_RANGE_NODES,
   validateRawGraftPayload,
   type AcmGraftDetails,
   type GraftBlock,
@@ -269,6 +270,10 @@ interface SessionMetricState {
 }
 
 const GraftBlockSchema = Type.Union([
+  Type.Object({
+    refs: Type.Array(Type.String({ minLength: 2 }), { minItems: 1, maxItems: MAX_RANGE_NODES }),
+    view: Type.Literal("dialogue", { description: "Quote selected dialogue nodes in the supplied order without intervening entries." }),
+  }, { additionalProperties: false }),
   Type.Object(
     {
       images: Type.Optional(ImageSelectionSchema),
@@ -326,7 +331,7 @@ const GraftParams = Type.Object({
     ],
     {
       description:
-        'Summary string or ordered array of verbatim { ref }, causal slice { range: [start, end] }, and synthesis { text, optional refs } blocks.',
+        'Summary string or ordered array of verbatim { ref, images? }, selected { refs, view: "dialogue" }, causal slice { range: [start, end] }, and synthesis { text, optional refs } blocks.',
     },
   ),
   preserveVm: Type.Optional(
@@ -1337,7 +1342,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_graft",
       label: "ACM Graft",
       description:
-        'Graft onto "before_current_turn", safe "L<n>", or "root" with departed `headline` and a summary string or ordered { ref } / { range: [start, end], view?: "dialogue" } / { text, refs? } blocks ("current_user", "leaf" supported). Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
+        'Graft onto "before_current_turn", safe "L<n>", or "root" with `headline` and a string or ordered { ref, images? } / { refs, view: "dialogue" } / { range: [start, end], view?: "dialogue" } / { text, refs? } blocks. Supports "current_user" and "leaf". Mid-cell barrier: commits atomically at turn_end if the batch succeeds; clears prior codemode VM bindings by default unless preserveVm: true.',
       promptSnippet: 'Graft onto "before_current_turn", safe "L<n>", or "root" with departed headline and ordered payload',
       parameters: GraftParams,
       prepareArguments(args: unknown) {

@@ -23,7 +23,7 @@ Your conversation is an append-only tree of time (\`L<n>\`): every departed bran
 - \`acm.tree()\` -> \`{ branches: [{ tip, forkFrom, tokens, status?, hasOpenAsk? }] }\`
 - \`acm.path({ from?, view?: "nodes" | "turns" | "dialogue", offset? })\` (1-based; negative=tail): \`(await acm.path()).nodes\` or \`(await acm.path({view:"turns"})).turns\`
 - \`acm.search(pattern, opts?)\` & \`acm.read("L<n>", opts?)\` incl. toolCall code/args; read returns imageInfo, no images unless requested via \`images: true\` or \`images: [1,3]\` (\`callRef?\`, \`nonContent?\`, \`adjacent?\`)
-- \`await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)\` — barrier: string or \`[{ ref, images? }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
+- \`await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)\` — barrier: string or \`[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end | "leaf"] }, { text, refs? }]\``;
 
 /** Thin declarative codemode.toolAdapters configuration for exposing acm_* as `acm.*`. */
 export const ACM_CODEMODE_TOOL_ADAPTERS = [

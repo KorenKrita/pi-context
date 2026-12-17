@@ -695,6 +695,25 @@ describe("pi-context (ACM time-tree primitives)", () => {
       const t4 = await runCodemodeTurn("c4", `return typeof freshVar;`);
       expect(t4.isError).toBe(false);
       expect(t4.content[0].text).toBe("undefined");
+
+      const photo = { type: "image", mimeType: "image/png", data: "Yg==" };
+      sm.append({ type: "message", message: { role: "user", content: "keep me" } } as any);
+      sm.append({ type: "message", message: { role: "user", content: "skip me" } } as any);
+      sm.append({ type: "message", message: { role: "user", content: [{ ...photo, data: "YQ==" }, photo] } } as any);
+      const preview = await runCodemodeTurn("c5", `const album = (await acm.path({ view: "dialogue", offset: -3 })).nodes;
+        return (await acm.read(album[2].ref, { maxChars: 48 })).imageInfo.length;`);
+      expect(preview.content.map((p: any) => p.text)).toEqual(["2"]);
+      const one = await runCodemodeTurn("c6", `await acm.read(album[2].ref, { images: [2] });`);
+      expect(one.content.filter((p: any) => p.type === "image")).toEqual([photo]);
+      const carry = await runCodemodeTurn("c7", `await acm.graft("root", "album", [
+        { refs: ["L3", album[0].ref], view: "dialogue" }, { ref: album[2].ref, images: [2] }]);`);
+      expect(carry.isError).toBe(false);
+      const albumSummary = sm.getBranch().find(e => e.type === "branch_summary") as any;
+      const { buildProjectedContent } = await import("../src/graft.js");
+      const projected = buildProjectedContent(albumSummary.details, buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch()));
+      expect(projected.filter(p => p.type === "image")).toEqual([photo]);
+      expect(JSON.stringify(projected)).toMatch(/REQ-42.*keep me/);
+      expect(JSON.stringify(projected)).not.toContain("skip me");
     } finally {
       await controller.shutdown();
       rmSync(dir, { recursive: true, force: true });
@@ -2010,6 +2029,35 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(estimate).toBeLessThan(3200);
     expect(select(false, "L3").parts.map(p => p.type)).toEqual(["text"]);
     expect(select(true, "L3").parts.filter(p => p.type === "image")).toEqual([image("Yg==")]);
+  });
+
+  test("sparse dialogue quotes keep only picked messages in order and honor later redaction", async () => {
+    const { buildProjectedContent, formatPlainGraftSummary } = await import("../src/graft.js");
+    const sm = createFakeSession("picks");
+    const msg = (text: string) => sm.append({ type: "message", message: { role: "user", content: text } } as any);
+    const first = msg("first message");
+    msg("skip me");
+    msg("last message");
+    const index = () => buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch());
+    const select = (refs: string[]) => prepareGraft(index(), sm.getBranch(), "root", "pick", [{ refs, view: "dialogue" }]);
+    const choice = select(["L4", "L2"]);
+    if (!choice.ok) throw Error(choice.message);
+    expect(choice.prepared.blocks.length).toBe(1);
+    const summary = formatPlainGraftSummary(index(), choice.prepared, null);
+    expect(summary).toContain("L4, L2");
+    const details: AcmGraftDetails = { kind: "acm_graft", version: 1, origin: null, preserveVm: false,
+      target: "root", targetId: null, blocks: choice.prepared.blocks };
+    const render = () => JSON.stringify(buildProjectedContent(details, index()));
+    expect(render()).toMatch(/last message.*first message/);
+    expect(render()).not.toContain("skip me");
+    expect(select([]).ok).toBe(false);
+    expect(select(["L2", "L99"]).ok).toBe(false);
+    sm.branchWithSummary(null, summary, details);
+    const result = await createHarness().tools.get("acm_path")!.execute("path", {}, undefined, undefined, { sessionManager: sm });
+    expect(result.structuredContent.nodes[0].graft.blocks[0]).toEqual({ refs: ["L4", "L2"], view: "dialogue" });
+    sm.appendContextEdit(first.id, null);
+    expect(render()).not.toContain("first message");
+    expect(select(["L2"]).ok).toBe(false);
   });
 
   test("dialogue range reprojects earlier grafts without logs or images and respects later edits", async () => {
