@@ -5,6 +5,8 @@ import {
   createBranchIndexView,
   dialogueText,
   estimateTextTokens,
+  extendUnbranchedTail,
+  resolveEntryIndex,
   entryRole,
   estimateEntryTokens,
   extractNodeEffects,
@@ -143,6 +145,7 @@ export const PathOutputSchema = Type.Union([
         ref: Type.String(),
         role: Type.String(),
         tokens: Type.Integer(),
+        callRef: Type.Optional(Type.String()),
         preview: Type.Optional(Type.String()),
         text: Type.Optional(Type.String()),
         images: Type.Optional(Type.Integer()),
@@ -435,11 +438,14 @@ export function buildPathPayload(
 
     if (params.view === "dialogue") {
       const item = dialogueText(entry, pathIndex);
-      if (!item || (roleFilter !== "all" && item.role !== roleFilter)) continue;
+      if (!item) continue;
+      const role = item.role === "outgoing" ? "toolResult" : item.role;
+      if (roleFilter !== "all" && role !== roleFilter) continue;
       const text = cleanText(item.text);
       const images = extractNodeImages(entry, pathIndex.replacements).length;
       allItems.push({
         ref: formatLine(pathIndex.lineById.get(entry.id)!), role: item.role, tokens: estimateTextTokens(text),
+        ...(item.callerId ? { callRef: formatLine(pathIndex.lineById.get(item.callerId)!) } : {}),
         ...(includeText ? { text } : { preview: previewText(text, 180) }),
         ...(images ? { images } : {}),
       });
@@ -634,7 +640,8 @@ export function buildTurnsPathPayload(
               const resolved = b.refs
                 .map((r) => resolveDurableRefLine(r, index))
                 .filter((r): r is string => r !== null);
-              if (resolved.length === 1) pushCarried(resolved[0]!);
+              if (b.sparse) resolved.forEach(pushCarried);
+              else if (resolved.length === 1) pushCarried(resolved[0]!);
               else if (resolved.length > 1) pushCarried(`${resolved[0]}..${resolved[resolved.length - 1]}`);
             }
           }
@@ -765,37 +772,6 @@ function resolvePathOffset(
   }
   const startIdx = Math.max(0, total + rawOffset);
   return { startIdx, offset: total === 0 ? 1 : startIdx + 1 };
-}
-
-function extendUnbranchedTail(
-  index: SessionIndex,
-  path: readonly SessionEntry[],
-): readonly SessionEntry[] {
-  if (path.length === 0) return path;
-  const seen = new Set(path.map((e) => e.id));
-  let extended: SessionEntry[] | null = null;
-  let cur = path[path.length - 1]!;
-  while (true) {
-    const kids = index.childrenByParent.get(cur.id);
-    if (!kids || kids.length !== 1) break;
-    const next = kids[0]!;
-    if (seen.has(next.id)) break;
-    seen.add(next.id);
-    if (!extended) extended = [...path];
-    extended.push(next);
-    cur = next;
-  }
-  return extended ?? path;
-}
-
-function resolveEntryIndex(
-  index: SessionIndex,
-  entry: SessionEntry,
-  activeSet?: ReadonlySet<string>,
-): SessionIndex {
-  if (!activeSet || activeSet.has(entry.id)) return index;
-  const rawPath = getPathToEntry(index.byId, entry.id);
-  return createBranchIndexView(index, extendUnbranchedTail(index, rawPath));
 }
 
 interface AdjacentNodePreview {

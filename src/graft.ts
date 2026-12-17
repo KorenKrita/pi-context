@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -12,8 +13,11 @@ import {
   estimateContentBlocksTokens,
   estimateEntryTokens,
   selectedContent,
+  extractNodeContentBlocks,
+  resolveEntryIndex,
   extractNodeImages,
   invalidImageSelection,
+  imageHash,
   extractNodePageIds,
   extractNodeText,
   formatLine,
@@ -44,7 +48,7 @@ export type RawGraftPayloadItem =
 export type RawGraftPayload = string | RawGraftPayloadItem[];
 
 export type GraftBlock =
-  | { kind: "verbatim"; ref: DurableRef; images?: boolean | number[] }
+  | { kind: "verbatim"; ref: DurableRef; images?: boolean | number[]; imageHashes?: Record<number, string> }
   | { kind: "verbatim_range"; sparse?: true; start: DurableRef; end: DurableRef; refs: DurableRef[]; view?: "dialogue"; source?: DurableRef }
   | { kind: "synthesis"; text: string; refs?: DurableRef[] };
 
@@ -705,6 +709,7 @@ export function prepareGraft(
   const targetPath = getPathToEntry(index.byId, targetId);
   const targetIndex = createBranchIndexView(index, targetPath);
   const blocks: GraftBlock[] = [];
+  let mismatchedRef: string | undefined;
   if (typeof rawPayload === "string") {
     blocks.push({ kind: "synthesis", text: cleanText(rawPayload) });
   } else {
@@ -724,13 +729,25 @@ export function prepareGraft(
             message: `Payload block #${i} ref ${rLine ? formatLine(rLine) : resolved.entryId} is metadata (${entry.type}), not a content message.${formatNearestContentHint(index, resolved.entryId, false)}`,
           };
         }
+        const source = resolveEntryIndex(index, entry, activeIds);
         const durable = makeDurableRef(index, resolved.entryId)!;
-        const images = Array.isArray(rec.images) && !rec.images.length ? false : rec.images as boolean | number[] | undefined;
-        if (images !== undefined) {
-          const invalid = invalidImageSelection(images, extractNodeImages(entry, targetIndex.replacements).length);
-          if (invalid) return failWithTarget({ ok: false, code: "INVALID_BLOCK", message: invalid });
+        if (source.hiddenIds.has(entry.id)) {
+          return failWithTarget({ ok: false, code: "REF_NOT_FOUND", message: `Node ${formatLine(durable.line)} not found or redacted.` });
         }
-        blocks.push({ kind: "verbatim", ref: durable, ...(images !== undefined ? { images } : {}) });
+        if (!targetIndex.hiddenIds.has(entry.id) && source.replacements.get(entry.id) !== targetIndex.replacements.get(entry.id) &&
+            !isDeepStrictEqual(extractNodeContentBlocks(entry, source.replacements), extractNodeContentBlocks(entry, targetIndex.replacements))) {
+          mismatchedRef ??= formatLine(durable.line);
+        }
+        const images = Array.isArray(rec.images) && !rec.images.length ? false : rec.images as boolean | number[] | undefined;
+        const block: GraftBlock = { kind: "verbatim", ref: durable, ...(images !== undefined ? { images } : {}) };
+        if (Array.isArray(images)) {
+          const sourceImages = extractNodeImages(entry, source.replacements);
+          const invalid = invalidImageSelection(images, sourceImages.length);
+          if (invalid) return failWithTarget({ ok: false, code: "INVALID_BLOCK", message: invalid });
+          // An edit may shift another image into a previously selected slot.
+          block.imageHashes = Object.fromEntries(images.map(n => [n, imageHash(sourceImages[n - 1]!)]));
+        }
+        blocks.push(block);
       } else if (rec.view === "dialogue" && Array.isArray(rec.refs)) {
         const source = activeBranch.some(e => e.type === "context_edit") && activeLeafId
           ? makeDurableRef(index, activeLeafId)! : undefined;
@@ -943,6 +960,9 @@ export function prepareGraft(
     };
   }
 
+  if (mismatchedRef) {
+    return failWithTarget({ ok: false, code: "REF_NOT_FOUND", message: `${mismatchedRef} differs at the target; pick an anchor after the edit.` });
+  }
   return {
     ok: true,
     prepared: {
@@ -1035,6 +1055,8 @@ export function validateRawGraftPayload(
       };
     }
     if (hasRef) {
+      const invalid = invalidImageSelection(rec.images);
+      if (invalid) return { code: "INVALID_BLOCK", message: invalid };
       if (typeof rec.ref !== "string") {
         return { code: "INVALID_REF", message: `Payload block #${i} ref must be a string.` };
       }
@@ -1182,6 +1204,7 @@ function appendProjectedVerbatimRef(
   dialogue = false,
   onToolTokens?: (tokens: number) => void,
   images: boolean | number[] = true,
+  imageHashes?: Record<number, string>,
 ): void {
   const resolvedLine = resolveDurableRefLine(ref, index);
   const entry = resolvedLine ? index.byId.get(ref.entryId) : undefined;
@@ -1221,8 +1244,8 @@ function appendProjectedVerbatimRef(
     return;
   }
   const role = entryRole(entry);
-  if (role === "toolResult" || role === "bashExecution") onToolTokens?.(estimateEntryTokens(entry, index, undefined, false, false, images));
-  const parts = selectedContent(entry, index.replacements, images, resolvedLine);
+  if (role === "toolResult" || role === "bashExecution") onToolTokens?.(estimateEntryTokens(entry, index, undefined, false, false, images, imageHashes));
+  const parts = selectedContent(entry, index, images, resolvedLine, imageHashes);
   const header = `[historical verbatim · ${resolvedLine} · ${role}]`;
   if (parts.length === 0) {
     content.push({ type: "text", text: `${header}\n(empty)` });
@@ -1264,7 +1287,7 @@ function appendProjectedBlocks(
 ): void {
   for (const block of blocks) {
     if (block.kind === "verbatim") {
-      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId, dialogue, onToolTokens, images === false ? false : block.images);
+      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId, dialogue, onToolTokens, images === false ? false : block.images, block.imageHashes);
     } else if (block.kind === "verbatim_range") {
       const view = dialogueSourceView(index, block.source);
       for (const ref of block.refs) {

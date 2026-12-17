@@ -2029,6 +2029,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(estimate).toBeLessThan(3200);
     expect(select(false, "L3").parts.map(p => p.type)).toEqual(["text"]);
     expect(select(true, "L3").parts.filter(p => p.type === "image")).toEqual([image("Yg==")]);
+    const mixed = { ...selected.details, blocks: [...select(false, "L3").details.blocks, ...select(true, "L3").details.blocks] };
+    sm.branchWithSummary(null, "merged", mixed);
+    expect(estimateEntryTokens(sm.entries.at(-1)!, buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch()))).toBeGreaterThan(1600);
   });
 
   test("sparse dialogue quotes keep only picked messages in order and honor later redaction", async () => {
@@ -2055,6 +2058,8 @@ describe("pi-context (ACM time-tree primitives)", () => {
     sm.branchWithSummary(null, summary, details);
     const result = await createHarness().tools.get("acm_path")!.execute("path", {}, undefined, undefined, { sessionManager: sm });
     expect(result.structuredContent.nodes[0].graft.blocks[0]).toEqual({ refs: ["L4", "L2"], view: "dialogue" });
+    const turns = await createHarness().tools.get("acm_path")!.execute("turns", { view: "turns" }, undefined, undefined, { sessionManager: sm });
+    expect(turns.structuredContent.turns[0].graft.carriedRefs).toEqual(["L4", "L2"]);
     sm.appendContextEdit(first.id, null);
     expect(render()).not.toContain("first message");
     expect(select(["L2"]).ok).toBe(false);
@@ -2090,6 +2095,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
       expect(page.nodes[0]).toMatchObject({ ref: "L2", images: 2 });
       expect(page.nodes[0].preview).toContain("image 2/2");
       expect(page.nodes[1].preview).toBe("checking");
+      const sent = await browse({ role: "toolResult" });
+      expect(sent.nodes.map((n: any) => n.role)).toEqual(["outgoing"]);
+      expect((await browse({ role: "user" })).nodes.map((n: any) => n.ref)).toEqual(["L2"]);
       const tail = await browse({ offset: page.nextOffset, includeText: true });
       expect(tail.nodes.map((n: any) => n.role)).toEqual(["outgoing", "incoming agent (not user)"]);
       expect(tail.nodes[0].text).toContain("actual letter");

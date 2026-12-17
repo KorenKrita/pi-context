@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
@@ -184,6 +185,37 @@ export function dialogueSourceView(index: SessionIndex, source?: DurableRef): Se
   const hiddenIds = new Set([...index.hiddenIds, ...edits.hiddenIds]);
   const replacements = new Map([...edits.replacements, ...index.replacements]);
   return { ...index, hiddenIds, replacements };
+}
+
+export function extendUnbranchedTail(
+  index: SessionIndex,
+  path: readonly SessionEntry[],
+): readonly SessionEntry[] {
+  if (path.length === 0) return path;
+  const seen = new Set(path.map((e) => e.id));
+  let extended: SessionEntry[] | null = null;
+  let cur = path[path.length - 1]!;
+  while (true) {
+    const kids = index.childrenByParent.get(cur.id);
+    if (!kids || kids.length !== 1) break;
+    const next = kids[0]!;
+    if (seen.has(next.id)) break;
+    seen.add(next.id);
+    if (!extended) extended = [...path];
+    extended.push(next);
+    cur = next;
+  }
+  return extended ?? path;
+}
+
+export function resolveEntryIndex(
+  index: SessionIndex,
+  entry: SessionEntry,
+  activeSet?: ReadonlySet<string>,
+): SessionIndex {
+  if (!activeSet || activeSet.has(entry.id)) return index;
+  const rawPath = getPathToEntry(index.byId, entry.id);
+  return createBranchIndexView(index, extendUnbranchedTail(index, rawPath));
 }
 
 export function getPathToEntry(byId: ReadonlyMap<string, SessionEntry>, leafId: string | null): SessionEntry[] {
@@ -578,24 +610,30 @@ export function extractNodeContentBlocks(
   return blocks;
 }
 
-export function invalidImageSelection(images: unknown, count: number): string | undefined {
+export function invalidImageSelection(images: unknown, count?: number): string | undefined {
   if (images === undefined || typeof images === "boolean") return;
-  if (!Array.isArray(images) || images.some(i => !Number.isInteger(i) || i < 1 || i > count)) {
-    return `Expected images: true, false or an array of 1-based image numbers; node has ${count} images.`;
+  if (!Array.isArray(images) || images.some(i => !Number.isInteger(i) || i < 1 || (count !== undefined && i > count))) {
+    return "Expected images: true, false or an array of 1-based image numbers" + (count === undefined ? "." : `; node has ${count} images.`);
   }
   return undefined;
 }
 
-export function selectedContent(entry: SessionEntry, replacements: ReadonlyMap<string, unknown> | undefined,
-  images: boolean | number[], ref: string): Array<TextContent | ImageContent> {
-  const parts = extractNodeContentBlocks(entry, replacements);
+export function imageHash(image: ImageContent): string {
+  return createHash("sha256").update(image.mimeType).update("\0").update(image.data).digest("hex");
+}
+
+export function selectedContent(entry: SessionEntry, index: SessionIndex,
+  images: boolean | number[], ref: string, imageHashes?: Record<number, string>): Array<TextContent | ImageContent> {
+  const parts = extractNodeContentBlocks(entry, index.replacements);
   if (images === true) return parts;
+  // Without fingerprints the original numbering is trustworthy only on an unedited source.
+  const original = !imageHashes && index.globalEdits?.has(entry.id) === false;
   const count = parts.filter(p => p.type === "image").length;
   let ordinal = 0;
   return parts.map(part => {
     if (part.type !== "image") return part;
     ordinal++;
-    if (images && images.includes(ordinal)) return part;
+    if (images && images.includes(ordinal) && (original || imageHashes?.[ordinal] === imageHash(part))) return part;
     return { type: "text", text: `[image ${ordinal}/${count} · ${ref} · ${part.mimeType} · omitted]` };
   });
 }
@@ -815,6 +853,7 @@ export function estimateEntryTokens(
   // Keep display-only image numbering out of anchor eligibility and preflight.
   anchorEstimate = false,
   selection: boolean | number[] = true,
+  imageHashes?: Record<number, string>,
 ): number {
   const isIndex = (v: SessionIndex | ReadonlyMap<string, unknown> | undefined): v is SessionIndex =>
     Boolean(v && "byId" in v);
@@ -825,7 +864,7 @@ export function estimateEntryTokens(
     const d = entry.details as
       | {
           kind?: unknown;
-          blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef; refs?: DurableRef[]; view?: string; source?: DurableRef; images?: boolean | number[] }>;
+          blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef; refs?: DurableRef[]; view?: string; source?: DurableRef; images?: boolean | number[]; imageHashes?: Record<number, string> }>;
         }
       | undefined;
     if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
@@ -849,16 +888,17 @@ export function estimateEntryTokens(
             if (item) tokens += estimateTextTokens(item.text) + 24;
             continue;
           }
-          if (src) tokens += estimateEntryTokens(src, view, filtered ? new Set(seen) : seen, filtered, anchorEstimate, selection === false ? false : b.images);
+          if (src) tokens += estimateEntryTokens(src, view, seen, filtered, anchorEstimate, selection === false ? false : b.images, b.imageHashes);
           if (!filtered || src?.type !== "branch_summary") tokens += 24;
         }
       }
+      seen.delete(entry.id);
       return tokens;
     }
   }
 
   if (dialogue) return 0;
-  if (selection !== true && index) return estimateContentBlocksTokens(selectedContent(entry, replacements, selection, formatLine(index.lineById.get(entry.id)!)));
+  if (selection !== true && index) return estimateContentBlocksTokens(selectedContent(entry, index, selection, formatLine(index.lineById.get(entry.id)!), imageHashes));
   const text = extractNodeText(entry, replacements);
   const extrasTokens = estimateAssistantExtrasTokens(entry, replacements);
   const images = extractNodeImages(entry, replacements);

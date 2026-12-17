@@ -16,7 +16,9 @@ import {
   findNearestSafeEntry,
   formatLine,
   getPathToEntry,
+  invalidImageSelection,
   isContentBearingEntry,
+  parseLineRef,
   makeDurableRef,
   resolveDurableRefLine,
   type SessionIndex,
@@ -786,6 +788,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     const activeShadowPromises = new WeakMap<object, Promise<void>>();
     const metricStates = new WeakMap<object, SessionMetricState>();
     const queuedExtensionMessages = new WeakSet<object>();
+    const dialogueExtensionIds = (sm: object, index: SessionIndex) => {
+      const ids = new Set(ambientJev.extensionUserIds(sm, index.sessionId));
+      for (const e of index.entries) {
+        if (e.type === "message" && queuedExtensionMessages.has(e.message)) ids.add(e.id);
+      }
+      return ids;
+    };
 
     const abortActiveShadow = (smKey: object): void => {
       const prev = activeShadowControllers.get(smKey);
@@ -1072,7 +1081,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
-        index.extensionUserIds = ambientJev.extensionUserIds(sm as object, index.sessionId);
+        index.extensionUserIds = dialogueExtensionIds(sm as object, index);
         const res = buildPathPayload(index, activeBranch, params);
         const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
         const envOpts = {
@@ -1133,7 +1142,14 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         return {
           content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }],
           structuredContent: res as unknown as JsonValue,
-          details: { total: res.total },
+          details: {
+            total: res.total,
+            // Forks preserve entry IDs but renumber lines.
+            ...(res.view === "dialogue" ? { dialogueSourceIds: res.nodes.flatMap(row =>
+              [row.ref, row.callRef].filter((ref): ref is string => typeof ref === "string")
+                .map(ref => index.idByLine.get(parseLineRef(ref)!)!),
+            ) } : {}),
+          },
         };
       },
     });
@@ -1148,6 +1164,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       outputSchema: ReadOutputSchema,
       prepareArguments(args: unknown) {
         assertIntegerArgs("acm_read", args, ["offset", "limit", "charOffset", "maxChars"]);
+        const invalid = invalidImageSelection((args as Static<typeof ReadParams>)?.images);
+        if (invalid) throw new Error(invalid);
         return args as Static<typeof ReadParams>;
       },
       async execute(toolCallId, params: Static<typeof ReadParams>, _sig, _upd, ctx) {
@@ -1398,7 +1416,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           };
         }
         const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
-        index.extensionUserIds = ambientJev.extensionUserIds(sm as object, index.sessionId);
+        index.extensionUserIds = dialogueExtensionIds(sm as object, index);
         const winInfo = resolveContextWindowInfo(ctx);
         const prep = prepareGraft(
           index,
@@ -1676,7 +1694,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const state = getMetricState(sm as object);
       if (event.streamingBehavior === undefined) {
         state.pendingInputSource = event.source;
-      } else if (process.env.PI_ACM_CONTEXTUAL_RECALL === "1") {
+      } else {
         state.queuedSources[event.streamingBehavior].push(event.source === "extension");
       }
       return { action: "continue" as const };

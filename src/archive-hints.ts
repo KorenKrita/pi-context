@@ -2656,10 +2656,10 @@ function buildAcmReadFreshnessIndex(rawPath: readonly SessionEntry[]): AcmReadFr
   return { posById, latestEditPosByTarget };
 }
 
-function extractAcmReadSourceRefs(entry: SessionEntry): string[] {
+function extractAcmReadSourceRefs(entry: SessionEntry, index: SessionIndex): string[] | undefined {
   if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
-  const msg = entry.message as { toolName?: unknown; details?: { ref?: unknown }; content?: unknown };
-  if (msg.toolName !== "acm_read") return [];
+  const msg = entry.message as { toolName?: unknown; details?: { ref?: unknown; dialogueSourceIds?: string[] }; content?: unknown };
+  if (msg.toolName !== "acm_read" && msg.toolName !== "acm_path") return [];
   const refs = new Set<string>();
   if (typeof msg.details?.ref === "string") refs.add(msg.details.ref);
   if (Array.isArray(msg.content)) {
@@ -2676,8 +2676,18 @@ function extractAcmReadSourceRefs(entry: SessionEntry): string[] {
         const parsed = JSON.parse(textPart.text) as {
           ref?: unknown;
           callRef?: unknown;
+          view?: string;
           adjacent?: { prev?: { ref?: unknown }; next?: { ref?: unknown } };
         };
+        if (parsed?.view === "dialogue") {
+          // A line-only receipt cannot establish source identity after a fork.
+          if (!msg.details?.dialogueSourceIds) return undefined;
+          for (const id of msg.details.dialogueSourceIds) {
+            const line = index.lineById.get(id);
+            if (!line) return undefined;
+            refs.add(formatLine(line));
+          }
+        }
         if (typeof parsed?.ref === "string") refs.add(parsed.ref);
         if (typeof parsed?.callRef === "string") refs.add(parsed.callRef);
         if (typeof parsed?.adjacent?.prev?.ref === "string") refs.add(parsed.adjacent.prev.ref);
@@ -2700,7 +2710,7 @@ function isStaleAcmReadToolResult(
   if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
   if (branchIdx.replacements.has(entry.id)) return false;
   const msg = entry.message as { toolName?: unknown };
-  if (msg.toolName !== "acm_read") return false;
+  if (msg.toolName !== "acm_read" && msg.toolName !== "acm_path") return false;
   if (visited.has(entry.id)) return false;
   visited.add(entry.id);
 
@@ -2710,7 +2720,8 @@ function isStaleAcmReadToolResult(
       ? Math.min(effectiveReadPos, ownPos)
       : (effectiveReadPos ?? ownPos);
 
-  const rawRefs = extractAcmReadSourceRefs(entry);
+  const rawRefs = extractAcmReadSourceRefs(entry, branchIdx);
+  if (!rawRefs) return true;
   for (const rawRef of rawRefs) {
     const line = parseLineRef(rawRef);
     if (line === null) continue;

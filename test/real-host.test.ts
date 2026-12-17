@@ -155,6 +155,7 @@ async function startLoopbackLlm(
 }
 
 interface HostHarnessOptions {
+  imageInput?: boolean;
   queue: ScriptedReply[];
   extraFactories?: ExtensionFactory[];
   archiveHints?: {
@@ -196,7 +197,7 @@ async function createRealPiHost(opts: HostHarnessOptions) {
           api: "openai-completions",
           apiKey: "loopback",
           models: [
-            { id: "A", contextWindow: 100_000, maxTokens: 2048 },
+            { id: "A", contextWindow: 100_000, maxTokens: 2048, ...(opts.imageInput ? { input: ["text", "image"] } : {}) },
             { id: "B", contextWindow: 100_000, maxTokens: 2048 },
           ],
         },
@@ -310,6 +311,74 @@ async function createRealPiHost(opts: HostHarnessOptions) {
 }
 
 describe("pi-context real Pi host integration regressions", () => {
+  test("archived image selection follows the version shown by acm_read, not the latest sibling edit", async () => {
+    const queue: ScriptedReply[] = [];
+    const host = await createRealPiHost({ queue, imageInput: true });
+    const say = async () => {
+      queue.push({ text: "Done" });
+      await host.session.prompt("Continue");
+    };
+    const pic = (data: string) => ({ type: "image" as const, data, mimeType: "image/png" });
+    const line = () => `L${host.sm.getEntries().length + 1}`;
+    try {
+      await say();
+      const base = host.sm.getLeafId()!;
+      const id = host.sm.appendMessage({ role: "user", content: [pic("YQ=="), pic("Yg==")], timestamp: Date.now() });
+      const ref = line();
+      const first = host.sm.appendContextEdit(id, { content: [pic("YQ==")] });
+      await say();
+      const to = line();
+      await host.session.navigateTree(first, { summarize: false });
+      host.sm.appendContextEdit(id, { content: [pic("Yg==")] });
+      await say();
+      await host.session.navigateTree(base, { summarize: false });
+      const pick = { ref, images: [1] };
+      queue.push({ tool: "acm_read", args: pick }, { text: "Read" });
+      await host.session.prompt("Read the archived image");
+      expect(JSON.stringify(host.llm.requests.at(-1)?.messages)).toContain("YQ==");
+      queue.push({ tool: "acm_graft", args: { to, payload: [pick], headline: "pick" } }, { text: "Done" });
+      await host.session.prompt("Carry it");
+      const messages = JSON.stringify(host.llm.requests.at(-1)?.messages);
+      expect(messages).toContain("historical verbatim");
+      expect(messages).toContain("YQ==");
+      expect(messages).not.toContain("Yg==");
+    } finally { await host.dispose(); }
+  });
+
+  test("image selectors reject host coercion, stale anchors and shifted image ordinals", async () => {
+    const queue: ScriptedReply[] = [];
+    const host = await createRealPiHost({ queue, imageInput: true });
+    const pic = (data: string) => ({ type: "image" as const, data, mimeType: "image/png" });
+    try {
+      const id = host.sm.appendMessage({ role: "user", content: [pic("YQ=="), pic("Yg==")], timestamp: Date.now() });
+      const ref = `L${host.sm.getEntries().length + 1}`;
+      const request = async (selector: unknown, to = "root", read = false) => {
+        const block = { ref, images: selector };
+        const tool = read ? "acm_read" : "acm_graft";
+        queue.push({ tool, id: "pick", args: read ? block : { to, payload: [block], headline: "pick", forceRoot: true } }, { text: "Done" });
+        await host.session.prompt("Pick");
+        return host.sm.getEntries().findLast(e => e.type === "message" && e.message.role === "toolResult") as any;
+      };
+      expect((await request([1.5], "root", true)).message.isError).toBe(true);
+      expect((await request(1)).message.isError).toBe(true);
+      const sourceLeaf = host.sm.getLeafId()!;
+      expect((await request([1])).message.isError).toBe(false);
+      expect(JSON.stringify(host.llm.requests.at(-1)?.messages)).toContain("YQ==");
+      const handoff = host.sm.getLeafId()!;
+      await host.session.navigateTree(sourceLeaf, { summarize: false });
+      host.sm.appendContextEdit(id, { content: [pic("Yg==")] });
+      const stale = await request([1], ref);
+      expect(stale.message.isError).toBe(true);
+      expect(stale.message.content[0].text).toContain("differs at the target");
+      await host.session.navigateTree(handoff, { summarize: false });
+      queue.push({ text: "Done" });
+      await host.session.prompt("Resume");
+      const resumed = JSON.stringify(host.llm.requests.at(-1)?.messages);
+      expect(resumed).toContain("historical verbatim");
+      expect(resumed).not.toMatch(/YQ==|Yg==/);
+    } finally { await host.dispose(); }
+  });
+
   test("A16 & A17: hidden declarations, forced system prompt, compaction single-count, and post-usage shrink floor", async () => {
     const BIG = "Document the verification path and invariant.\n".repeat(260);
     const state: {
@@ -585,6 +654,10 @@ describe("pi-context real Pi host integration regressions", () => {
         const cards = JSON.stringify(state.archived_branches);
         expect(cards).toContain(fromExtension ? "青禾：上限 6。" : "霞光：标记 9。");
         expect(cards).not.toContain(fromExtension ? "霞光：标记 9。" : "青禾：上限 6。");
+        queue.push({ tool: "acm_path", args: { view: "dialogue", role: "user", includeText: true } }, { text: "Done" });
+        await host.session.prompt("List user messages");
+        const path = host.sm.getEntries().findLast(e => e.type === "message" && e.message.role === "toolResult") as any;
+        expect(JSON.parse(path.message.content[0].text).nodes.filter((n: any) => n.text === "霞光？")).toHaveLength(1);
       }
     } finally {
       if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
@@ -2871,6 +2944,10 @@ describe("pi-context real Pi host integration regressions", () => {
       // Read source via real acm_read, then hide source via appendContextEdit(null)
       q.push({ tool: "acm_read", id: "sc1-rd", args: { ref: srcRef } }, { text: "PublicVisibleTag confirmed." });
       await host.session.prompt("Read the seed note");
+      q.push({ tool: "acm_path", id: "dialogue-copy", args: { view: "dialogue", includeText: true } }, { text: "Copied" });
+      await host.session.prompt("Browse the seed note");
+      const receipt = host.sm.getEntries().findLast(e => e.type === "message" && e.message.role === "toolResult") as any;
+      expect(receipt.message.content[0].text).toContain("ORIGINAL_PRIVATE_NOTE");
       host.sm.appendContextEdit(srcEntry.id, null);
 
       // Graft away with a static headline containing a secret-like word that must not leak into shadow past
