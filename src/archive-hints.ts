@@ -1304,6 +1304,7 @@ function buildArchiveCandidatesInternal(
   }
   const headlineMaps = buildDepartedHeadlineMaps(index);
   const candidates: InternalArchiveCandidate[] = [];
+  const seenShared = new Set<string>();
   let redactedOmitted = 0;
 
   for (const { entry: tip, line: tipLine } of archivedTips) {
@@ -1536,6 +1537,22 @@ function buildArchiveCandidatesInternal(
         for (const { entry, text } of texts) {
           const hit = focusProse(role === "user" ? citationParts(text) : [{ text }], queryTerms, L1_TIER_MEDIUM.branchExcerptMax - 12, minTerms);
           if (hit.termCount >= minTerms) hits.push({ ...hit, role, entry });
+        }
+      }
+      // A fork shared only by departed paths is absent from every exclusive tail.
+      // Search that dialogue once, without changing any branch's last ask or status.
+      if (contextualRecall && !tipHidden) {
+        for (const entry of effective) {
+          if (activeSet.has(entry.id) || exclusiveIds.has(entry.id) || seenShared.has(entry.id)) continue;
+          if (entry.type !== "message" || entry.message.role === "toolResult" || cancelled(entry)) continue;
+          if (index.hiddenIds.has(entry.id) || branchIndex.hiddenIds.has(entry.id) ||
+              index.replacements.get(entry.id) !== branchIndex.replacements.get(entry.id)) continue;
+          seenShared.add(entry.id);
+          const item = dialogueText(entry, branchIndex, false);
+          if (!item) continue;
+          const parts = item.role === "user" ? citationParts(withoutPulse(item.text)) : [{ text: item.text }];
+          const hit = focusProse(parts, queryTerms, L1_TIER_MEDIUM.branchExcerptMax - 12);
+          if (hit.termCount) hits.push({ ...hit, role: item.role, entry });
         }
       }
       hits.sort((a, b) => b.score - a.score);

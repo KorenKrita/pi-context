@@ -8583,6 +8583,39 @@ ${shortClosing}`;
     expect(extractArchiveQueryTerms("<assistant_citations>literal_markup</assistant_citations>")).toContain("literal_markup");
   });
 
+  test("Contextual recall: a change shared only by departed branches is searchable once, with its own coordinate", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("shared-change");
+    const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+    const root = user("Start");
+    const change = user("摄影展门票改交小栩");
+    user("查网关日志");
+    sm.leafId = change.id;
+    const tip = user("看冰箱型号");
+    sm.leafId = root.id;
+    user("之前说摄影展门票交给小尹");
+    let cards = "";
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any) => {
+      const branches = req.state.archived_branches;
+      cards = JSON.stringify(branches);
+      const key = Object.keys(branches).find(k => branches[k].excerpt?.includes("改交小栩")) ?? "current_only";
+      return { stopReason: "stop", answers: { recalls_archived: { type: "bool", probability: 0.99 },
+        which_archived_branch: { type: "choice", choice: key, probabilities: { [key]: 1 } } } };
+    } } } as any;
+    const run = async () => evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+      activeLeafId: sm.leafId, sessionId: sm.getSessionId(), config: DEFAULT_ARCHIVE_HINTS_CONFIG,
+      contextualRecall: true, userPrompt: "摄影展门票给谁？" });
+    expect((await run()).hints[0]?.refs).toEqual(["L3"]);
+    expect(cards.match(/改交小栩/g)).toHaveLength(1);
+    expect(cards).not.toContain("小尹");
+    const active = sm.leafId;
+    sm.leafId = tip.id;
+    sm.append({ type: "context_edit", targetId: change.id, replacement: null } as any);
+    sm.leafId = active;
+    expect((await run()).hints).toEqual([]);
+    expect(cards).not.toContain("小栩");
+  });
+
   test("Contextual recall: use the last visible turn, allow abstention and check ambiguous evidence", async () => {
     const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
     const sm = createFakeSession("contextual-recall");
