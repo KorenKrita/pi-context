@@ -311,6 +311,32 @@ async function createRealPiHost(opts: HostHarnessOptions) {
 }
 
 describe("pi-context real Pi host integration regressions", () => {
+  test("reply reminder follows long tool runs without changing the next request prefix or the session log", async () => {
+    const prior = process.env.PI_ACM_REPLY_REMINDER;
+    const note = "Explain in shared terms.";
+    process.env.PI_ACM_REPLY_REMINDER = note;
+    const queue: ScriptedReply[] = Array.from({ length: 7 }, (_, i) => ({ tool: "acm_tree", id: `tree-${i}`, args: {} }));
+    queue.push({ text: "Done" }, { tool: "acm_tree", id: "next" }, { text: "Ok" });
+    try {
+      const host = await createRealPiHost({ queue });
+      try {
+        await host.session.prompt("Inspect");
+        await host.session.prompt("Again");
+        const sent = host.llm.requests.map((r) => r.messages as Array<{ role: string; content: unknown }>);
+        expect(JSON.stringify(sent[5])).not.toContain(note);
+        expect(JSON.stringify(sent[6]!.at(-1))).toContain(note);
+        expect(sent[7]!.slice(0, sent[6]!.length)).toEqual(sent[6]!);
+        expect(JSON.stringify(sent.at(-1)).split(note)).toHaveLength(2);
+        expect(JSON.stringify(host.sm.getEntries())).not.toContain(note);
+      } finally {
+        await host.dispose();
+      }
+    } finally {
+      if (prior === undefined) delete process.env.PI_ACM_REPLY_REMINDER;
+      else process.env.PI_ACM_REPLY_REMINDER = prior;
+    }
+  });
+
   test("archived image selection follows the version shown by acm_read, not the latest sibling edit", async () => {
     const queue: ScriptedReply[] = [];
     const host = await createRealPiHost({ queue, imageInput: true });

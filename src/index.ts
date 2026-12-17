@@ -356,6 +356,43 @@ function isAcmInjectedMessage(message: unknown): boolean {
   return Boolean(message && typeof message === "object" && (message as Record<string, unknown>)[ACM_VIEW_INJECTED] === true);
 }
 
+// Rebuild the same positions on each request; moving a note to the latest result breaks prefix reuse.
+function projectReplyReminders(messages: AgentMessage[], reminder: string): AgentMessage[] {
+  let projected: AgentMessage[] | undefined;
+  let batches = 0;
+  let lastResult = -1;
+  for (let i = 0; i <= messages.length; i++) {
+    const message = messages[i];
+    if (message?.role === "toolResult") {
+      lastResult = i;
+      continue;
+    }
+    const reset = message?.role === "user" || message?.role === "branchSummary" ||
+      message?.role === "compactionSummary" || (message?.role === "custom" && message.customType === "acm:graft");
+    if (message && !reset && message.role !== "assistant") continue;
+
+    // Parallel results belong to one assistant step, even across tool-set updates.
+    if (lastResult >= 0) {
+      batches++;
+      const target = messages[lastResult]!;
+      if (batches % 12 === 6 && target.role === "toolResult" && !("__acmReplyReminder" in target)) {
+        projected ??= messages.slice();
+        const text = `\n\n<shared_context>\n${reminder}\n</shared_context>`;
+        const content = target.content;
+        const updated = {
+          ...target,
+          content: typeof content === "string" ? content + text : [...content, { type: "text" as const, text }],
+          __acmReplyReminder: true,
+        };
+        projected[lastResult] = updated as AgentMessage;
+      }
+      lastResult = -1;
+    }
+    if (reset) batches = 0;
+  }
+  return projected ?? messages;
+}
+
 function isHostToolSetUpdateSystemMessage(message: unknown): boolean {
   if (!message || typeof message !== "object") return false;
   const m = message as { role?: unknown; toolsAdded?: unknown; toolsRemoved?: unknown };
@@ -779,6 +816,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
   const procId = createBootProcId();
 
   return function registerAcmExtension(pi: ExtensionAPI): void {
+    const replyReminder = !disableTelemetry && process.env.PI_ACM_REPLY_REMINDER?.trim();
     const pendingGrafts = new WeakMap<object, PendingGraft>();
     const midTurnBaselines = new WeakMap<object, Map<string, MidTurnBaseline>>();
     const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
@@ -2041,7 +2079,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       // Project ACM graft branch_summary entries inside context_with_system so Pi never runs
       // restoreSystemMessages(), preserving mid-conversation system patches and tool-set deltas in place.
       const original = event.messages as AgentMessage[];
-      const { messages, diagnostics: projDiag } = projectAcmContextWithDiagnostics(
+      const { messages: history, diagnostics: projDiag } = projectAcmContextWithDiagnostics(
         original,
         branch,
         allEntries,
@@ -2068,9 +2106,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           );
         }
       }
-      const graftChanged =
-        messages.length !== original.length || messages.some((m, i) => m !== original[i]);
-      const returnBase = () => (graftChanged ? { messages: messages as typeof event.messages } : undefined);
+      const messages = replyReminder ? projectReplyReminders(history, replyReminder) : history;
+      const changed = messages.length !== original.length || messages.some((m, i) => m !== original[i]);
+      const returnBase = () => (changed ? { messages: messages as typeof event.messages } : undefined);
 
       if (disableTelemetry) {
         emitMetric(
