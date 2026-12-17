@@ -578,6 +578,14 @@ export function extractNodeContentBlocks(
   return blocks;
 }
 
+export function invalidImageSelection(images: unknown, count: number): string | undefined {
+  if (images === undefined || typeof images === "boolean") return;
+  if (!Array.isArray(images) || images.some(i => !Number.isInteger(i) || i < 1 || i > count)) {
+    return `Expected images: true, false or an array of 1-based image numbers; node has ${count} images.`;
+  }
+  return undefined;
+}
+
 export function extractNodeImages(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): ImageContent[] {
   const raw = replacements?.has(entry.id)
     ? replacements.get(entry.id)

@@ -38,7 +38,7 @@
 | :--- | :--- | :--- |
 | `acm_tree` | `acm.tree()` | 列出全树分支、叶节点 `tip`、分叉点 `forkFrom`、轮数、估算 `tokens` 与最近穿越来源 `lastGraftOrigin` |
 | `acm_path` | `acm.path(opts?)` | 沿 `root -> activeLeaf`（或 `from: "L<n>"`）遍历因果路径（1-based `offset`）；`view: "nodes"` 返回 `nodes`（含 `effects`/`@pN`/graft 块），`view: "turns"` 返回 `turns` |
-| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点原文与附带图片（1-based 行 `offset/limit/lineNumbers`，0-based `charOffset/maxChars`，截断时返回 `next`） |
+| `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点原文，默认仅列图片信息，`images: true` 附全部图片，`images: [2]` 附第 2 张（1-based 行 `offset/limit/lineNumbers`，0-based `charOffset/maxChars`，截断时返回 `next`） |
 | `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支执行子串/正则搜索（默认字面量、不区分大小写；支持 `regex/literal`、`ignoreCase/caseSensitive`），返回 `{ pattern, count, truncated, matches }` |
 | `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` | 单元格中段屏障控件（`kind: "barrier"`，在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`headline` 为离去分支必填短标题（供 `acm.tree()` 与 `<acm_view>` 展示）；`payload` 支持字符串或有序 `[{ ref }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 顶层绑定（`preserveVm: false`，`@pN` 页保持可读），传 `{ preserveVm: true }` 可保活；屏障后代码继续在同一格运行，其输出/错误会作为 `acm:post_barrier` 自定义消息追加到新分支（屏障后报错不回滚 graft） |
 

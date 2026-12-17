@@ -11,6 +11,7 @@ import {
   extractNodeText,
   formatLine,
   getAssistantToolCallIds,
+  invalidImageSelection,
   getPathToEntry,
   isContentBearingEntry,
   parseLineRef,
@@ -62,7 +63,12 @@ export const PathParams = Type.Object({
 
 export const DEFAULT_READ_MAX_CHARS = 512_000;
 
+export const ImageSelectionSchema = Type.Union([Type.Boolean(), Type.Array(Type.Integer({ minimum: 1 }))], {
+  description: "Attach all (true), none (false), or selected 1-based images in source order. Default: none on read, all on graft.",
+});
+
 export const ReadParams = Type.Object({
+  images: Type.Optional(ImageSelectionSchema),
   ref: Type.String({ minLength: 2, description: 'Node coordinate "L<n>" in this session.' }),
   offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line offset (default 1)." })),
   limit: Type.Optional(Type.Integer({ minimum: 0, description: "Max lines to return (omit or 0 for all lines from offset)." })),
@@ -208,6 +214,7 @@ export const ReadOutputSchema = Type.Object({
   ),
   hint: Type.Optional(Type.String()),
   imageCount: Type.Integer(),
+  imageInfo: Type.Optional(Type.Array(Type.Object({ index: Type.Integer(), mimeType: Type.String(), bytes: Type.Integer() }))),
   effects: Type.Optional(Type.Any()),
   pages: Type.Optional(Type.Array(Type.String())),
   text: Type.String(),
@@ -932,6 +939,8 @@ export function buildReadPayload(
   }
   const fullText = extractNodeText(entry, readIndex.replacements, { includeToolArgs: true, preserveToolArgEol: true });
   const entryImages = extractNodeImages(entry, readIndex.replacements);
+  const invalid = invalidImageSelection(params.images, entryImages.length);
+  if (invalid) return { error: invalid };
   if (fullText.trim().length === 0 && entryImages.length === 0) {
     const isMetadata = !isContentBearingEntry(entry);
     const customType =
@@ -1045,7 +1054,11 @@ export function buildReadPayload(
     hint = `Truncated; remaining: ${remParts.join(", ")} (~${estPages} ${pageWord} left). Next: acm.read("${formatLine(line)}", { ${nextArgs.join(", ")} }).`;
   }
 
-  const images = offset === 1 && charOffset === 0 ? entryImages : [];
+  const selected = params.images;
+  const images = selected === true ? entryImages : selected ? entryImages.filter((_, i) => selected.includes(i + 1)) : [];
+  const imageInfo = entryImages.map(({ data, mimeType }, i) => ({
+    index: i + 1, mimeType, bytes: Buffer.byteLength(data, "base64"),
+  }));
   const effects = extractNodeEffects(entry);
   const pages = extractNodePageIds(entry);
   const callRef = findToolCallRefForResult(readIndex, entry);
@@ -1065,6 +1078,7 @@ export function buildReadPayload(
       ...(next ? { next } : {}),
       ...(hint ? { hint } : {}),
       imageCount: images.length,
+      ...(imageInfo.length ? { imageInfo } : {}),
       ...(effects ? { effects } : {}),
       ...(pages.length > 0 ? { pages: pages.map((p) => `@${p}`) } : {}),
       text,

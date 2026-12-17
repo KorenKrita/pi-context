@@ -1135,8 +1135,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_read",
       label: "ACM Read",
       description:
-        'Read verbatim text (including toolCall code/args) & images from node "L<n>" -> { ref, role, callRef?, nonContent?, adjacent?, text, next? }. Full text by default up to 512k chars; supports 1-based offset/limit/lineNumbers and 0-based charOffset/maxChars.',
-      promptSnippet: 'Read node "L<n>" incl. toolCall code/args (1-based offset, 0-based charOffset) -> { text, callRef?, nonContent?, adjacent?, next? }',
+        'Read verbatim text (including toolCall code/args) & imageInfo (attach with images: true or [1,3]) from node "L<n>" -> { ref, role, callRef?, nonContent?, adjacent?, text, next? }. Full text by default up to 512k chars; supports 1-based offset/limit/lineNumbers and 0-based charOffset/maxChars.',
+      promptSnippet: 'Read node "L<n>" incl. toolCall code/args; images opt-in (1-based offset, 0-based charOffset) -> { text, callRef?, nonContent?, adjacent?, next? }',
       parameters: ReadParams,
       outputSchema: ReadOutputSchema,
       prepareArguments(args: unknown) {

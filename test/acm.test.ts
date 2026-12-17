@@ -1967,6 +1967,22 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(view()).toContain("2 imgs 2.00 MB b64");
   });
 
+  test("read preview attaches no images unless requested, with one-based selection", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("preview");
+    const pics = Array.from({ length: 15 }, (_, i) => ({ type: "image", mimeType: "image/png", data: Buffer.from([i]).toString("base64") }));
+    sm.append({ type: "message", message: { role: "user", content: [{ type: "text", text: "x".repeat(100) }, ...pics] } } as any);
+    const query = (opts = {}) => h.tools.get("acm_read")!.execute("read", { ref: "L2", ...opts }, undefined, undefined, { sessionManager: sm });
+    const preview = await query({ maxChars: 48 });
+    expect(preview.content.length).toBe(1);
+    expect(preview.structuredContent.text.length).toBe(48);
+    expect(preview.structuredContent.imageInfo[7]).toEqual({ index: 8, mimeType: "image/png", bytes: 1 });
+    expect((await query()).structuredContent.imageCount).toBe(0);
+    expect((await query({ images: [8] })).content.slice(1)).toEqual([pics[7]]);
+    expect((await query({ images: true })).content.slice(1)).toEqual(pics);
+    expect((await query({ images: [16] })).isError).toBe(true);
+  });
+
   test("dialogue range reprojects earlier grafts without logs or images and respects later edits", async () => {
     const { buildProjectedContent, formatPlainGraftSummary } = await import("../src/graft.js");
     const { estimateEntryTokens } = await import("../src/coords.js");
