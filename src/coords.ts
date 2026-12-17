@@ -586,6 +586,20 @@ export function invalidImageSelection(images: unknown, count: number): string | 
   return undefined;
 }
 
+export function selectedContent(entry: SessionEntry, replacements: ReadonlyMap<string, unknown> | undefined,
+  images: boolean | number[], ref: string): Array<TextContent | ImageContent> {
+  const parts = extractNodeContentBlocks(entry, replacements);
+  if (images === true) return parts;
+  const count = parts.filter(p => p.type === "image").length;
+  let ordinal = 0;
+  return parts.map(part => {
+    if (part.type !== "image") return part;
+    ordinal++;
+    if (images && images.includes(ordinal)) return part;
+    return { type: "text", text: `[image ${ordinal}/${count} · ${ref} · ${part.mimeType} · omitted]` };
+  });
+}
+
 export function extractNodeImages(entry: SessionEntry, replacements?: ReadonlyMap<string, unknown>): ImageContent[] {
   const raw = replacements?.has(entry.id)
     ? replacements.get(entry.id)
@@ -800,6 +814,7 @@ export function estimateEntryTokens(
   dialogue = false,
   // Keep display-only image numbering out of anchor eligibility and preflight.
   anchorEstimate = false,
+  selection: boolean | number[] = true,
 ): number {
   const isIndex = (v: SessionIndex | ReadonlyMap<string, unknown> | undefined): v is SessionIndex =>
     Boolean(v && "byId" in v);
@@ -810,7 +825,7 @@ export function estimateEntryTokens(
     const d = entry.details as
       | {
           kind?: unknown;
-          blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef; refs?: DurableRef[]; view?: string; source?: DurableRef }>;
+          blocks?: Array<{ kind?: string; text?: string; ref?: DurableRef; refs?: DurableRef[]; view?: string; source?: DurableRef; images?: boolean | number[] }>;
         }
       | undefined;
     if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
@@ -834,7 +849,7 @@ export function estimateEntryTokens(
             if (item) tokens += estimateTextTokens(item.text) + 24;
             continue;
           }
-          if (src) tokens += estimateEntryTokens(src, view, filtered ? new Set(seen) : seen, filtered, anchorEstimate);
+          if (src) tokens += estimateEntryTokens(src, view, filtered ? new Set(seen) : seen, filtered, anchorEstimate, selection === false ? false : b.images);
           if (!filtered || src?.type !== "branch_summary") tokens += 24;
         }
       }
@@ -843,6 +858,7 @@ export function estimateEntryTokens(
   }
 
   if (dialogue) return 0;
+  if (selection !== true && index) return estimateContentBlocksTokens(selectedContent(entry, replacements, selection, formatLine(index.lineById.get(entry.id)!)));
   const text = extractNodeText(entry, replacements);
   const extrasTokens = estimateAssistantExtrasTokens(entry, replacements);
   const images = extractNodeImages(entry, replacements);

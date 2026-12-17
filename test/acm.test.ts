@@ -1983,6 +1983,35 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect((await query({ images: [16] })).isError).toBe(true);
   });
 
+  test("graft image selection preserves captions and does not reattach omitted images", async () => {
+    const { buildProjectedContent } = await import("../src/graft.js");
+    const sm = createFakeSession("select");
+    const image = (data: string) => ({ type: "image", mimeType: "image/png", data });
+    sm.append({ type: "message", message: { role: "toolResult", toolName: "read", toolCallId: "read", content: [
+      image("YQ=="), { type: "text", text: "caption" }, image("Yg=="),
+    ] } } as any);
+    const select = (images: boolean | number[], ref = "L2") => {
+      const index = buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch());
+      const result = prepareGraft(index, sm.getBranch(), "root", "selected", [{ ref, images }]);
+      if (!result.ok) throw Error(result.message);
+      const details: AcmGraftDetails = { kind: "acm_graft", version: 1, origin: null, preserveVm: false,
+        target: "root", targetId: null, blocks: result.prepared.blocks };
+      return { details, parts: buildProjectedContent(details, index) };
+    };
+    expect(select(false).parts.map(p => p.type)).toEqual(["text"]);
+    const selected = select([2]);
+    expect(selected.parts.filter(p => p.type === "image")).toEqual([image("Yg==")]);
+    expect(JSON.stringify(selected.parts)).toMatch(/image 1\/2.*caption.*Yg==/);
+    expect(() => select([3])).toThrow();
+    sm.branchWithSummary(null, "old", selected.details);
+    const { estimateEntryTokens } = await import("../src/coords.js");
+    const estimate = estimateEntryTokens(sm.entries.at(-1)!, buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch()));
+    expect(estimate).toBeGreaterThan(1600);
+    expect(estimate).toBeLessThan(3200);
+    expect(select(false, "L3").parts.map(p => p.type)).toEqual(["text"]);
+    expect(select(true, "L3").parts.filter(p => p.type === "image")).toEqual([image("Yg==")]);
+  });
+
   test("dialogue range reprojects earlier grafts without logs or images and respects later edits", async () => {
     const { buildProjectedContent, formatPlainGraftSummary } = await import("../src/graft.js");
     const { estimateEntryTokens } = await import("../src/coords.js");

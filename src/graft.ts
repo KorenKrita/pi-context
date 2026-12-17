@@ -11,7 +11,9 @@ import {
   entryRole,
   estimateContentBlocksTokens,
   estimateEntryTokens,
-  extractNodeContentBlocks,
+  selectedContent,
+  extractNodeImages,
+  invalidImageSelection,
   extractNodePageIds,
   extractNodeText,
   formatLine,
@@ -34,14 +36,14 @@ import {
 } from "./telemetry.js";
 
 export type RawGraftPayloadItem =
-  | { ref: string }
+  | { ref: string; images?: boolean | number[] }
   | { range: [string, string]; view?: "dialogue" }
   | { text: string; refs?: string[] };
 
 export type RawGraftPayload = string | RawGraftPayloadItem[];
 
 export type GraftBlock =
-  | { kind: "verbatim"; ref: DurableRef }
+  | { kind: "verbatim"; ref: DurableRef; images?: boolean | number[] }
   | { kind: "verbatim_range"; start: DurableRef; end: DurableRef; refs: DurableRef[]; view?: "dialogue"; source?: DurableRef }
   | { kind: "synthesis"; text: string; refs?: DurableRef[] };
 
@@ -722,7 +724,12 @@ export function prepareGraft(
           };
         }
         const durable = makeDurableRef(index, resolved.entryId)!;
-        blocks.push({ kind: "verbatim", ref: durable });
+        const images = Array.isArray(rec.images) && !rec.images.length ? false : rec.images as boolean | number[] | undefined;
+        if (images !== undefined) {
+          const invalid = invalidImageSelection(images, extractNodeImages(entry, targetIndex.replacements).length);
+          if (invalid) return failWithTarget({ ok: false, code: "INVALID_BLOCK", message: invalid });
+        }
+        blocks.push({ kind: "verbatim", ref: durable, ...(images !== undefined ? { images } : {}) });
       } else if (Array.isArray(rec.range)) {
         const rawRange = rec.range as [string, string];
         const startRes = resolveRefEntryId(rawRange[0], i, "range start", false);
@@ -999,7 +1006,7 @@ export function validateRawGraftPayload(
         message: `Payload block #${i} "refs" is only allowed on { text, refs? } synthesis blocks.`,
       };
     }
-    const allowed = hasRef ? ["ref"] : hasRange ? ["range", "view"] : ["text", "refs"];
+    const allowed = hasRef ? ["ref", "images"] : hasRange ? ["range", "view"] : ["text", "refs"];
     const extraKeys = Object.keys(rec).filter((k) => rec[k] !== undefined && !allowed.includes(k));
     if (extraKeys.length > 0) {
       return {
@@ -1150,6 +1157,7 @@ function appendProjectedVerbatimRef(
   summaryEntryId?: string,
   dialogue = false,
   onToolTokens?: (tokens: number) => void,
+  images: boolean | number[] = true,
 ): void {
   const resolvedLine = resolveDurableRefLine(ref, index);
   const entry = resolvedLine ? index.byId.get(ref.entryId) : undefined;
@@ -1175,7 +1183,7 @@ function appendProjectedVerbatimRef(
       if (!visited.has(entry.id)) {
         visited.add(entry.id);
         try {
-          appendProjectedBlocks(nested.blocks, index, content, visited, missingRefs, summaryEntryId, dialogue, onToolTokens);
+          appendProjectedBlocks(nested.blocks, index, content, visited, missingRefs, summaryEntryId, dialogue, onToolTokens, images);
         } finally {
           visited.delete(entry.id);
         }
@@ -1189,8 +1197,8 @@ function appendProjectedVerbatimRef(
     return;
   }
   const role = entryRole(entry);
-  if (role === "toolResult" || role === "bashExecution") onToolTokens?.(estimateEntryTokens(entry, index));
-  const parts = extractNodeContentBlocks(entry, index.replacements);
+  if (role === "toolResult" || role === "bashExecution") onToolTokens?.(estimateEntryTokens(entry, index, undefined, false, false, images));
+  const parts = selectedContent(entry, index.replacements, images, resolvedLine);
   const header = `[historical verbatim · ${resolvedLine} · ${role}]`;
   if (parts.length === 0) {
     content.push({ type: "text", text: `${header}\n(empty)` });
@@ -1228,14 +1236,15 @@ function appendProjectedBlocks(
   summaryEntryId?: string,
   dialogue = false,
   onToolTokens?: (tokens: number) => void,
+  images: boolean | number[] = true,
 ): void {
   for (const block of blocks) {
     if (block.kind === "verbatim") {
-      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId, dialogue, onToolTokens);
+      appendProjectedVerbatimRef(block.ref, index, content, visited, missingRefs, summaryEntryId, dialogue, onToolTokens, images === false ? false : block.images);
     } else if (block.kind === "verbatim_range") {
       const view = dialogueSourceView(index, block.source);
       for (const ref of block.refs) {
-        appendProjectedVerbatimRef(ref, view, content, visited, missingRefs, summaryEntryId, dialogue || block.view === "dialogue", onToolTokens);
+        appendProjectedVerbatimRef(ref, view, content, visited, missingRefs, summaryEntryId, dialogue || block.view === "dialogue", onToolTokens, images);
       }
     } else {
       const refsLabel = block.refs?.length

@@ -470,6 +470,7 @@ export function buildPathPayload(
             if (b.kind === "verbatim") {
               const resolved = resolveDurableRefLine(b.ref, pathIndex);
               return {
+                ...(b.images !== undefined ? { images: b.images } : {}),
                 ref: resolved ?? `${formatLine(b.ref.line)} (missing)`,
                 ...(resolved ? {} : { missing: true }),
               };

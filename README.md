@@ -79,7 +79,7 @@ pi -e ./pi-context/src/index.ts
 | `acm_path` | `acm.path(opts?)` | 沿因果 `parentId` 链查看路径（1-based `offset`，负数从尾部倒数如 `-20`；默认 `view: "nodes"` 返回 `nodes`，`view: "turns"` 返回 `turns`，附带 `effects`、`@pN` 与 `nextOffset`）。 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含 `toolCall` 代码/参数；`imageInfo` 列出图片序号、类型与字节数，`imageCount` 是实际附图数。默认不附图；`images: true` 附全部，`images: [1,3]` 按原顺序附第 1、3 张），默认返回全文（上限 512k 字符，`maxChars: 0` 不限），读 `toolResult` 时附 `callRef`，读非内容元数据节点返回 `nonContent: true` 与相邻内容预览 `adjacent`；按需支持 1-based 行分页与 0-based `charOffset`/`maxChars`。 |
 | `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支检索对话正文与 `toolCall` 代码/参数（默认字面量、不区分大小写；支持 `scope`、`regex`/`literal`、`ignoreCase`/`caseSensitive`、`role`、`limit`），返回 `{ pattern, count, truncated, matches }`。 |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` | 格中屏障穿越，默认优先 `"before_current_turn"` 或 `<acm_view>` 列出的安全 `"L<n>"` 锚点（保前缀 KV Cache），仅切换无关话题时用 `"root"`（同主线强切需 `{ forceRoot: true }`）；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref }, { range: [start, end] }, { text, refs? }]`；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` | 格中屏障穿越，默认优先 `"before_current_turn"` 或 `<acm_view>` 列出的安全 `"L<n>"` 锚点（保前缀 KV Cache），仅切换无关话题时用 `"root"`（同主线强切需 `{ forceRoot: true }`）；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref, images? }, { range: [start, end] }, { text, refs? }]`；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
 
 ### 典型用法
 
@@ -96,6 +96,8 @@ return target;
 ```
 
 **只带对话，不带日志**：使用 `{ range: ["L28", "leaf"], view: "dialogue" }`。保留用户和助手文字、标明来源的来信及旧 ACM 总结，递归过滤以前折入的内容。图片只留类型和原坐标。普通工具结果、调用代码和能识别的自动提醒留在原树。需要某条工具证据或图片时，另外加 `{ ref: "L42" }`。过滤后每个范围最多 256 个节点。不写 `view` 时仍按完整范围处理。
+
+**按需带图**：`{ ref: "L42" }` 仍带全部原图。`{ ref: "L42", images: [2] }` 只带原消息的第 2 张，其他图以原序号占位。`images: false` 连旧交接里的图片也会过滤，保留文字和工具结果。按序号选图请引用原消息。
 
 要保留发信，给 `PI_ACM_DIALOGUE_TOOLS` 设置允许的嵌套工具全名，多个用逗号分隔，默认不开启。范围要包含**工具结果节点**。只读取记录为 `ok` 的调用参数 `message` 和可选的 `threadId`，不代表对方已收到。参数过大时显示缺失提示；宿主没有记录的调用无法还原。重开会话时保持相同的允许列表。
 
@@ -143,7 +145,7 @@ await acm.graft(
 - `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、`tokens`（估算）、`lastGraftOrigin`
 - `acm.path({ from?, view?: "nodes" | "turns", offset?, limit? })` — 祖先链路（`offset` 从 1 起，负数从尾部倒数）。取节点用 `(await acm.path()).nodes`，取轮次用 `(await acm.path({view:"turns"})).turns`。
 - `acm.search(pattern, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索正文与 `toolCall` 代码/参数；原文读取（含 `toolCall` 代码/参数，默认不附图，指定 `images: true` 或 `images: [1,3]` 附图，`toolResult` 附 `callRef`，元数据节点返 `nonContent`/`adjacent`；1-based 行 `offset`、0-based `charOffset`）
-- `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref, images? }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---

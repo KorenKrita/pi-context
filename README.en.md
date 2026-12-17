@@ -79,7 +79,7 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
 | `acm_path` | `acm.path(opts?)` | Walk causal `parentId` ancestry (1-based `offset`, negative counts from tail e.g. `-20`; default `view: "nodes"` returns `nodes`, `view: "turns"` returns `turns`, with `effects`, `@pN` pages, and `nextOffset`). |
 | `acm_read` | `acm.read(ref, opts?)` | Read verbatim text (including `toolCall` code/args) from any `L<n>`; `imageInfo` lists ordinal, MIME type and bytes, `imageCount` counts attached images. No attachments by default; `images: true` attaches all, `images: [1,3]` attaches the first and third in source order (full text by default up to 512k chars, `maxChars: 0` unlimited; includes `callRef` on `toolResult` and `nonContent`/`adjacent` previews on metadata entries; optional 1-based `offset`/`limit`/`lineNumbers` and 0-based `charOffset`/`maxChars`). |
 | `acm_search` | `acm.search(pattern, opts?)` | Search active and archived branches including `toolCall` code/args (default: literal, case-insensitive; supports `scope`, `regex`/`literal`, `ignoreCase`/`caseSensitive`, `role`, `limit`), returning `{ pattern, scope, count, truncated, matches }`. |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` | Mid-cell barrier graft preferring `"before_current_turn"` or a safe `"L<n>"` anchor (preserves prefix KV cache), or `"root"` on unrelated topic pivots (pass `{ forceRoot: true }` to override the same-thread preflight guard); requires departed-branch `headline` and a string or ordered `[{ ref }, { range: [start, end] }, { text, refs? }]` payload; clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` | Mid-cell barrier graft preferring `"before_current_turn"` or a safe `"L<n>"` anchor (preserves prefix KV cache), or `"root"` on unrelated topic pivots (pass `{ forceRoot: true }` to override the same-thread preflight guard); requires departed-branch `headline` and a string or ordered `[{ ref, images? }, { range: [start, end] }, { text, refs? }]` payload; clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
 
 ### Examples
 
@@ -96,6 +96,8 @@ return slice;
 ```
 
 **Carry a conversation without the logs**: use `{ range: ["L28", "leaf"], view: "dialogue" }`. This keeps user and assistant text, labeled incoming messages and previous ACM syntheses, recursively filtering older grafts. Images become placeholders at their source coordinates. Ordinary tool results, calls, and recognized automated prompts stay on the tree. Add `{ ref: "L42" }` separately for an essential result or image. The 256-node limit applies after filtering; omitting `view` preserves full range behavior.
+
+**Select images**: `{ ref: "L42" }` still carries all images. `{ ref: "L42", images: [2] }` keeps only the second image of the source message, leaving numbered placeholders for the rest. `images: false` omits images even in nested grafts, retaining text and tool results. Select ordinals on the original message.
 
 To include outgoing correspondence, set `PI_ACM_DIALOGUE_TOOLS` to comma-separated exact nested tool names (empty by default). Include the **result** node. Only recorded `ok` calls expose `message` and optional `threadId` from their arguments. Tool completion does not prove delivery. Oversize arguments leave an omission marker; calls absent from the record cannot be reconstructed. Keep the same allowlist when reopening a session.
 
@@ -143,7 +145,7 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 - `acm.tree()` -> `{ branches: [{ tip, forkFrom, tokens, status?, hasOpenAsk? }] }`
 - `acm.path({ from?, view?: "nodes" | "turns", offset? })` (1-based; negative=tail): `(await acm.path()).nodes` or `(await acm.path({view:"turns"})).turns`
 - `acm.search(pattern, opts?)` & `acm.read("L<n>", opts?)` incl. toolCall code/args; read returns imageInfo, no images unless requested via `images: true` or `images: [1,3]` (`callRef?`, `nonContent?`, `adjacent?`)
-- `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` — barrier: string or `[{ ref }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` — barrier: string or `[{ ref, images? }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---

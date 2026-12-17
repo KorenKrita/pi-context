@@ -50,6 +50,7 @@ import {
   buildReadPayload,
   buildSearchPayload,
   buildTreePayload,
+  ImageSelectionSchema,
   PathOutputSchema,
   PathParams,
   ReadOutputSchema,
@@ -270,6 +271,7 @@ interface SessionMetricState {
 const GraftBlockSchema = Type.Union([
   Type.Object(
     {
+      images: Type.Optional(ImageSelectionSchema),
       ref: Type.String({
         minLength: 2,
         description:
