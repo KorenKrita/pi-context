@@ -1234,7 +1234,7 @@ interface InternalArchiveCandidate extends ArchiveCandidate {
   mediumRefs?: string[];
   richRefs?: string[];
   richConclusion?: string;
-  /** Extra matched dialogue only when the rich/medium tier fits; standard preserves branch coverage. */
+  matchScore?: number;
   richExcerpt?: string;
   richErrors?: string[];
 }
@@ -1431,6 +1431,7 @@ function buildArchiveCandidatesInternal(
     let lastDialogue: SessionEntry | undefined;
     for (const entry of contentExcl) {
       if (entryRole(entry) === "user") {
+        if (contextualRecall && (extensionUserIds?.has(entry.id) || isSyntheticUserPrompt(extractNodeText(entry)))) continue;
         const raw = extractNodeText(entry, branchIndex.replacements);
         const text = contextualRecall ? withoutPulse(raw) : raw;
         if (cleanText(text).trim()) {
@@ -1467,6 +1468,7 @@ function buildArchiveCandidatesInternal(
           if (inheritedIds.has(uid) || branchIndex.hiddenIds.has(uid)) continue;
           const target = branchIndex.byId.get(uid);
           if (!target) continue;
+          if (contextualRecall && (extensionUserIds?.has(uid) || isSyntheticUserPrompt(extractNodeText(target)))) continue;
           const rawText = extractNodeText(target, branchIndex.replacements);
           if (cleanText(rawText).replace(/\s+/g, " ").trim().length === 0) continue;
           const line = branchIndex.lineById.get(uid) ?? -1;
@@ -1521,6 +1523,7 @@ function buildArchiveCandidatesInternal(
 
     // The last exchange may be unrelated to the current question. Only use visible
     // dialogue from this branch; never promote a keyword hit in a tool log to L1.
+    let matchScore = 0;
     let mediumExcerpt = richExcerpt;
     let richRefs: string[] | undefined, mediumRefs: string[] | undefined;
     // Pair only a direct exchange, never adjacent JSONL lines from unrelated branches.
@@ -1559,10 +1562,10 @@ function buildArchiveCandidatesInternal(
       const supplemental = (ask?: string, answer?: string) => {
         const hit = hits.find(h => !ask?.includes(h.text) && !answer?.includes(h.text));
         if (!hit) return {};
-        return { excerpt: `[${hit.role}] ${hit.text}`, refs: dialogueRefs(hit.entry) };
+        return { excerpt: `[${hit.role}] ${hit.text}`, refs: dialogueRefs(hit.entry), score: hit.score };
       };
       ({ excerpt: richExcerpt, refs: richRefs } = supplemental(richUserAsk, richConclusion));
-      ({ excerpt: mediumExcerpt, refs: mediumRefs } = supplemental(mediumUserAsk, richConclusion && clipTail(richConclusion, L1_TIER_MEDIUM.branchConclusionMax)));
+      ({ excerpt: mediumExcerpt, refs: mediumRefs, score: matchScore = 0 } = supplemental(mediumUserAsk, richConclusion && clipTail(richConclusion, L1_TIER_MEDIUM.branchConclusionMax)));
     }
 
     // If the entire exclusive tail was redacted (no headline, userAsk, conclusion, paths, or excerpt), omit candidate.
@@ -1597,6 +1600,7 @@ function buildArchiveCandidatesInternal(
       ...(meta?.hasOpenAsk ? { hasOpenAsk: true } : {}),
       ...(richUserAsk ? { richUserAsk } : {}),
       ...(mediumUserAsk ? { mediumUserAsk } : {}),
+      ...(matchScore ? { matchScore } : {}),
       ...(mediumExcerpt ? { mediumExcerpt } : {}),
       ...(lastRefs ? { lastRefs } : {}),
       ...(mediumRefs ? { mediumRefs } : {}),
@@ -2005,18 +2009,19 @@ function fitCandidatesToBudget(
     }
   }
 
-  // Standard cards have no supplemental dialogue. Keep the single-pass route to preserve coverage.
-  // Fallback: allocate budget newest-first at standard detail by evaluating the exact outbound wire
-  // state (with path_base derived from actually retained paths) and exact choice questions.
-  const newestFirst = candidates.slice().sort((a, b) => b.tipLine - a.tipLine);
+  // Preserve matching passages before spending the remaining budget on paths and logs.
+  const ordered = candidates.map(c => contextualRecall && c.matchScore && c.mediumExcerpt ? {
+    ...c, excerpt: c.mediumExcerpt, touchedPaths: [], errors: [],
+  } : c).sort((a, b) =>
+    (contextualRecall ? (b.matchScore ?? 0) - (a.matchScore ?? 0) : 0) || b.tipLine - a.tipLine);
   let selected: Array<{ cand: InternalArchiveCandidate; compact: boolean }> = [];
   let best: { state: JsonObject; questions: Record<string, ClassifierQuestion>; kept: ArchiveCandidate[] } | null = null;
   let bestChars = 0;
   let bestTokens = 0;
 
-  for (const cand of newestFirst) {
+  for (const cand of ordered) {
     const fullSelected = [...selected, { cand, compact: false }];
-    const fullTrial = renderWirePayload(rawUserAsk, standardActiveData, fullSelected, L1_TIER_STANDARD);
+    const fullTrial = renderWirePayload(rawUserAsk, standardActiveData, fullSelected, L1_TIER_STANDARD, contextualRecall);
     const fullM = measure(fullTrial);
     if (fullM.fits) {
       selected.push({ cand, compact: false });
@@ -2027,7 +2032,7 @@ function fitCandidatesToBudget(
     }
 
     const compactSelected = [...selected, { cand, compact: true }];
-    const compactTrial = renderWirePayload(rawUserAsk, standardActiveData, compactSelected, L1_TIER_STANDARD);
+    const compactTrial = renderWirePayload(rawUserAsk, standardActiveData, compactSelected, L1_TIER_STANDARD, contextualRecall);
     const compactM = measure(compactTrial);
     if (compactM.fits) {
       selected.push({ cand, compact: true });
@@ -2039,7 +2044,7 @@ function fitCandidatesToBudget(
     break;
   }
 
-  const finalPayload = best ?? renderWirePayload(rawUserAsk, standardActiveData, [], L1_TIER_STANDARD);
+  const finalPayload = best ?? renderWirePayload(rawUserAsk, standardActiveData, [], L1_TIER_STANDARD, contextualRecall);
   if (!best) {
     const m = measure(finalPayload);
     bestChars = m.chars;
@@ -2333,7 +2338,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
         const card = (state.archived_branches as JsonObject)[candidate.semanticKey] as JsonObject;
         const refs = card.excerpt
           ? (tier === L1_TIER_RICH ? candidate.richRefs : candidate.mediumRefs)
-          : candidate.lastRefs;
+          : card.conclusion || card.user_ask ? candidate.lastRefs : undefined;
         if (refs) hint.refs = refs;
       }
     }

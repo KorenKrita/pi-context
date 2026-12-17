@@ -8616,6 +8616,37 @@ ${shortClosing}`;
     expect(cards).not.toContain("小栩");
   });
 
+  test("Contextual recall: retain relevant dialogue and abstention under pressure instead of task receipts", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const sm = createFakeSession("dense-recall");
+    const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+    const root = user("Start");
+    user("青禾的缩略图改为并发 6 个");
+    user("读一下日志");
+    user("Delegated task node:delegated-task:command%3Acallback [completed]: internal receipt");
+    for (let i = 0; i < 45; i++) {
+      sm.leafId = root.id;
+      user(`${i} ${"背景资料".repeat(220)}`);
+      sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "无关结论".repeat(280) }] } } as any);
+    }
+    sm.leafId = root.id;
+    let packet: any;
+    const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any) => {
+      packet = req;
+      const key = Object.keys(req.state.archived_branches).find(k => req.state.archived_branches[k].excerpt?.includes("并发 6 个")) ?? "current_only";
+      return { stopReason: "stop", answers: { recalls_archived: { type: "bool", probability: 1 },
+        which_archived_branch: { type: "choice", choice: key, probabilities: { [key]: 1 } } } };
+    } } } as any;
+    const result = await evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+      activeLeafId: sm.leafId, sessionId: sm.getSessionId(), config: DEFAULT_ARCHIVE_HINTS_CONFIG,
+      contextualRecall: true, userPrompt: "青禾的缩略图现在可以并发几个？" });
+    expect(result.hints[0]?.refs).toEqual(["L3"]);
+    expect(JSON.stringify(packet)).not.toContain("internal receipt");
+    expect(packet.questions.which_archived_branch.criteria.current_only).toBeDefined();
+    expect(result.diagnostics.estJevTokens).toBeLessThanOrEqual(27_000);
+    expect(result.diagnostics.wireStateChars).toBeLessThanOrEqual(72_000);
+  });
+
   test("Contextual recall: use the last visible turn, allow abstention and check ambiguous evidence", async () => {
     const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
     const sm = createFakeSession("contextual-recall");
