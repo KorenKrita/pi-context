@@ -2032,6 +2032,25 @@ describe("pi-context (ACM time-tree primitives)", () => {
     });
     const peer = message("user", '[T3 Code: the agent in T3 thread "peer" sent this message, not the user.]\n\nreply');
     message("user", "Delegated task node:delegated-task:xyz [completed]:\nnoise");
+    const path = createHarness().tools.get("acm_path")!;
+    const browse = async (options = {}) => (await path.execute("browse", { view: "dialogue", ...options }, undefined, undefined, { sessionManager: sm })).structuredContent;
+    const previous = process.env.PI_ACM_DIALOGUE_TOOLS;
+    try {
+      process.env.PI_ACM_DIALOGUE_TOOLS = "deliver";
+      const page = await browse({ limit: 2 });
+      expect(page.view).toBe("dialogue");
+      expect(page.nodes[0]).toMatchObject({ ref: "L2", images: 2 });
+      expect(page.nodes[0].preview).toContain("image 2/2");
+      expect(page.nodes[1].preview).toBe("checking");
+      const tail = await browse({ offset: page.nextOffset, includeText: true });
+      expect(tail.nodes.map((n: any) => n.role)).toEqual(["outgoing", "incoming agent (not user)"]);
+      expect(tail.nodes[0].text).toContain("actual letter");
+      expect(JSON.stringify(tail)).not.toMatch(/failed draft|unrelated|noise|loglog/);
+      expect((await browse({ offset: -1 })).nodes[0].ref).toBe("L5");
+    } finally {
+      if (previous === undefined) delete process.env.PI_ACM_DIALOGUE_TOOLS;
+      else process.env.PI_ACM_DIALOGUE_TOOLS = previous;
+    }
     const full = prepareGraft(index(), sm.getBranch(), "root", "old", [{ range: ["L2", "leaf"] }]);
     if (!full.ok) throw Error(full.message);
     sm.branchWithSummary(null, "old", { kind: "acm_graft", blocks: [...full.prepared.blocks, { kind: "synthesis", text: "old decision" }] });

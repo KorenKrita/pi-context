@@ -1048,8 +1048,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_path",
       label: "ACM Path",
       description:
-        'Walk causal ancestry by node (default) or turn ({ view: "turns" }), with 1-based or negative tail offset (e.g. -20) -> { view, nodes | turns, nextOffset? }. Includes L<n> refs, tokens, effects, @pN pages, and grafts.',
-      promptSnippet: 'Walk ancestry (1-based offset, negative from tail) -> { view: "nodes", nodes } | { view: "turns", turns }',
+        'Walk causal ancestry by node (default), conversation ({ view: "dialogue" }) or turn ({ view: "turns" }), with 1-based or negative tail offset (e.g. -20) -> { view, nodes | turns, nextOffset? }. Includes L<n> refs, tokens, effects, @pN pages, and grafts.',
+      promptSnippet: 'Walk ancestry (1-based offset, negative from tail) -> { view: "nodes" | "dialogue", nodes } | { view: "turns", turns }',
       parameters: PathParams,
       outputSchema: PathOutputSchema,
       prepareArguments(args: unknown) {

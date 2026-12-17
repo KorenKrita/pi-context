@@ -3,6 +3,8 @@ import { Type, type Static } from "typebox";
 import {
   cleanText,
   createBranchIndexView,
+  dialogueText,
+  estimateTextTokens,
   entryRole,
   estimateEntryTokens,
   extractNodeEffects,
@@ -40,8 +42,8 @@ export const TreeParams = Type.Object({});
 export const PathParams = Type.Object({
   from: Type.Optional(Type.String({ description: 'Optional tip coordinate "L<n>" (defaults to active leaf).' })),
   view: Type.Optional(
-    Type.Union([Type.Literal("nodes"), Type.Literal("turns")], {
-      description: 'View granularity: "nodes" (default per-entry walk) or "turns" (compact per-user-turn summary).',
+    Type.Union([Type.Literal("nodes"), Type.Literal("turns"), Type.Literal("dialogue")], {
+      description: 'View granularity: "nodes" (default per-entry walk) "turns" (per-user-turn summary), or "dialogue" (conversation and configured correspondence only).',
     }),
   ),
   role: Type.Optional(
@@ -53,7 +55,7 @@ export const PathParams = Type.Object({
         Type.Literal("toolResult"),
         Type.Literal("summary"),
       ],
-      { description: 'Role filter for view="nodes" ("all", "user", "assistant", "toolResult", "summary").' },
+      { description: 'Role filter for nodes or dialogue ("all", "user", "assistant", "toolResult", "summary").' },
     ),
   ),
   offset: Type.Optional(Type.Integer({ description: "1-based node or turn offset (default 1); negative offset counts from tail (e.g. -20 for last 20)." })),
@@ -130,7 +132,7 @@ export const TreeOutputSchema = Type.Object({
 
 export const PathOutputSchema = Type.Union([
   Type.Object({
-    view: Type.Literal("nodes"),
+    view: Type.Union([Type.Literal("nodes"), Type.Literal("dialogue")]),
     leaf: Type.Union([Type.String(), Type.Null()]),
     total: Type.Integer(),
     offset: Type.Integer(),
@@ -431,6 +433,18 @@ export function buildPathPayload(
     if (pathIndex.hiddenIds.has(entry.id)) continue;
     if (!isContentBearingEntry(entry)) continue;
 
+    if (params.view === "dialogue") {
+      const item = dialogueText(entry, pathIndex);
+      if (!item || (roleFilter !== "all" && item.role !== roleFilter)) continue;
+      const text = cleanText(item.text);
+      const images = extractNodeImages(entry, pathIndex.replacements).length;
+      allItems.push({
+        ref: formatLine(pathIndex.lineById.get(entry.id)!), role: item.role, tokens: estimateTextTokens(text),
+        ...(includeText ? { text } : { preview: previewText(text, 180) }),
+        ...(images ? { images } : {}),
+      });
+      continue;
+    }
     const role = entryRole(entry);
     if (roleFilter !== "all") {
       if (roleFilter === "summary") {
@@ -511,7 +525,7 @@ export function buildPathPayload(
   const truncated = startIdx + nodes.length < allItems.length;
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
   return {
-    view: "nodes" as const,
+    view: params.view ?? "nodes",
     leaf: leafLine ? formatLine(leafLine) : null,
     total: allItems.length,
     offset,
