@@ -1672,8 +1672,8 @@ function buildBoolQuestions(): Record<string, ClassifierQuestion> {
       instructions:
         "Does `current_user_ask` ask to retrieve earlier findings or review/summarize earlier session history stored in `archived_branches` that is absent from `active_branch`?",
       criteria: {
-        true: "User asks about concrete earlier findings, discussions, or file analysis, or asks to review/summarize the session's earlier timeline or history recorded in `archived_branches` that is NOT already stated in `active_branch`",
-        false: "`active_branch` already states the answer, or user is asking a general/fresh question without needing details from `archived_branches`",
+        true: "User asks about concrete earlier findings, discussions, or file analysis, or asks to review/summarize the session's earlier timeline or history recorded in `archived_branches` that is NOT already stated in `active_branch`; an explicit change from the old value in `active_branch` to a new answer for the requested detail counts as missing information.",
+        false: "`active_branch` already gives the applicable answer, the archive changes only a different detail, or the question is general or fresh.",
       },
     },
     repeats_dead_end: {
@@ -2129,15 +2129,15 @@ const RECALL_CHECK: Record<string, ClassifierQuestion> = {
     instructions: "Is the archived evidence about exactly the same subject AND the requested detail in this conversation?",
     criteria: {
       true: "Same entity, activity, version and requested attribute, or clearly the relevant earlier step in the same exchange.",
-      false: "Different subject, attribute, time frame or usage, related words only, or no concrete evidence of a match.",
+      false: "Different subject, attribute, time frame or usage. Changing a related item does not change the requested item. Shared names alone are insufficient.",
     },
   },
   needed: {
     type: "bool",
-    instructions: "Is the older information needed here given the active context?",
+    instructions: "Does `evidence` add information needed to answer `question` beyond what `active` already says?",
     criteria: {
-      true: "It supplies a specific missing fact, earlier decision, or concrete shared reference.",
-      false: "The active context suffices, corrects the premise, asks a new question, or rules out this evidence.",
+      true: "A missing fact, decision or shared reference. An explicit change from the old answer in `active` to a new value for the requested detail is needed.",
+      false: "`active` already gives the applicable answer or supersedes the evidence, the change concerns a different detail, or the question is unrelated.",
     },
   },
 };
