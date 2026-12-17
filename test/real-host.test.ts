@@ -786,6 +786,77 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+  for (const mode of ["queued", "edited", "carried", "direct", "implicit"]) {
+    test(`Contextual recall: archived evidence after navigation (${mode})`, async () => {
+      const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
+      process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
+      const queue: ScriptedReply[] = [];
+      const fact = "FalconSpool limit is 17 kg.";
+      const host = await createRealPiHost({
+        queue, archiveHints: { enabled: true, shadow: { enabled: false } }, ambientJev: { enabled: false },
+        extraFactories: mode === "queued" ? [pi => {
+          pi.on("tool_execution_start", e => {
+            if (e.toolName === "acm_tree") pi.sendUserMessage(fact, { deliverAs: "followUp" });
+          });
+        }] : [],
+        onSystemOne(body) {
+          const cards = (body.state as any).archived_branches;
+          const key = Object.keys(cards).find(k => JSON.stringify(cards[k]).includes(" kg")) ?? "current_only";
+          return Object.fromEntries(Object.keys(body.questions ?? {}).map(k => [k, k === "which_archived_branch"
+            ? { type: "choice", choice: key, confidence: 1, probabilities: { [key]: 1 } }
+            : { type: "noul", noul: k === "recalls_archived" ? 1 : 0 }]));
+        },
+      });
+      const say = async (ask: string, text = "Okay.") => { queue.push({ text }); await host.session.prompt(ask); };
+      const nav = (id: string) => host.session.navigateTree(id, { summarize: false });
+      const line = (id: string) => `L${host.sm.getEntries().findIndex(e => e.id === id) + 2}`;
+      try {
+        await say("Start");
+        const fork = host.sm.getLeafId()!;
+        if (mode === "queued") {
+          queue.push({ tool: "acm_tree", args: {} }, { text: "Tree." }, { text: "Noted." });
+          await host.session.prompt("Check structure.");
+          expect(host.sm.getEntries().some(e => e.type === "message" && e.message.role === "user" && JSON.stringify(e.message.content).includes(fact))).toBe(true);
+        } else if (mode === "implicit") await say("Log FalconSpool limit.", "Approved 62 kg. " + "Inspection passed. ".repeat(42));
+        else await say("Record approval.", fact);
+        const source = host.sm.getLeafId()!;
+        if (mode === "direct" || mode === "implicit") {
+          for (let i = 0; i < (mode === "direct" ? 58 : 18); i++) {
+            await nav(fork);
+            await say(mode === "direct" ? "库存".repeat(220) + i : `Stock ${i}`, "收货正常。".repeat(174));
+          }
+          await nav(fork);
+        } else {
+          await say("Check parking");
+          await nav(source);
+          await say("Check lamps");
+          if (mode === "edited") host.sm.appendContextEdit(source, { content: [{ type: "text", text: "FalconSpool limit is 21 kg." }] });
+          if (mode === "carried") {
+            queue.push({ tool: "acm_graft", args: { to: line(fork), headline: "Notes", payload: [{ ref: line(source) }] } }, { text: "Ready." });
+            await host.session.prompt("Bring the fact.");
+          } else await nav(fork);
+        }
+        await say("FalconSpool limit?");
+        const state = host.llm.systemOneRequests.at(-1)!.state as any;
+        const cards = JSON.stringify(state.archived_branches);
+        const prompt = JSON.stringify(host.llm.requests.at(-1)?.messages);
+        if (mode === "implicit") expect(cards).toContain("Approved 62 kg");
+        if (mode === "direct") expect(cards).toContain(fact);
+        if (mode === "carried") expect(state.active_branch.carried_refs[line(source)]).toContain(fact);
+        if (mode === "carried" || mode === "queued") expect(cards).not.toContain(fact);
+        if (mode === "edited") {
+          expect(cards).toContain("21 kg");
+          expect(prompt).toContain("archived branches:");
+          expect(prompt).not.toContain(`(dialogue ${line(source)})`);
+        }
+      } finally {
+        if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+        else process.env.PI_ACM_CONTEXTUAL_RECALL = previous;
+        await host.dispose();
+      }
+    });
+  }
+
   for (const mode of ["unanswered", "cancelled", "pronoun", "standard"]) {
     test(`Contextual recall: factual dialogue coordinates for ${mode}`, async () => {
       const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
@@ -830,7 +901,7 @@ describe("pi-context real Pi host integration regressions", () => {
           const unsub = host.session.subscribe(ev => {
             if (ev.type === "message_update" && JSON.stringify(ev.message).includes("partial draft")) ready.resolve();
           });
-          queue.push({ text: "partial draft", holdOpen: true });
+          queue.push({ text: "partial draft: which label?", holdOpen: true });
           const pending = host.session.prompt("Packaging: label Z14");
           const timer = setTimeout(() => ready.reject(new Error("No partial reply")), 2500);
           try { await ready.promise; }
@@ -843,6 +914,7 @@ describe("pi-context real Pi host integration regressions", () => {
         await say("Continue.", "We need the packaging label.");
         await say(mode === "pronoun" ? "What was it?" : "Which label?", "Done.");
         const req = host.llm.systemOneRequests.at(-1)!;
+        if (mode === "cancelled") expect(JSON.stringify(req.state)).not.toContain("partial draft");
         if (mode === "standard") expect(JSON.stringify(req.questions)).toContain("current_only");
         const prompt = JSON.stringify(host.llm.requests.at(-1)?.messages);
         const expected = stopped ? `L${question}` : `L${question}, L${question + 1}`;

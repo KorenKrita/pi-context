@@ -18,6 +18,7 @@ import {
   parseLineRef,
   previewText,
   resolveDurableRefLine,
+  resolveEntryIndex,
   sliceEffectiveBranch,
   sliceText,
   type DurableRef,
@@ -1235,6 +1236,8 @@ interface InternalArchiveCandidate extends ArchiveCandidate {
   richRefs?: string[];
   richConclusion?: string;
   matchScore?: number;
+  richSharedRef?: string;
+  mediumSharedRef?: string;
   richExcerpt?: string;
   richErrors?: string[];
 }
@@ -1439,6 +1442,7 @@ function buildArchiveCandidatesInternal(
           lastDialogue = entry;
         }
       } else if (entryRole(entry) === "assistant") {
+        if (contextualRecall && cancelled(entry)) continue;
         const text = extractAssistantVisibleProse(entry, branchIndex.replacements);
         if (text) {
           replies.push({ entry, text });
@@ -1526,12 +1530,23 @@ function buildArchiveCandidatesInternal(
     let matchScore = 0;
     let mediumExcerpt = richExcerpt;
     let richRefs: string[] | undefined, mediumRefs: string[] | undefined;
+    let richSharedRef: string | undefined, mediumSharedRef: string | undefined;
     // Pair only a direct exchange, never adjacent JSONL lines from unrelated branches.
     const dialogueRefs = (entry?: SessionEntry) => {
       if (!contextualRecall || !entry || index.hiddenIds.has(entry.id) || cancelled(entry)) return undefined;
       const user = entryRole(entry) === "user" ? entry : asks.find(a => a.entry.id === entry.parentId)?.entry;
       const reply = entryRole(entry) === "assistant" ? entry : replies.find(a => a.entry.parentId === entry.id && !cancelled(a.entry))?.entry;
-      return [user, reply].flatMap(e => e && !index.hiddenIds.has(e.id) ? [formatLine(index.lineById.get(e.id)!)] : []);
+      const refs: string[] = [];
+      for (const e of [user, reply]) {
+        if (!e || index.hiddenIds.has(e.id)) continue;
+        // A bare coordinate cannot select an edit made below a fork.
+        if (index.globalEdits?.has(e.id)) {
+          const view = resolveEntryIndex(index, e, activeSet);
+          if (view.hiddenIds.has(e.id) || view.replacements.get(e.id) !== branchIndex.replacements.get(e.id)) return undefined;
+        }
+        refs.push(formatLine(index.lineById.get(e.id)!));
+      }
+      return refs;
     };
     const lastRefs = dialogueRefs(lastDialogue);
     if (queryTerms.length && (userAsk || conclusion)) {
@@ -1562,13 +1577,19 @@ function buildArchiveCandidatesInternal(
       const supplemental = (ask?: string, answer?: string) => {
         const hit = hits.find(h => !ask?.includes(h.text) && !answer?.includes(h.text));
         if (!hit) return {};
-        return { excerpt: `[${hit.role}] ${hit.text}`, refs: dialogueRefs(hit.entry), score: hit.score };
+        const sharedRef = exclusiveIds.has(hit.entry.id) ? undefined : formatLine(index.lineById.get(hit.entry.id)!);
+        return { excerpt: `[${hit.role}] ${hit.text}`, refs: dialogueRefs(hit.entry), score: hit.score, sharedRef };
       };
-      ({ excerpt: richExcerpt, refs: richRefs } = supplemental(richUserAsk, richConclusion));
+      ({ excerpt: richExcerpt, refs: richRefs, sharedRef: richSharedRef } = supplemental(richUserAsk, richConclusion));
       // The smaller tier can omit text still present in a medium-length answer.
-      ({ excerpt: mediumExcerpt, refs: mediumRefs, score: matchScore = 0 } = contextualRecall
+      ({ excerpt: mediumExcerpt, refs: mediumRefs, sharedRef: mediumSharedRef, score: matchScore = 0 } = contextualRecall
         ? supplemental(userAsk, conclusion)
         : supplemental(mediumUserAsk, richConclusion && clipTail(richConclusion, L1_TIER_MEDIUM.branchConclusionMax)));
+      if (contextualRecall) {
+        for (const text of [userAsk, conclusion]) {
+          if (text) matchScore = Math.max(matchScore, focusedPassage(text, queryTerms, L1_TIER_STANDARD.branchExcerptMax).score);
+        }
+      }
     }
 
     // If the entire exclusive tail was redacted (no headline, userAsk, conclusion, paths, or excerpt), omit candidate.
@@ -1604,6 +1625,8 @@ function buildArchiveCandidatesInternal(
       ...(richUserAsk ? { richUserAsk } : {}),
       ...(mediumUserAsk ? { mediumUserAsk } : {}),
       ...(matchScore ? { matchScore } : {}),
+      ...(richSharedRef ? { richSharedRef } : {}),
+      ...(mediumSharedRef ? { mediumSharedRef } : {}),
       ...(mediumExcerpt ? { mediumExcerpt } : {}),
       ...(lastRefs ? { lastRefs } : {}),
       ...(mediumRefs ? { mediumRefs } : {}),
@@ -1949,7 +1972,15 @@ function renderWirePayload(
   const archivedMap: JsonObject = {};
   const kept: ArchiveCandidate[] = [];
   for (const { cand, compact } of ordered) {
-    archivedMap[cand.semanticKey] = buildWireCard(cand, compact, formatPath, tier);
+    const card = buildWireCard(cand, compact, formatPath, tier);
+    // Compare only with the portion actually visible at this tier, not the full graft.
+    const shared = tier === L1_TIER_RICH ? cand.richSharedRef : cand.mediumSharedRef;
+    if (shared && typeof card.excerpt === "string") {
+      const carried = (activeSummary.carried_refs as JsonObject | undefined)?.[shared];
+      const passage = card.excerpt.slice(card.excerpt.indexOf("] ") + 2);
+      if (typeof carried === "string" && carried.includes(passage)) delete card.excerpt;
+    }
+    archivedMap[cand.semanticKey] = card;
     kept.push(cand);
   }
 
@@ -2007,7 +2038,7 @@ function fitCandidatesToBudget(
         const lean = allFull.map(({ cand }) => ({ compact: false, cand: {
           ...cand, touchedPaths: cand.touchedPaths.filter((p, i) => i < 3 || relevant(p)),
           ...(cand.richErrors ? { richErrors: cand.richErrors.filter((e, i) => !i || relevant(e)) } : {}),
-          ...(cand.richConclusion && !relevant(cand.richConclusion) ? { richConclusion: clipTail(cand.richConclusion, L1_TIER_STANDARD.branchConclusionMax) } : {}),
+          ...(cand.richConclusion && !relevant(cand.richConclusion) && !relevant(cand.richUserAsk ?? "") ? { richConclusion: clipTail(cand.richConclusion, L1_TIER_STANDARD.branchConclusionMax) } : {}),
         } }));
         const reduced = renderWirePayload(rawUserAsk, richActiveData, lean, tier, true);
         const cost = measure(reduced);
@@ -2037,8 +2068,8 @@ function fitCandidatesToBudget(
   }
 
   // Preserve matching passages before spending the remaining budget on paths and logs.
-  const ordered = candidates.map(c => contextualRecall && c.matchScore && c.mediumExcerpt ? {
-    ...c, excerpt: c.mediumExcerpt, touchedPaths: [], errors: [],
+  const ordered = candidates.map(c => contextualRecall && c.matchScore ? {
+    ...c, ...(c.mediumExcerpt ? { excerpt: c.mediumExcerpt } : {}), touchedPaths: [], errors: [],
   } : c).sort((a, b) =>
     (contextualRecall ? (b.matchScore ?? 0) - (a.matchScore ?? 0) : 0) || b.tipLine - a.tipLine);
   let selected: Array<{ cand: InternalArchiveCandidate; compact: boolean }> = [];

@@ -1886,12 +1886,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const preIndex = buildSessionIndex(preEntries, sm.getSessionId(), preBranch);
       const departedBranchMeta = ambientJev.getDepartedBranchMetaMap(smKey, sm.getSessionId(), persisted, preIndex);
       const contextualRecall = process.env.PI_ACM_CONTEXTUAL_RECALL === "1";
-      const extensionUserIds = new Set(ambientJev.extensionUserIds(smKey, sm.getSessionId()));
-      if (contextualRecall) {
-        for (const e of preBranch) {
-          if (e.type === "message" && queuedExtensionMessages.has(e.message)) extensionUserIds.add(e.id);
-        }
-      }
+      const extensionUserIds = contextualRecall ? dialogueExtensionIds(smKey, preIndex) : undefined;
       const { hints, diagnostics } = await evaluateArchiveHintsWithDiagnostics({
         allEntries: preEntries,
         activeBranch: preBranch,
