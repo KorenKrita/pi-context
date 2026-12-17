@@ -16,6 +16,7 @@ import {
   isContentBearingEntry,
   parseLineRef,
   previewText,
+  sliceText,
   resolveDurableRefLine,
   sliceEffectiveBranch,
   type SessionIndex,
@@ -215,7 +216,7 @@ const BRANCH_OPEN_ASK_THRESHOLD = 0.70;
 function clipText(raw: string, maxChars: number): string {
   const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxChars) return cleaned;
-  return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+  return `${sliceText(cleaned, 0, Math.max(1, maxChars - 1))}…`;
 }
 
 

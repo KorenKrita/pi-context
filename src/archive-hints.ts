@@ -19,6 +19,7 @@ import {
   previewText,
   resolveDurableRefLine,
   sliceEffectiveBranch,
+  sliceText,
   type DurableRef,
   type SessionIndex,
 } from "./coords.js";
@@ -457,9 +458,9 @@ function clipProse(raw: string, width: number): string {
   const tail = width - 3 - head;
   const first = spans.find(s => s.start < head && s.end > head);
   const last = spans.find(s => s.start < text.length - tail && s.end > text.length - tail);
-  const left = first ? text.slice(0, head - 1) + "]" : text.slice(0, head);
-  const right = !last ? text.slice(-tail) : last.end <= text.length - tail + QUOTE_PREFIX.length
-    ? text.slice(last.end) : QUOTE_PREFIX + text.slice(text.length - tail + QUOTE_PREFIX.length);
+  const left = first ? sliceText(text, 0, head - 1) + "]" : sliceText(text, 0, head);
+  const right = !last ? sliceText(text, -tail) : last.end <= text.length - tail + QUOTE_PREFIX.length
+    ? sliceText(text, last.end) : QUOTE_PREFIX + sliceText(text, text.length - tail + QUOTE_PREFIX.length);
   return `${left} … ${right}`;
 }
 
@@ -485,8 +486,8 @@ function focusedPassage(raw: string, terms: readonly string[], width: number, mi
   const stride = Math.floor(width / 3);
   let best = { score: 0, termCount: 0, text: "" };
   for (let offset = 0; offset < text.length; offset += stride) {
-    const part = text.slice(offset, offset + width);
-    const lower = part.toLowerCase();
+    // Score the original window: dropping half a pair first shifts the center bonus.
+    const lower = text.slice(offset, offset + width).toLowerCase();
     const middle = lower.slice(stride, 2 * stride);
     let score = 0;
     let termCount = 0;
@@ -496,7 +497,7 @@ function focusedPassage(raw: string, terms: readonly string[], width: number, mi
       termCount++;
       score += Math.min(8, term.length) + (middle.includes(term) ? 0.01 : 0);
     }
-    if (termCount >= minTerms && score > best.score) best = { score, termCount, text: part };
+    if (termCount >= minTerms && score > best.score) best = { score, termCount, text: sliceText(text, offset, offset + width) };
     if (offset + width >= text.length) break;
   }
   return best;
@@ -505,23 +506,23 @@ function focusedPassage(raw: string, terms: readonly string[], width: number, mi
 function clipText(raw: string, maxChars: number): string {
   const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxChars) return cleaned;
-  return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+  return `${sliceText(cleaned, 0, Math.max(1, maxChars - 1))}…`;
 }
 
 export function clipHeadTail(raw: string, headChars: number, tailChars: number): string {
   const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
   if (cleaned.length <= headChars + tailChars + 5) return cleaned;
-  return `${cleaned.slice(0, headChars)} … ${cleaned.slice(-tailChars)}`;
+  return `${sliceText(cleaned, 0, headChars)} … ${sliceText(cleaned, -tailChars)}`;
 }
 
 export function clipFlex(raw: string, maxChars: number): string {
   const cleaned = cleanText(raw).replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxChars) return cleaned;
-  if (maxChars <= 10) return `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+  if (maxChars <= 10) return `${sliceText(cleaned, 0, Math.max(1, maxChars - 1))}…`;
   const inner = maxChars - 3;
   const head = Math.floor(inner / 2);
   const tail = inner - head;
-  return `${cleaned.slice(0, head)} … ${cleaned.slice(-tail)}`;
+  return `${sliceText(cleaned, 0, head)} … ${sliceText(cleaned, -tail)}`;
 }
 
 function sliceTailClean(text: string, maxChars: number): string {
@@ -540,7 +541,7 @@ function sliceTailClean(text: string, maxChars: number): string {
       start = rawStart;
     }
   }
-  return `…${text.slice(start)}`;
+  return `…${sliceText(text, start)}`;
 }
 
 function clipTail(raw: string, maxChars: number): string {
@@ -648,14 +649,14 @@ function buildSlugFromLabel(label: string, maxChars = 36): string {
     if (!picked.includes(clean)) picked.push(clean);
     if (picked.length >= 4) break;
   }
-  return picked.join("_").slice(0, maxChars).replace(/_+$/, "");
+  return sliceText(picked.join("_"), 0, maxChars).replace(/_+$/, "");
 }
 
 function makeSemanticKey(tip: string, primaryLabel: string, disambiguator?: string): string {
   const baseSlug = buildSlugFromLabel(primaryLabel, disambiguator ? 20 : 36);
   const extraSlug = disambiguator ? buildSlugFromLabel(disambiguator, 20) : "";
   const parts = [baseSlug, extraSlug].filter((s, idx, arr) => Boolean(s) && arr.indexOf(s) === idx);
-  const slug = parts.join("_").slice(0, 40).replace(/_+$/, "");
+  const slug = sliceText(parts.join("_"), 0, 40).replace(/_+$/, "");
   return slug ? `${tip}_${slug}` : tip;
 }
 

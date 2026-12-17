@@ -8528,6 +8528,38 @@ ${shortClosing}`;
     expect(await run()).toHaveLength(1);
     expect(calls).toHaveLength(1);
   });
+  test("Contextual recall: preserve Unicode boundaries in excerpts and choice descriptions", async () => {
+    const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
+    const run = async (text: string, userPrompt: string) => {
+      const sm = createFakeSession("unicode");
+      const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+      const root = user("Start");
+      user(text);
+      user("下一件事");
+      sm.leafId = root.id;
+      user("继续");
+      let request: any;
+      const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any) => {
+        request = req;
+        return { stopReason: "stop", answers: {} };
+      } } } as any;
+      await evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+        sessionId: sm.getSessionId(), activeLeafId: sm.leafId, config: DEFAULT_ARCHIVE_HINTS_CONFIG,
+        userPrompt, contextualRecall: true });
+      return request;
+    };
+    // Cut the 388-unit window at a pair, then the 80-unit choice inside another pair.
+    const request = await run("甲".repeat(128) + "🐉" + "乙".repeat(71) + "🐉" + "丙".repeat(90) + "青禾缩略图 🐉" + "丁".repeat(300), "青禾缩略图呢？");
+    const wire = JSON.stringify(request);
+    expect(wire).toContain("青禾缩略图 🐉");
+    expect(request.questions.which_archived_branch.criteria["L4_下一件事"].endsWith("乙…")).toBe(true);
+    expect(wire).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/i);
+
+    // The only term starts exactly at the original center boundary.
+    const centered = await run("甲".repeat(128) + "🐉" + "乙".repeat(128) + "青禾" + "丙".repeat(170) + "上限为六 🧭" + "丁".repeat(220), "青禾呢？");
+    expect(centered.state.archived_branches["L4_下一件事"].excerpt).toContain("上限为六 🧭");
+  });
+
   test("Contextual recall: retain short topic terms from the prior turn even when the prompt fills the budget", async () => {
     const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
     const sm = createFakeSession("prior-topic");

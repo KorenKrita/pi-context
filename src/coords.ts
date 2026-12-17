@@ -45,9 +45,14 @@ export function cleanText(s: string): string {
   return stripControlChars(s.replace(/\r\n?/g, "\n"));
 }
 
+// Character budgets use UTF-16 units. Drop only a surrogate split at either edge.
+export function sliceText(text: string, start: number, end?: number): string {
+  return text.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "");
+}
+
 export function previewText(s: string, max = 180): string {
   const flat = cleanText(s).replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  return flat.length > max ? `${sliceText(flat, 0, max - 1)}…` : flat;
 }
 
 export function collectBranchEdits(branch: readonly SessionEntry[]): {
