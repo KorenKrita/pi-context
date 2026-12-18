@@ -2390,8 +2390,10 @@ export async function evaluateArchiveHintsWithDiagnostics(
       });
     }
     const { hints, boolProbs, gateScore, choiceTopK } = raced.selected;
-    if (input.contextualRecall && boolProbs.recalls_archived > Math.max(boolProbs.resumes_archived, boolProbs.repeats_dead_end)) {
+    if (boolProbs.recalls_archived > Math.max(boolProbs.resumes_archived, boolProbs.repeats_dead_end)) {
       for (const hint of hints) {
+        hint.factualRecall = true;
+        if (!input.contextualRecall) continue;
         const candidate = candidates.find(c => c.tip === hint.tip)!;
         const card = (state.archived_branches as JsonObject)[candidate.semanticKey] as JsonObject;
         const refs = card.excerpt

@@ -8583,6 +8583,53 @@ ${shortClosing}`;
     expect(extractArchiveQueryTerms("<assistant_citations>literal_markup</assistant_citations>")).toContain("literal_markup");
   });
 
+  test("Factual archive hints guard field values once, without changing evidence or other routes", async () => {
+    const prompt = "What storage unit should I enter for S's battery temperature alarm threshold?";
+    const reading = "S stores battery temperature readings in 0.1°C.";
+    const shared = " The alarm threshold explicitly uses the same storage unit.";
+    const run = async (source: string, recall: number, resume = 0, deadEnd = 0) => {
+      const sm = createFakeSession();
+      sm.append({ type: "message", message: { role: "user", content: source } } as any);
+      sm.branchWithSummary(null, "Field notes");
+      const h = createHarness({ ambientJev: { enabled: false } });
+      const bool = (probability: number) => ({ type: "bool", probability });
+      const ctx = { sessionManager: sm, model: { contextWindow: 128_000 }, modelRegistry: {
+        findOfType: () => ({}),
+        classify: async (_: unknown, req: any) => {
+          const key = Object.keys(req.state.archived_branches)[0]!;
+          return { stopReason: "stop", answers: {
+            recalls_archived: bool(recall), resumes_archived: bool(resume), repeats_dead_end: bool(deadEnd),
+            which_archived_branch: { type: "choice", choice: key, probabilities: { [key]: 1 } },
+          } };
+        },
+      } };
+      const start = await h.emit("before_agent_start", { messageType: "user", prompt, systemPrompt: "base", systemPromptOptions: { sections: {} } }, ctx);
+      expect(JSON.stringify(start ?? {})).not.toContain("even provisionally");
+      sm.append({ type: "message", message: { role: "user", content: prompt } } as any);
+      const messages = [{ role: "user", content: prompt }];
+      const out = await h.emit("context_with_system", { messages }, ctx);
+      const read = await h.tools.get("acm_read")!.execute("r", { ref: "L2" }, undefined, undefined, ctx);
+      expect(read.structuredContent.text).toBe(source);
+      expect(messages[0]!.content).toBe(prompt);
+      return out?.messages[0].content ?? prompt;
+    };
+    for (const source of [reading, reading + shared]) {
+      const view = await run(source, 0.99);
+      expect(view).toContain("archived branches:");
+      expect(view).toContain("match the exact source, field and scope");
+      expect(view).toContain("explicit shared rule");
+      expect(view.split("do not propose a value, even provisionally")).toHaveLength(2);
+    }
+    for (const view of [await run(reading, 0.1), await run(reading, 0.9, 0.9), await run(reading, 0.9, 1), await run(reading, 0.9, 0, 1)]) {
+      expect(view).not.toContain("even provisionally");
+    }
+    const sm = createFakeSession();
+    sm.append({ type: "message", message: { role: "user", content: prompt } } as any);
+    const hints = ["L3", "L5"].map(tip => ({ tip, label: "Fields", score: 0.9, factualRecall: true }));
+    const view = buildTurnViewport(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 128_000, undefined, hints);
+    expect(view?.split("even provisionally")).toHaveLength(2);
+  });
+
   test("Contextual recall: a change shared only by departed branches is searchable once, with its own coordinate", async () => {
     const { evaluateArchiveHintsWithDiagnostics, DEFAULT_ARCHIVE_HINTS_CONFIG } = await import("../src/archive-hints.js");
     const sm = createFakeSession("shared-change");
