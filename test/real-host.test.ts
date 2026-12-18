@@ -927,6 +927,48 @@ describe("pi-context real Pi host integration regressions", () => {
       }
     });
   }
+  for (const step of ["retry", "read"]) {
+    test(`factual guard survives ${step} without leaking into history or another prompt`, async () => {
+      const queue: ScriptedReply[] = [{ text: "Ready" }, { text: "Readings use 0.1°C." }];
+      let recall = true;
+      const host = await createRealPiHost({
+        queue, retry: true, archiveHints: { enabled: true },
+        onSystemOne(body) {
+          const cards = (body.state as any).archived_branches;
+          if (!cards) return {};
+          const key = Object.keys(cards)[0]!;
+          return {
+            recalls_archived: { type: "noul", noul: recall ? 0.99 : 0.01 },
+            resumes_archived: { type: "noul", noul: 0.01 },
+            repeats_dead_end: { type: "noul", noul: 0.01 },
+            which_archived_branch: { type: "choice", choice: key, confidence: 1, probabilities: { [key]: 1 } },
+          };
+        },
+      });
+      try {
+        await host.session.prompt("Start");
+        const fork = host.sm.getLeafId()!;
+        await host.session.prompt("Device S temperature storage");
+        const ref = `L${host.sm.getEntries().length + 1}`;
+        await host.session.navigateTree(fork, { summarize: false });
+        const mark = host.llm.requests.length;
+        queue.push(step === "retry" ? { text: "partial", streamError: true } : { tool: "acm_read", args: { ref } }, { text: "Unknown" });
+        await host.session.prompt("Does device S use the same unit for alarm thresholds?");
+        const sent = host.llm.requests.slice(mark).map(r => JSON.stringify(r.messages));
+        expect(sent.map(s => s.split("match the exact source").length - 1)).toEqual([1, 1]);
+        expect(sent[1]!.includes("archived branches:")).toBe(step === "retry");
+        if (step === "read") expect(sent[1]).toContain("Readings use 0.1°C.");
+        expect(JSON.stringify(host.sm.getEntries())).not.toContain("match the exact source");
+        recall = false;
+        queue.push({ text: "OK" });
+        await host.session.prompt("An unrelated greeting");
+        expect(JSON.stringify(host.llm.requests.at(-1)?.messages)).not.toContain("match the exact source");
+      } finally {
+        await host.dispose();
+      }
+    });
+  }
+
   test("A27: /tree retry anchored on host system patch delivers archive hints with or without new sections patch", async () => {
     let sectionBody = "Review rules v1.";
     const patchFactory: ExtensionFactory = (pi) => {

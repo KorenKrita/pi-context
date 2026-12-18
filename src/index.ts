@@ -81,6 +81,7 @@ import {
 } from "./archive-hints.js";
 import {
   buildTurnViewportWithDiagnostics,
+  FACTUAL_RECALL_REMINDER,
   computeEligibleSafeAnchors,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewportWithDiagnostics,
@@ -2150,9 +2151,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           : isHostToolSetUpdateSystemMessage(messages[lastNonCustomIdx])
             ? findTrailingMidTurnToolResultIndex(messages, lastNonCustomIdx - 1)
             : -1;
+      let factualContinuation = false;
       if (lastRole !== "user") {
         const pendingCached = archiveHintCache.get(sm as object);
-        if (pendingCached) {
+        if (midToolIdx >= 0 && pendingCached?.delivered && pendingCached.hints.some(h => h.factualRecall) &&
+            resolveTrailingUserAnchorMatch(branch, pendingCached.leafIdBeforeUser).matched) {
+          factualContinuation = true;
+        } else if (pendingCached) {
           archiveHintCache.delete(sm as object);
           if (!pendingCached.delivered && pendingCached.hints.length > 0) {
             emitMetric(
@@ -2534,7 +2539,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         },
       );
 
-      if (!midView) {
+      const toolView = factualContinuation
+        ? (midView?.text ?? "<acm_view>\n</acm_view>").replace("\n</acm_view>", `\n${FACTUAL_RECALL_REMINDER}\n</acm_view>`)
+        : midView?.text;
+      if (!toolView) {
         stagedMidViews.delete(sm as object);
         return returnBase();
       }
@@ -2542,11 +2550,11 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const targetTool = messages[midToolIdx] as { role: "toolResult"; content: unknown };
       const updatedTool =
         typeof targetTool.content === "string"
-          ? { ...targetTool, content: `${targetTool.content}\n\n${midView.text}`, [ACM_VIEW_INJECTED]: true }
+          ? { ...targetTool, content: `${targetTool.content}\n\n${toolView}`, [ACM_VIEW_INJECTED]: true }
           : Array.isArray(targetTool.content)
             ? {
                 ...targetTool,
-                content: [...targetTool.content, { type: "text" as const, text: `\n\n${midView.text}` }],
+                content: [...targetTool.content, { type: "text" as const, text: `\n\n${toolView}` }],
                 [ACM_VIEW_INJECTED]: true,
               }
             : targetTool;
@@ -2554,7 +2562,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         stagedMidViews.delete(sm as object);
         return returnBase();
       }
-      stagedMidViews.set(sm as object, { staged: midView.staged, leafId: sm.getLeafId() });
+      if (midView) stagedMidViews.set(sm as object, { staged: midView.staged, leafId: sm.getLeafId() });
       const projected = messages.slice();
       projected[midToolIdx] = updatedTool as unknown as AgentMessage;
       return { messages: projected as typeof event.messages };
@@ -2932,9 +2940,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         }
       }
 
-      // Archive hints only apply to the opening user-turn LLM call; clear after any turn completes
-      // so subsequent mid-turn tool loops or steering messages never emit stale delivery metrics.
-      archiveHintCache.delete(sm as object);
+      // Pi retries and tool continuations reuse the prompt without another before_agent_start.
+      if (aborted || graftCommitted || (event.outcome !== "error" && !event.toolResults.length)) {
+        archiveHintCache.delete(sm as object);
+      }
       state.turnTools = [];
       if (graftCommitted) return consumedBoundaryDrafts ? { entries: [] } : undefined;
       return undefined;

@@ -1287,6 +1287,8 @@ function collectBranchMetrics(
   };
 }
 
+export const FACTUAL_RECALL_REMINDER = "For factual recall, match the exact source, field and scope. Without direct evidence or an explicit shared rule, do not propose a value, even provisionally; state what to verify.";
+
 /**
  * Builds an ephemeral `<acm_view>` snapshot for new user-turn boundaries once prior
  * tool activity exists on the active branch. Never persisted to `.jsonl`; stays
@@ -1302,7 +1304,7 @@ function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[
       return `  ${h.tip}${forkPart} "${previewText(h.label, 72)}"${dialogue}`;
     }),
     ...(archiveHints.some(h => h.factualRecall)
-      ? ["For factual recall, match the exact source, field and scope. Without direct evidence or an explicit shared rule, do not propose a value, even provisionally; state what to verify."]
+      ? [FACTUAL_RECALL_REMINDER]
       : []),
   ];
 }
