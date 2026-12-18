@@ -28,6 +28,7 @@ import {
   type MidTurnBaseline,
 } from "../src/index.js";
 import { collectDepartedPageIds, projectAcmContextWithDiagnostics } from "../src/graft.js";
+import { buildPathPayload, buildSearchPayload } from "../src/queries.js";
 import { estimateJevRequestTokens, extractCommonPathBase, shortenHomePath } from "../src/archive-hints.js";
 import { resolveCurrentBoundaryId } from "../src/telemetry.js";
 
@@ -958,24 +959,24 @@ describe("pi-context (ACM time-tree primitives)", () => {
       preview: "Now inspect pi-frame scroll anchors.",
     });
 
-    // Pagination on turns view (1-based offset + nextOffset)
+    // Offset on turns view (1-based offset returns all remaining turns without artificial limit)
     const paged1 = await h.tools.get("acm_path")!.execute(
       "tp-turns-page-1",
-      { view: "turns", offset: 1, limit: 1 },
+      { view: "turns", offset: 1 },
       undefined,
       undefined,
       { sessionManager: sm },
     );
     expect(paged1.structuredContent.view).toBe("turns");
     expect(paged1.structuredContent.offset).toBe(1);
-    expect(paged1.structuredContent.turns).toHaveLength(1);
+    expect(paged1.structuredContent.turns).toHaveLength(2);
     expect(paged1.structuredContent.turns[0].turn).toBe(1);
-    expect(paged1.structuredContent.truncated).toBe(true);
-    expect(paged1.structuredContent.nextOffset).toBe(2);
+    expect(paged1.structuredContent.truncated).toBe(false);
+    expect(paged1.structuredContent.nextOffset).toBeUndefined();
 
     const paged = await h.tools.get("acm_path")!.execute(
       "tp-turns-page-2",
-      { view: "turns", offset: paged1.structuredContent.nextOffset, limit: 1 },
+      { view: "turns", offset: 2 },
       undefined,
       undefined,
       { sessionManager: sm },
@@ -2098,7 +2099,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       const sent = await browse({ role: "toolResult" });
       expect(sent.nodes.map((n: any) => n.role)).toEqual(["outgoing"]);
       expect((await browse({ role: "user" })).nodes.map((n: any) => n.ref)).toEqual(["L2"]);
-      const tail = await browse({ offset: page.nextOffset, includeText: true });
+      const tail = await browse({ offset: 3, includeText: true });
       expect(tail.nodes.map((n: any) => n.role)).toEqual(["outgoing", "incoming agent (not user)"]);
       expect(tail.nodes[0].text).toContain("actual letter");
       expect(JSON.stringify(tail)).not.toMatch(/failed draft|unrelated|noise|loglog/);
@@ -5656,12 +5657,12 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const userNodes = pathAll.structuredContent.nodes.filter((n: any) => n.role === "user");
     expect(userNodes).toHaveLength(2);
 
-    const pathP1 = await h.tools.get("acm_path")!.execute("u-path-p1", { offset: 1, limit: 2 }, undefined, undefined, ctx);
-    expect(pathP1.structuredContent.nodes.map((n: any) => n.ref)).toEqual(["L2", "L3"]);
-    expect(pathP1.structuredContent.truncated).toBe(true);
-    expect(pathP1.structuredContent.nextOffset).toBe(3);
+    const pathP1 = await h.tools.get("acm_path")!.execute("u-path-p1", { offset: 1 }, undefined, undefined, ctx);
+    expect(pathP1.structuredContent.nodes.map((n: any) => n.ref)).toEqual(["L2", "L3", "L4", "L5"]);
+    expect(pathP1.structuredContent.truncated).toBe(false);
+    expect(pathP1.structuredContent.nextOffset).toBeUndefined();
 
-    const pathP2 = await h.tools.get("acm_path")!.execute("u-path-p2", { offset: pathP1.structuredContent.nextOffset, limit: 2 }, undefined, undefined, ctx);
+    const pathP2 = await h.tools.get("acm_path")!.execute("u-path-p2", { offset: 3 }, undefined, undefined, ctx);
     expect(pathP2.structuredContent.nodes.map((n: any) => n.ref)).toEqual(["L4", "L5"]);
     expect(pathP2.structuredContent.truncated).toBe(false);
     expect(pathP2.structuredContent.nextOffset).toBeUndefined();
@@ -5703,13 +5704,10 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(sCase.structuredContent.count).toBe(2);
     expect(sCase.structuredContent.truncated).toBe(false);
 
-    // Exact-limit match must NOT report truncated=true; limit-1 match MUST report truncated=true
-    const sExact = await h.tools.get("acm_search")!.execute("u-s3", { pattern: "FooBar()", caseSensitive: true, limit: 2 }, undefined, undefined, ctx);
-    expect(sExact.structuredContent.count).toBe(2);
-    expect(sExact.structuredContent.truncated).toBe(false);
-    const sTrunc = await h.tools.get("acm_search")!.execute("u-s4", { pattern: "FooBar()", caseSensitive: true, limit: 1 }, undefined, undefined, ctx);
-    expect(sTrunc.structuredContent.count).toBe(1);
-    expect(sTrunc.structuredContent.truncated).toBe(true);
+    // Full matches returned with no artificial limit cap
+    const sAll = await h.tools.get("acm_search")!.execute("u-s3", { pattern: "FooBar()", caseSensitive: true }, undefined, undefined, ctx);
+    expect(sAll.structuredContent.count).toBe(2);
+    expect(sAll.structuredContent.truncated).toBe(false);
 
     // Conflicting flags rejected
     const sConflict1 = await h.tools.get("acm_search")!.execute("u-s5", { pattern: "Foo", literal: true, regex: true }, undefined, undefined, ctx);
@@ -5725,27 +5723,21 @@ describe("pi-context (ACM time-tree primitives)", () => {
     const h = createHarness();
     const pathTool = h.tools.get("acm_path")!;
     const readTool = h.tools.get("acm_read")!;
-    const searchTool = h.tools.get("acm_search")!;
-
     // Non-integer floats & strings must throw before Ajv coerceTypes can truncate them
     for (const bad of [1.5, 0.5, "1.5", "1", NaN, Infinity, null, true]) {
       expect(() => pathTool.prepareArguments!({ offset: bad })).toThrow(/INVALID_INTEGER/);
-      expect(() => pathTool.prepareArguments!({ limit: bad })).toThrow(/INVALID_INTEGER/);
       expect(() => readTool.prepareArguments!({ ref: "L1", offset: bad })).toThrow(/INVALID_INTEGER/);
       expect(() => readTool.prepareArguments!({ ref: "L1", charOffset: bad })).toThrow(/INVALID_INTEGER/);
       expect(() => readTool.prepareArguments!({ ref: "L1", limit: bad })).toThrow(/INVALID_INTEGER/);
       expect(() => readTool.prepareArguments!({ ref: "L1", maxChars: bad })).toThrow(/INVALID_INTEGER/);
-      expect(() => searchTool.prepareArguments!({ pattern: "x", limit: bad })).toThrow(/INVALID_INTEGER/);
     }
 
     // Valid integers (including charOffset: 0 and maxChars: 0) and omitted fields pass untouched
-    const pArgs = { offset: 1, limit: 20 };
+    const pArgs = { offset: 1 };
     expect(pathTool.prepareArguments!(pArgs)).toBe(pArgs);
     expect(pathTool.prepareArguments!({})).toEqual({});
     const rArgs = { ref: "L1", offset: 1, charOffset: 0, maxChars: 0, limit: 50 };
     expect(readTool.prepareArguments!(rArgs)).toBe(rArgs);
-    const sArgs = { pattern: "foo", limit: 10 };
-    expect(searchTool.prepareArguments!(sArgs)).toBe(sArgs);
 
     // Every registered ACM tool's first sentence fits well within the 240-char budget
     // Match pi-codemode compactFirstSentence boundary (do not stop at `?` before closing `}`/`]`/`)`).
@@ -5776,14 +5768,22 @@ describe("pi-context (ACM time-tree primitives)", () => {
         arguments: { pattern: "bronze", query: "silver" },
       }),
     ).toThrow(/query|additional/i);
+    expect(() =>
+      validateToolArguments(searchTool as any, {
+        type: "toolCall",
+        id: "tc-inc1-limit",
+        name: "acm_search",
+        arguments: { pattern: "bronze", limit: 10 },
+      }),
+    ).toThrow(/limit|additional/i);
     expect(
       validateToolArguments(searchTool as any, {
         type: "toolCall",
         id: "tc-inc1-ok",
         name: "acm_search",
-        arguments: { pattern: "bronze", limit: 10 },
+        arguments: { pattern: "bronze", scope: "all" },
       }),
-    ).toEqual({ pattern: "bronze", limit: 10 });
+    ).toEqual({ pattern: "bronze", scope: "all" });
   });
 
   test("46. Jev billing optimization: CJK+CamelCase token budget caps state+questions <= 27k, flattens paths/errors, strips shared path_base, and omits redundant files from choice criteria", async () => {
@@ -6969,17 +6969,17 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(tailNodes.nextOffset).toBeUndefined();
     expect(tailNodes.nodes.map((n) => n.ref)).toEqual(refs.slice(-4));
 
-    // Negative offset with smaller limit paginates forward cleanly
-    const tailPaged = (await call("acm_path", { view: "nodes", offset: -5, limit: 2 })).structuredContent as {
+    // Negative offset returns all nodes from that tail offset without artificial limit
+    const tailPaged = (await call("acm_path", { view: "nodes", offset: -5 })).structuredContent as {
       offset: number;
       truncated: boolean;
       nextOffset?: number;
       nodes: Array<{ ref: string }>;
     };
     expect(tailPaged.offset).toBe(8);
-    expect(tailPaged.truncated).toBe(true);
-    expect(tailPaged.nextOffset).toBe(10);
-    expect(tailPaged.nodes.map((n) => n.ref)).toEqual(refs.slice(7, 9));
+    expect(tailPaged.truncated).toBe(false);
+    expect(tailPaged.nextOffset).toBeUndefined();
+    expect(tailPaged.nodes.map((n) => n.ref)).toEqual(refs.slice(7));
 
     // Negative offset larger than total clamps to 1
     const tailClamp = (await call("acm_path", { view: "turns", offset: -99 })).structuredContent as {
@@ -9197,5 +9197,55 @@ ${shortClosing}`;
     expect(extractArchiveQueryTerms("这个问题继续一下")).toEqual([]);
     expect(extractArchiveQueryTerms("我们的问题继续一下呢")).toEqual([]);
     expect(extractArchiveQueryTerms("吕芳一下")).toEqual(["吕芳一下"]);
+  });
+
+  test("uncapped acm_path and acm_search return full results without limit, obey physical byte wall, and bound fallback text only", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-uncapped");
+    for (let i = 1; i <= 140; i++) {
+      sm.append({ type: "message", message: { role: "user", content: `needle-item-${i} ${"x".repeat(420)}`, timestamp: 1000 + i } } as any);
+    }
+    const ctx = { sessionManager: sm };
+
+    const pathRes = await h.tools.get("acm_path")!.execute("u-uncapped-path", {}, undefined, undefined, ctx);
+    expect(pathRes.structuredContent.nodes).toHaveLength(140);
+    expect(pathRes.structuredContent.truncated).toBe(false);
+    expect(pathRes.structuredContent.nextOffset).toBeUndefined();
+
+    const turnsRes = await h.tools.get("acm_path")!.execute("u-uncapped-turns", { view: "turns" }, undefined, undefined, ctx);
+    expect(turnsRes.structuredContent.turns).toHaveLength(140);
+    expect(turnsRes.structuredContent.truncated).toBe(false);
+
+    const searchRes = await h.tools.get("acm_search")!.execute("u-uncapped-search", { pattern: "needle-item-" }, undefined, undefined, ctx);
+    expect(searchRes.structuredContent.count).toBe(140);
+    expect(searchRes.structuredContent.matches).toHaveLength(140);
+    expect(searchRes.structuredContent.truncated).toBe(false);
+
+    // Fallback text is bounded for direct/bare-Pi callers while structuredContent stays full
+    const fullTextPath = await h.tools.get("acm_path")!.execute("u-fulltext-path", { includeText: true }, undefined, undefined, ctx);
+    expect(fullTextPath.structuredContent.nodes).toHaveLength(140);
+    expect(fullTextPath.structuredContent.truncated).toBe(false);
+    expect(fullTextPath.content[0].text.length).toBeLessThanOrEqual(48_200);
+    expect(fullTextPath.content[0].text).toContain("truncated");
+
+    // Physical byte ceiling stops cleanly and provides nextOffset for path
+    const entries = sm.getEntries();
+    const branch = sm.getBranch();
+    const index = buildSessionIndex(entries, sm.getSessionId(), branch);
+    const walledPath = buildPathPayload(index, branch, {}, 1_200);
+    expect("error" in walledPath).toBe(false);
+    if (!("error" in walledPath) && walledPath.view === "nodes") {
+      expect(walledPath.truncated).toBe(true);
+      expect(walledPath.nodes.length).toBeGreaterThan(0);
+      expect(walledPath.nodes.length).toBeLessThan(140);
+      expect(walledPath.nextOffset).toBe(1 + walledPath.nodes.length);
+    }
+    const walledSearch = buildSearchPayload(index, branch, { pattern: "needle-item-" }, undefined, 1_200);
+    expect("error" in walledSearch).toBe(false);
+    if (!("error" in walledSearch)) {
+      expect(walledSearch.truncated).toBe(true);
+      expect(walledSearch.matches.length).toBeGreaterThan(0);
+      expect(walledSearch.matches.length).toBeLessThan(140);
+    }
   });
 });

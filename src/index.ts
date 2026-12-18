@@ -1105,7 +1105,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       parameters: PathParams,
       outputSchema: PathOutputSchema,
       prepareArguments(args: unknown) {
-        assertIntegerArgs("acm_path", args, ["offset", "limit"]);
+        assertIntegerArgs("acm_path", args, ["offset"]);
         return args as Static<typeof PathParams>;
       },
       async execute(toolCallId, params: Static<typeof PathParams>, _sig, _upd, ctx) {
@@ -1145,7 +1145,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               ...(params.from !== undefined ? { from: params.from } : {}),
               ...(params.role !== undefined ? { role: params.role } : {}),
               ...(params.offset !== undefined ? { offset: params.offset } : {}),
-              ...(params.limit !== undefined ? { limit: params.limit } : {}),
             },
             envOpts,
           );
@@ -1169,7 +1168,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             ...(params.from !== undefined ? { from: params.from } : {}),
             ...(params.role !== undefined ? { role: params.role } : {}),
             offset: res.offset,
-            ...(params.limit !== undefined ? { limit: params.limit } : {}),
             ...(params.includeText !== undefined ? { includeText: params.includeText } : {}),
             total: res.total,
             returned,
@@ -1178,7 +1176,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           envOpts,
         );
         return {
-          content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }],
+          content: [{ type: "text" as const, text: formatBoundedFallbackText(res) }],
           structuredContent: res as unknown as JsonValue,
           details: {
             total: res.total,
@@ -1298,14 +1296,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_search",
       label: "ACM Search",
       description:
-        'Search active and archived branches including toolCall code/args -> { pattern, count, truncated, matches: [{ ref, role, onActivePath, snippet }] }. Default: literal, case-insensitive; supports regex/literal, ignoreCase/caseSensitive, scope, role, limit.',
+        'Search active and archived branches including toolCall code/args -> { pattern, count, truncated, matches: [{ ref, role, onActivePath, snippet }] }. Default: literal, case-insensitive; supports regex/literal, ignoreCase/caseSensitive, scope, role.',
       promptSnippet: "Search branches incl. toolCall code/args -> { pattern, count, truncated, matches: [{ ref, snippet }] }",
       parameters: SearchParams,
       outputSchema: SearchOutputSchema,
-      prepareArguments(args: unknown) {
-        assertIntegerArgs("acm_search", args, ["limit"]);
-        return args as Static<typeof SearchParams>;
-      },
       async execute(toolCallId, params: Static<typeof SearchParams>, _sig, _upd, ctx) {
         const startedAt = performance.now();
         const sm = ctx.sessionManager as unknown as HostSessionManager;
@@ -1347,7 +1341,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               ...(params.role !== undefined ? { role: params.role } : {}),
               isRegex,
               ignoreCase,
-              ...(params.limit !== undefined ? { limit: params.limit } : {}),
               patternLen: params.pattern.length,
             },
             { entries, index, toolCallId, ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}) },
@@ -1377,7 +1370,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             ...(params.role !== undefined ? { role: params.role } : {}),
             isRegex,
             ignoreCase,
-            ...(params.limit !== undefined ? { limit: params.limit } : {}),
             patternLen: params.pattern.length,
             count: res.count,
             truncated: res.truncated,
@@ -1387,7 +1379,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           { entries, index, toolCallId, ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}) },
         );
         return {
-          content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }],
+          content: [{ type: "text" as const, text: formatBoundedFallbackText(res) }],
           structuredContent: res as unknown as JsonValue,
           details: { count: res.count },
         };
@@ -3221,6 +3213,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       });
     });
   };
+}
+
+const MAX_FALLBACK_TEXT_CHARS = 48_000;
+function formatBoundedFallbackText(res: unknown): string {
+  const text = JSON.stringify(res, null, 2);
+  if (text.length <= MAX_FALLBACK_TEXT_CHARS) return text;
+  return `${text.slice(0, MAX_FALLBACK_TEXT_CHARS)}\n… (truncated ${text.length - MAX_FALLBACK_TEXT_CHARS} chars in text fallback; full structuredContent returned to JS)`;
 }
 
 export default createAcmExtension();

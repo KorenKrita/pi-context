@@ -61,11 +61,12 @@ export const PathParams = Type.Object({
     ),
   ),
   offset: Type.Optional(Type.Integer({ description: "1-based node or turn offset (default 1); negative offset counts from tail (e.g. -20 for last 20)." })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Max nodes or turns to return (default 100)." })),
   includeText: Type.Optional(Type.Boolean({ description: "Include full text instead of compact previews (default false)." })),
 });
 
 export const DEFAULT_READ_MAX_CHARS = 512_000;
+/** Physical payload wall aligned with codemode's 16 MiB JS transfer limit. */
+export const MAX_QUERY_PAYLOAD_BYTES = 16 * 1024 * 1024;
 
 export const ImageSelectionSchema = Type.Union([Type.Boolean(), Type.Array(Type.Integer({ minimum: 1 }))], {
   description: "Attach all (true), none (false), or selected 1-based images in source order. Default: none on read, all on graft.",
@@ -99,7 +100,6 @@ export const SearchParams = Type.Object({
   literal: Type.Optional(Type.Boolean({ description: "Treat pattern as literal substring (default true; inverse of regex)." })),
   ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default true)." })),
   caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive search (default false; inverse of ignoreCase)." })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Max matches to return (default 30)." })),
 }, { additionalProperties: false });
 
 export const TreeOutputSchema = Type.Object({
@@ -390,10 +390,30 @@ export function buildTreePayload(
   };
 }
 
+function sliceItemsByByteBudget<T>(
+  items: readonly T[],
+  startIdx: number,
+  maxBytes: number,
+): { items: T[]; truncated: boolean } {
+  const out: T[] = [];
+  let usedBytes = 0;
+  for (let i = startIdx; i < items.length; i++) {
+    const item = items[i]!;
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 2;
+    if (out.length > 0 && usedBytes + itemBytes > maxBytes) {
+      return { items: out, truncated: true };
+    }
+    out.push(item);
+    usedBytes += itemBytes;
+  }
+  return { items: out, truncated: false };
+}
+
 export function buildPathPayload(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
   params: Static<typeof PathParams>,
+  maxPayloadBytes = MAX_QUERY_PAYLOAD_BYTES,
 ) {
   let rawPath: readonly SessionEntry[] = activeBranch;
   let pathIndex: SessionIndex = index;
@@ -426,7 +446,7 @@ export function buildPathPayload(
     if (params.role && params.role !== "all") {
       return { error: 'Parameter "role" is only supported with view="nodes" (omit role or use view="nodes").' };
     }
-    return buildTurnsPathPayload(pathIndex, targetPath, leafEntry, params, includeText);
+    return buildTurnsPathPayload(pathIndex, targetPath, leafEntry, params, includeText, maxPayloadBytes);
   }
 
   const roleFilter = params.role ?? "all";
@@ -527,9 +547,7 @@ export function buildPathPayload(
   const resolvedOffset = resolvePathOffset(params.offset, allItems.length);
   if ("error" in resolvedOffset) return resolvedOffset;
   const { startIdx, offset } = resolvedOffset;
-  const limit = params.limit ?? 100;
-  const nodes = allItems.slice(startIdx, startIdx + limit);
-  const truncated = startIdx + nodes.length < allItems.length;
+  const { items: nodes, truncated } = sliceItemsByByteBudget(allItems, startIdx, maxPayloadBytes);
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
   return {
     view: params.view ?? "nodes",
@@ -565,6 +583,7 @@ export function buildTurnsPathPayload(
   leafEntry: SessionEntry | undefined,
   params: Static<typeof PathParams>,
   includeText: boolean,
+  maxPayloadBytes = MAX_QUERY_PAYLOAD_BYTES,
 ) {
   interface TurnAccumulator {
     turn?: number;
@@ -740,9 +759,7 @@ export function buildTurnsPathPayload(
   const resolvedOffset = resolvePathOffset(params.offset, allTurns.length);
   if ("error" in resolvedOffset) return resolvedOffset;
   const { startIdx, offset } = resolvedOffset;
-  const limit = params.limit ?? 100;
-  const turns = allTurns.slice(startIdx, startIdx + limit);
-  const truncated = startIdx + turns.length < allTurns.length;
+  const { items: turns, truncated } = sliceItemsByByteBudget(allTurns, startIdx, maxPayloadBytes);
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
   return {
     view: "turns" as const,
@@ -1218,6 +1235,7 @@ export function buildSearchPayload(
   activeBranch: readonly SessionEntry[],
   params: Static<typeof SearchParams>,
   excludeEntryId?: string,
+  maxPayloadBytes = MAX_QUERY_PAYLOAD_BYTES,
 ) {
   if (params.literal !== undefined && params.regex !== undefined && Boolean(params.literal) === Boolean(params.regex)) {
     return { error: `Conflicting options: literal=${Boolean(params.literal)} and regex=${Boolean(params.regex)}.` };
@@ -1228,7 +1246,6 @@ export function buildSearchPayload(
   const scope = params.scope ?? "all";
   const useRegex = params.regex !== undefined ? Boolean(params.regex) : (params.literal !== undefined ? !Boolean(params.literal) : false);
   const ignoreCase = params.ignoreCase !== undefined ? Boolean(params.ignoreCase) : (params.caseSensitive !== undefined ? !Boolean(params.caseSensitive) : true);
-  const limit = params.limit ?? 30;
   const activeSet = new Set(activeBranch.map((e) => e.id));
 
   let matcher: (text: string) => number;
@@ -1250,6 +1267,7 @@ export function buildSearchPayload(
   }
 
   const matches: Array<Record<string, unknown>> = [];
+  let usedBytes = 0;
   let truncated = false;
   for (let i = index.entries.length - 1; i >= 0; i--) {
     const entry = index.entries[i]!;
@@ -1274,20 +1292,22 @@ export function buildSearchPayload(
     const idx = matcher(text);
     if (idx < 0) continue;
 
-    if (matches.length >= limit) {
-      truncated = true;
-      break;
-    }
-
-    const start = Math.max(0, idx - 60);
-    const end = Math.min(text.length, idx + Math.max(params.pattern.length, 40) + 100);
+    const start = Math.max(0, idx - 120);
+    const end = Math.min(text.length, idx + Math.max(params.pattern.length, 40) + 160);
     const excerpt = `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
-    matches.push({
+    const matchObj = {
       ref: formatLine(index.lineById.get(entry.id)!),
       role,
       onActivePath: onActive,
       snippet: excerpt,
-    });
+    };
+    const matchBytes = Buffer.byteLength(JSON.stringify(matchObj), "utf8") + 2;
+    if (matches.length > 0 && usedBytes + matchBytes > maxPayloadBytes) {
+      truncated = true;
+      break;
+    }
+    matches.push(matchObj);
+    usedBytes += matchBytes;
   }
 
   return { pattern: params.pattern, scope, count: matches.length, truncated, matches };
