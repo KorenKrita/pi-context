@@ -393,18 +393,34 @@ export function buildTreePayload(
 function sliceItemsByByteBudget<T>(
   items: readonly T[],
   startIdx: number,
+  offset: number,
   maxBytes: number,
-): { items: T[]; truncated: boolean } {
+  makeEmptyPayload: (truncated: boolean, nextOffset?: number) => Record<string, unknown>,
+): { items: T[]; truncated: boolean } | { error: string } {
+  const untruncatedOverhead = Buffer.byteLength(JSON.stringify(makeEmptyPayload(false)), "utf8");
+  if (untruncatedOverhead > maxBytes) {
+    return { error: `Path response metadata exceeds the ${maxBytes}-byte physical payload ceiling (${untruncatedOverhead} bytes).` };
+  }
   const out: T[] = [];
-  let usedBytes = 0;
+  let itemsBytes = 0;
   for (let i = startIdx; i < items.length; i++) {
     const item = items[i]!;
-    const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 2;
-    if (out.length > 0 && usedBytes + itemBytes > maxBytes) {
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
+    const nextItemsBytes = itemsBytes + (out.length > 0 ? 1 : 0) + itemBytes;
+    const hasMoreAfter = i + 1 < items.length;
+    const overhead = hasMoreAfter
+      ? Buffer.byteLength(JSON.stringify(makeEmptyPayload(true, offset + out.length + 1)), "utf8")
+      : untruncatedOverhead;
+    if (overhead + nextItemsBytes > maxBytes) {
+      if (out.length === 0) {
+        return {
+          error: `Path item at offset ${offset} exceeds the ${maxBytes}-byte physical payload ceiling (${overhead + nextItemsBytes} bytes). Use acm.read() on that ref instead.`,
+        };
+      }
       return { items: out, truncated: true };
     }
     out.push(item);
-    usedBytes += itemBytes;
+    itemsBytes = nextItemsBytes;
   }
   return { items: out, truncated: false };
 }
@@ -547,11 +563,23 @@ export function buildPathPayload(
   const resolvedOffset = resolvePathOffset(params.offset, allItems.length);
   if ("error" in resolvedOffset) return resolvedOffset;
   const { startIdx, offset } = resolvedOffset;
-  const { items: nodes, truncated } = sliceItemsByByteBudget(allItems, startIdx, maxPayloadBytes);
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
+  const leaf = leafLine ? formatLine(leafLine) : null;
+  const view = params.view ?? "nodes";
+  const sliced = sliceItemsByByteBudget(allItems, startIdx, offset, maxPayloadBytes, (truncated, nextOffset) => ({
+    view,
+    leaf,
+    total: allItems.length,
+    offset,
+    ...(truncated && nextOffset !== undefined ? { nextOffset } : {}),
+    truncated,
+    nodes: [],
+  }));
+  if ("error" in sliced) return sliced;
+  const { items: nodes, truncated } = sliced;
   return {
-    view: params.view ?? "nodes",
-    leaf: leafLine ? formatLine(leafLine) : null,
+    view,
+    leaf,
     total: allItems.length,
     offset,
     ...(truncated ? { nextOffset: offset + nodes.length } : {}),
@@ -759,11 +787,24 @@ export function buildTurnsPathPayload(
   const resolvedOffset = resolvePathOffset(params.offset, allTurns.length);
   if ("error" in resolvedOffset) return resolvedOffset;
   const { startIdx, offset } = resolvedOffset;
-  const { items: turns, truncated } = sliceItemsByByteBudget(allTurns, startIdx, maxPayloadBytes);
   const leafLine = leafEntry ? index.lineById.get(leafEntry.id) : undefined;
+  const leaf = leafLine ? formatLine(leafLine) : null;
+  const sliced = sliceItemsByByteBudget(allTurns, startIdx, offset, maxPayloadBytes, (truncated, nextOffset) => ({
+    view: "turns" as const,
+    leaf,
+    total: allTurns.length,
+    totalEntries,
+    totalTokens,
+    offset,
+    ...(truncated && nextOffset !== undefined ? { nextOffset } : {}),
+    truncated,
+    turns: [],
+  }));
+  if ("error" in sliced) return sliced;
+  const { items: turns, truncated } = sliced;
   return {
     view: "turns" as const,
-    leaf: leafLine ? formatLine(leafLine) : null,
+    leaf,
     total: allTurns.length,
     totalEntries,
     totalTokens,
@@ -1266,14 +1307,39 @@ export function buildSearchPayload(
     matcher = (text) => (ignoreCase ? text.toLowerCase() : text).indexOf(needle);
   }
 
-  const matches: Array<Record<string, unknown>> = [];
-  let usedBytes = 0;
+  const emptyFalseBytes = Buffer.byteLength(
+    JSON.stringify({ pattern: params.pattern, scope, count: 0, truncated: false, matches: [] }),
+    "utf8",
+  );
+  const emptyTrueBytes = emptyFalseBytes - 1; // "true" (4) vs "false" (5)
+  if (emptyTrueBytes > maxPayloadBytes) {
+    return { error: `Search response exceeds the ${maxPayloadBytes}-byte physical payload ceiling (${emptyTrueBytes} bytes).` };
+  }
+  const shellBase = emptyFalseBytes - 1 - 5; // subtract "0" and "false"
+  const exactPayloadBytes = (count: number, itemsBytes: number, isTrunc: boolean) =>
+    shellBase + String(count).length + (isTrunc ? 4 : 5) + itemsBytes;
+
+  const matches: Array<{ ref: string; role: string; onActivePath: boolean; snippet: string }> = [];
+  let itemsBytes = 0;
   let truncated = false;
+  let pendingMatch: { ref: string; role: string; onActivePath: boolean; snippet: string } | null = null;
   for (let i = index.entries.length - 1; i >= 0; i--) {
     const entry = index.entries[i]!;
     if (excludeEntryId && entry.id === excludeEntryId) continue;
     if (index.hiddenIds.has(entry.id)) continue;
     if (!isContentBearingEntry(entry)) continue;
+
+    // Exclude archived acm_search receipts whose recorded excerpt sources have since been hidden.
+    if (entry.type === "message" && entry.message.role === "toolResult" && !index.replacements.has(entry.id)) {
+      const msg = entry.message as { toolName?: unknown; details?: { searchSourceIds?: unknown } };
+      if (
+        msg.toolName === "acm_search" &&
+        Array.isArray(msg.details?.searchSourceIds) &&
+        msg.details.searchSourceIds.some((id) => typeof id === "string" && index.hiddenIds.has(id))
+      ) {
+        continue;
+      }
+    }
 
     const onActive = activeSet.has(entry.id);
     if (scope === "active" && !onActive) continue;
@@ -1292,6 +1358,13 @@ export function buildSearchPayload(
     const idx = matcher(text);
     if (idx < 0) continue;
 
+    if (pendingMatch) {
+      matches.push(pendingMatch);
+      pendingMatch = null;
+      truncated = true;
+      break;
+    }
+
     const start = Math.max(0, idx - 120);
     const end = Math.min(text.length, idx + Math.max(params.pattern.length, 40) + 160);
     const excerpt = `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
@@ -1301,13 +1374,25 @@ export function buildSearchPayload(
       onActivePath: onActive,
       snippet: excerpt,
     };
-    const matchBytes = Buffer.byteLength(JSON.stringify(matchObj), "utf8") + 2;
-    if (matches.length > 0 && usedBytes + matchBytes > maxPayloadBytes) {
+    const matchBytes = Buffer.byteLength(JSON.stringify(matchObj), "utf8");
+    const nextCount = matches.length + 1;
+    const nextItemsBytes = itemsBytes + (matches.length > 0 ? 1 : 0) + matchBytes;
+    if (exactPayloadBytes(nextCount, nextItemsBytes, true) > maxPayloadBytes) {
       truncated = true;
       break;
     }
+    if (exactPayloadBytes(nextCount, nextItemsBytes, false) > maxPayloadBytes) {
+      pendingMatch = matchObj;
+      continue;
+    }
     matches.push(matchObj);
-    usedBytes += matchBytes;
+    itemsBytes = nextItemsBytes;
+  }
+  if (pendingMatch) {
+    truncated = true;
+  }
+  if (matches.length === 0 && !truncated && emptyFalseBytes > maxPayloadBytes) {
+    return { error: `Search response exceeds the ${maxPayloadBytes}-byte physical payload ceiling (${emptyFalseBytes} bytes).` };
   }
 
   return { pattern: params.pattern, scope, count: matches.length, truncated, matches };

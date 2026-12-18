@@ -1378,10 +1378,20 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { entries, index, toolCallId, ...(batch?.entryId ? { batchEntryId: batch.entryId } : {}) },
         );
+        const searchSourceIds = [
+          ...new Set(
+            res.matches
+              .map((m) => {
+                const line = parseLineRef(m.ref);
+                return line !== null ? index.idByLine.get(line) : undefined;
+              })
+              .filter((id): id is string => typeof id === "string"),
+          ),
+        ];
         return {
           content: [{ type: "text" as const, text: formatBoundedFallbackText(res) }],
           structuredContent: res as unknown as JsonValue,
-          details: { count: res.count },
+          details: { count: res.count, ...(searchSourceIds.length > 0 ? { searchSourceIds } : {}) },
         };
       },
     });
@@ -1693,6 +1703,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         event.toolName === "acm_read" ||
         event.toolName === "acm_search"
       ) {
+        const fixedCode = "ARG_VALIDATION_ERROR";
+        const trustedFields = TRUSTED_QUERY_ARG_FIELDS[event.toolName];
+        const safeFields = extractArgRejectionFieldNames(errText).filter((f) => trustedFields.has(f));
         emitMetric(
           ctx,
           sm,
@@ -1701,8 +1714,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             tool: event.toolName,
             ok: false,
             graftBoundaryId: resolveLatestAcmGraftId(sm.getBranch()),
-            errorCode: parsedCode,
-            ...(errText ? { errorMessage: errText } : {}),
+            errorCode: fixedCode,
+            ...(safeFields.length > 0 ? { errorMessage: `${fixedCode}: ${safeFields.join(", ")}` } : {}),
             elapsedMs: event.durationMs ?? 0,
           },
           envOpts,
@@ -3215,11 +3228,34 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
   };
 }
 
+const TRUSTED_QUERY_ARG_FIELDS: Record<"acm_tree" | "acm_path" | "acm_read" | "acm_search", ReadonlySet<string>> = {
+  acm_tree: new Set<string>([]),
+  acm_path: new Set<string>(["from", "view", "role", "offset", "includeText", "limit"]),
+  acm_read: new Set<string>(["ref", "images", "offset", "limit", "lineNumbers", "charOffset", "maxChars"]),
+  acm_search: new Set<string>(["pattern", "scope", "role", "regex", "literal", "ignoreCase", "caseSensitive", "limit"]),
+};
+
+function extractArgRejectionFieldNames(rawHostError: string): string[] {
+  // Never persist host-echoed argument JSON (which may contain private search patterns/values).
+  const headerOnly = rawHostError.split(/\r?\nReceived arguments:/i, 1)[0] ?? "";
+  const fields: string[] = [];
+  const seen = new Set<string>();
+  for (const m of headerOnly.matchAll(/^\s*-\s*([A-Za-z_][A-Za-z0-9_.]*)\s*:/gm)) {
+    const name = m[1]!;
+    if (!seen.has(name)) {
+      seen.add(name);
+      fields.push(name);
+    }
+  }
+  return fields;
+}
+
 const MAX_FALLBACK_TEXT_CHARS = 48_000;
+const FALLBACK_TRUNC_SUFFIX = "\n… (truncated in text fallback; full structuredContent returned to JS)";
 function formatBoundedFallbackText(res: unknown): string {
   const text = JSON.stringify(res, null, 2);
   if (text.length <= MAX_FALLBACK_TEXT_CHARS) return text;
-  return `${text.slice(0, MAX_FALLBACK_TEXT_CHARS)}\n… (truncated ${text.length - MAX_FALLBACK_TEXT_CHARS} chars in text fallback; full structuredContent returned to JS)`;
+  return `${text.slice(0, MAX_FALLBACK_TEXT_CHARS - FALLBACK_TRUNC_SUFFIX.length)}${FALLBACK_TRUNC_SUFFIX}`;
 }
 
 export default createAcmExtension();

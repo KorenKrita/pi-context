@@ -3335,4 +3335,136 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+
+  test("R1 SC1 (real host): rejected legacy limit arg on acm_search logs code and field name to JSONL without echoing private pattern", async () => {
+    const q: ScriptedReply[] = [];
+    const secretUuid = "73fea24d-3a2d-4c7d-b4ed-1a1a42139b37";
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: { enabled: false } as any,
+      ambientJev: { enabled: false },
+    });
+    try {
+      q.push(
+        { tool: "acm_search", id: "sc1-bad", args: { pattern: secretUuid, literal: true, limit: 30 } },
+        { text: "Rejected as expected." },
+      );
+      await host.session.prompt("Run legacy search");
+      const rejected = host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "sc1-bad",
+      ) as any;
+      expect(rejected?.message?.isError).toBe(true);
+      const qEv = host.metrics.find((m) => m.event === "acm_query" && m.tool === "acm_search" && m.ok === false) as any;
+      expect(qEv).toBeDefined();
+      expect(qEv.errorCode).toBe("ARG_VALIDATION_ERROR");
+      expect(qEv.errorMessage).toBe("ARG_VALIDATION_ERROR: limit");
+      expect(JSON.stringify(qEv)).not.toContain(secretUuid);
+      expect(JSON.stringify(qEv)).not.toContain("Received arguments");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R2 A5 (real host): query rejection telemetry uses fixed ARG_VALIDATION_ERROR and drops bracketed values & unknown private keys", async () => {
+    const q: ScriptedReply[] = [];
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: { enabled: false } as any,
+      ambientJev: { enabled: false },
+    });
+    try {
+      q.push(
+        { tool: "acm_search", id: "r2-a5-1", args: { pattern: "Report (DRAFT_2026)", literal: true, limit: 30 } },
+        { tool: "acm_search", id: "r2-a5-2", args: { pattern: "Report (DRAFT_2026)", literal: true, secretPrivateKey: 1 } },
+        { text: "Both rejected." },
+      );
+      await host.session.prompt("Run A5");
+      const evs = host.metrics.filter((m) => m.event === "acm_query" && m.tool === "acm_search" && m.ok === false) as any[];
+      expect(evs.length).toBe(2);
+      expect(evs[0].errorCode).toBe("ARG_VALIDATION_ERROR");
+      expect(evs[0].errorMessage).toBe("ARG_VALIDATION_ERROR: limit");
+      expect(JSON.stringify(evs[0])).not.toContain("DRAFT_2026");
+      expect(evs[1].errorCode).toBe("ARG_VALIDATION_ERROR");
+      expect(evs[1].errorMessage).toBeUndefined();
+      expect(JSON.stringify(evs[1])).not.toContain("secretPrivateKey");
+      expect(JSON.stringify(evs[1])).not.toContain("DRAFT_2026");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R2 A4 (real host): cross-branch acm_path dialogue receipt stays fresh when source replacement happened before read, stale when edited after", async () => {
+    const q: ScriptedReply[] = [];
+    const shadowBodies: any[] = [];
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: { enabled: true, shadow: { enabled: true, model: "azure-decision-1", threshold: 0.7 } } as any,
+      ambientJev: { enabled: false },
+      onSystemOne(body) {
+        if (body.model === "azure-decision-1") {
+          shadowBodies.push(String((body.state as { past?: string }).past ?? ""));
+          return { link: { type: "noul", noul: 0.9 }, extra: { type: "noul", noul: 0.9 } };
+        }
+        return { resumes_archived: { type: "noul", noul: 0.05 }, recalls_archived: { type: "noul", noul: 0.05 }, repeats_dead_end: { type: "noul", noul: 0.05 } };
+      },
+    });
+    try {
+      q.push({ text: "OldMarmotDraft details." });
+      await host.session.prompt("Record MarmotSpec");
+      const srcEntry = host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "assistant" && JSON.stringify(e.message.content).includes("OldMarmotDraft"),
+      )!;
+      q.push({ text: "OtterInventory tracks the mirror cleanup." });
+      await host.session.prompt("Record OtterInventory");
+      const otterEntry = host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "assistant" && JSON.stringify(e.message.content).includes("OtterInventory"),
+      )!;
+      const otterLine = host.sm.getEntries().findIndex((e: any) => e.id === otterEntry.id) + 2;
+      // Edit source BEFORE cross-branch read
+      (host.sm as any).appendContextEdit(srcEntry.id, { content: [{ type: "text", text: "RevisedMarmotSpec details." }] });
+      // Graft to root so source is on departed branch
+      q.push({ tool: "acm_graft", id: "r2-a4-g1", args: { to: "root", headline: "Source branch", payload: "Moved." } }, { text: "On branch B." });
+      await host.session.prompt("Switch branch");
+      // Cross-branch dialogue read of the already-edited source branch (combines RevisedMarmotSpec + OtterInventory in one receipt)
+      q.push({ tool: "acm_path", id: "r2-a4-read", args: { view: "dialogue", includeText: true, from: `L${otterLine}` } }, { text: "Read done." });
+      await host.session.prompt("Read source branch");
+      const receiptEntry = host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "r2-a4-read",
+      )!;
+      const receiptLine = host.sm.getEntries().findIndex((e: any) => e.id === receiptEntry.id) + 2;
+      // Archive the receipt
+      q.push({ tool: "acm_graft", id: "r2-a4-g2", args: { to: "root", headline: "Receipt branch", payload: "Archived receipt." } }, { text: "On branch C." });
+      await host.session.prompt("Archive receipt");
+      // Trigger shadow query: receipt matches BOTH RevisedMarmotSpec and OtterInventory
+      q.push({ text: "Checked." });
+      await host.session.prompt("Check RevisedMarmotSpec and OtterInventory");
+      for (let i = 0; i < 40 && shadowBodies.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+      expect(shadowBodies.length).toBeGreaterThan(0);
+      const past1 = shadowBodies.at(-1)!;
+      expect(past1).toContain(`[L${receiptLine} toolResult]`);
+      expect(past1).toContain("RevisedMarmotSpec");
+      expect(past1).toContain("OtterInventory");
+      expect(past1).not.toContain("OldMarmotDraft");
+
+      // Sibling check: edit source AFTER the receipt was created -> receipt becomes stale and must be excluded from past
+      const leafBeforeEdit = host.sm.getLeafId()!;
+      const branchALeaf = host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "r2-a4-g1",
+      )!;
+      host.sm.branch(branchALeaf.id);
+      (host.sm as any).appendContextEdit(srcEntry.id, { content: [{ type: "text", text: "PostReadMarmotSpec details." }] });
+      host.sm.branch(leafBeforeEdit);
+      const beforeCount = shadowBodies.length;
+      q.push({ text: "Checked again." });
+      await host.session.prompt("Re-check RevisedMarmotSpec and OtterInventory");
+      for (let i = 0; i < 40 && shadowBodies.length === beforeCount; i++) await new Promise((r) => setTimeout(r, 25));
+      expect(shadowBodies.length).toBeGreaterThan(beforeCount);
+      const past2 = shadowBodies.at(-1)!;
+      expect(past2).not.toContain(`[L${receiptLine} toolResult]`);
+      expect(past2).not.toContain("RevisedMarmotSpec");
+      expect(past2).toContain("OtterInventory");
+    } finally {
+      await host.dispose();
+    }
+  });
 });

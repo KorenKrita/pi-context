@@ -9225,7 +9225,7 @@ ${shortClosing}`;
     const fullTextPath = await h.tools.get("acm_path")!.execute("u-fulltext-path", { includeText: true }, undefined, undefined, ctx);
     expect(fullTextPath.structuredContent.nodes).toHaveLength(140);
     expect(fullTextPath.structuredContent.truncated).toBe(false);
-    expect(fullTextPath.content[0].text.length).toBeLessThanOrEqual(48_200);
+    expect(fullTextPath.content[0].text.length).toBeLessThanOrEqual(48_000);
     expect(fullTextPath.content[0].text).toContain("truncated");
 
     // Physical byte ceiling stops cleanly and provides nextOffset for path
@@ -9247,5 +9247,166 @@ ${shortClosing}`;
       expect(walledSearch.matches.length).toBeGreaterThan(0);
       expect(walledSearch.matches.length).toBeLessThan(140);
     }
+  });
+
+  test("R1 A1: acm_path rejects oversize first item and counts exact JSON envelope bytes", () => {
+    const sm = createFakeSession("sess-r1-a1");
+    sm.append({ type: "message", message: { role: "user", content: "tiny-head", timestamp: 1001 } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "BIG_" + "a".repeat(2000), timestamp: 1002 } } as any);
+    const branch = sm.getBranch();
+    const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), branch);
+
+    // Oversize item at page start must return explicit size error instead of overflowing
+    const errRes = buildPathPayload(index, branch, { offset: 2, includeText: true }, 1000);
+    expect("error" in errRes).toBe(true);
+
+    // Exact boundary: both items fit when budget equals full serialized UTF-8 byte length
+    const full = buildPathPayload(index, branch, { includeText: true }, 100_000);
+    expect("error" in full).toBe(false);
+    const exactBytes = Buffer.byteLength(JSON.stringify(full), "utf8");
+    const exactFit = buildPathPayload(index, branch, { includeText: true }, exactBytes);
+    expect("error" in exactFit).toBe(false);
+    if (!("error" in exactFit) && exactFit.view === "nodes") {
+      expect(exactFit.truncated).toBe(false);
+      expect(exactFit.nodes).toHaveLength(2);
+    }
+    const oneShort = buildPathPayload(index, branch, { includeText: true }, exactBytes - 1);
+    expect("error" in oneShort).toBe(false);
+    if (!("error" in oneShort) && oneShort.view === "nodes") {
+      expect(oneShort.truncated).toBe(true);
+      expect(oneShort.nodes).toHaveLength(1);
+      expect(oneShort.nextOffset).toBe(2);
+      expect(Buffer.byteLength(JSON.stringify(oneShort), "utf8")).toBeLessThanOrEqual(exactBytes - 1);
+    }
+  });
+
+  test("R1 A2: acm_search admits maximal ordered prefix within exact UTF-8 payload ceiling and rejects oversize envelope", () => {
+    const sm = createFakeSession("sess-r1-a2");
+    for (let i = 1; i <= 5; i++) {
+      sm.append({ type: "message", message: { role: "user", content: `searchHitItem-${i} ${"库".repeat(40)}`, timestamp: 1000 + i } } as any);
+    }
+    const branch = sm.getBranch();
+    const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), branch);
+    const full = buildSearchPayload(index, branch, { pattern: "searchHitItem-" }, undefined, 100_000);
+    expect("error" in full).toBe(false);
+    if (!("error" in full)) {
+      const exactBytes = Buffer.byteLength(JSON.stringify(full), "utf8");
+      const exactFit = buildSearchPayload(index, branch, { pattern: "searchHitItem-" }, undefined, exactBytes);
+      expect("error" in exactFit).toBe(false);
+      if (!("error" in exactFit)) {
+        expect(exactFit.count).toBe(5);
+        expect(exactFit.truncated).toBe(false);
+        expect(Buffer.byteLength(JSON.stringify(exactFit), "utf8")).toBeLessThanOrEqual(exactBytes);
+      }
+      const oneLess = buildSearchPayload(index, branch, { pattern: "searchHitItem-" }, undefined, exactBytes - 1);
+      expect("error" in oneLess).toBe(false);
+      if (!("error" in oneLess)) {
+        expect(oneLess.count).toBe(4);
+        expect(oneLess.truncated).toBe(true);
+        expect(Buffer.byteLength(JSON.stringify(oneLess), "utf8")).toBeLessThanOrEqual(exactBytes - 1);
+      }
+    }
+    const tooBigPattern = buildSearchPayload(index, branch, { pattern: "p".repeat(500) }, undefined, 200);
+    expect("error" in tooBigPattern).toBe(true);
+  });
+
+  test("R1 A3: bare-Pi fallback text stays <= 48,000 chars inclusive of truncation note for both acm_path and acm_search", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-r1-a3");
+    for (let i = 1; i <= 180; i++) {
+      sm.append({ type: "message", message: { role: "user", content: `fallbackNeedle-${i} ${"z".repeat(400)}`, timestamp: 1000 + i } } as any);
+    }
+    const ctx = { sessionManager: sm };
+    const pRes = await h.tools.get("acm_path")!.execute("u-r1-a3-p", { includeText: true }, undefined, undefined, ctx);
+    expect(pRes.content[0].text.length).toBeLessThanOrEqual(48_000);
+    expect(pRes.content[0].text).toContain("truncated");
+    expect(pRes.structuredContent.nodes).toHaveLength(180);
+    expect(pRes.structuredContent.truncated).toBe(false);
+
+    const sRes = await h.tools.get("acm_search")!.execute("u-r1-a3-s", { pattern: "fallbackNeedle-" }, undefined, undefined, ctx);
+    expect(sRes.content[0].text.length).toBeLessThanOrEqual(48_000);
+    expect(sRes.content[0].text).toContain("truncated");
+    expect(sRes.structuredContent.count).toBe(180);
+    expect(sRes.structuredContent.truncated).toBe(false);
+  });
+
+  test("R1 A4: truncated acm_path dialogue receipt still excludes hidden or replaced sources from archive candidates", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-r1-a4");
+    const secretEntry = sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "OldFalconMemo " + "a".repeat(25_000) }], timestamp: 1001 },
+    } as any);
+    sm.append({
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "RavenLedger " + "b".repeat(26_000) }], timestamp: 1002 },
+    } as any);
+    const ctx = { sessionManager: sm };
+    const pathRes = await h.tools.get("acm_path")!.execute("u-r1-a4", { view: "dialogue", includeText: true }, undefined, undefined, ctx);
+    expect(pathRes.content[0].text.length).toBeLessThanOrEqual(48_000);
+    expect(() => JSON.parse(pathRes.content[0].text)).toThrow();
+    expect(pathRes.details.dialogueSourceIds).toContain(secretEntry.id);
+
+    // Persist truncated toolResult on departed branch, then hide secretEntry and branch to root
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "u-r1-a4", toolName: "acm_path", content: pathRes.content, details: pathRes.details, isError: false, timestamp: 1003 },
+    } as any);
+    sm.appendContextEdit(secretEntry.id, null);
+    sm.branchWithSummary(null, "moved on", { kind: "acm_graft", version: 1, target: "root", origin: { id: secretEntry.id, line: 2 }, blocks: [], headline: "departed" });
+    sm.append({ type: "message", message: { role: "user", content: "OldFalconMemo RavenLedger", timestamp: 1005 } } as any);
+
+    const cands = buildArchiveCandidates(sm.getEntries(), sm.getBranch(), sm.getSessionId(), sm.getLeafId());
+    expect(JSON.stringify(cands.candidates)).not.toContain("OldFalconMemo");
+  });
+
+  test("R1 SC2: archived acm_search receipt is excluded once any recorded excerpt source is hidden", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-r1-sc2");
+    const secret = sm.append({
+      type: "message",
+      message: { role: "user", content: `PRIVATE_CASE_9912 ${"x".repeat(90)} internal approval case`, timestamp: 1001 },
+    } as any);
+    const ctx = { sessionManager: sm };
+    const first = await h.tools.get("acm_search")!.execute("u-sc2", { pattern: "internal approval case" }, undefined, undefined, ctx);
+    expect(first.details.searchSourceIds).toContain(secret.id);
+    sm.append({
+      type: "message",
+      message: { role: "toolResult", toolCallId: "u-sc2", toolName: "acm_search", content: first.content, details: first.details, isError: false, timestamp: 1002 },
+    } as any);
+
+    // Graft away first without hiding: sibling check confirms archived receipt is still searchable
+    const tipBeforeHide = sm.leafId!;
+    sm.branchWithSummary(null, "new branch", { kind: "acm_graft", version: 1, target: "root", origin: { id: tipBeforeHide, line: 3 }, blocks: [], headline: "old" });
+    const visibleArchive = await h.tools.get("acm_search")!.execute("u-sc2-vis", { scope: "archive", role: "toolResult", pattern: "internal approval case" }, undefined, undefined, ctx);
+    expect(visibleArchive.structuredContent.count).toBe(1);
+
+    // Now hide the source: archived receipt referencing secret.id must be excluded
+    sm.appendContextEdit(secret.id, null);
+    const afterHide = await h.tools.get("acm_search")!.execute("u-sc2-hide", { scope: "archive", role: "toolResult", pattern: "internal approval case" }, undefined, undefined, ctx);
+    expect(afterHide.structuredContent.count).toBe(0);
+    expect(JSON.stringify(afterHide.structuredContent)).not.toContain("PRIVATE_CASE_9912");
+  });
+
+  test("R2 A2: acm_search allows exact 16 MiB empty truncated=true response when a hit exists, and errors when 0 hits", () => {
+    const sm = createFakeSession("sess-r2-a2");
+    const targetPattern = "P".repeat(200);
+    sm.append({ type: "message", message: { role: "user", content: `contains ${targetPattern} here`, timestamp: 1001 } } as any);
+    const index = buildSessionIndex(sm.getEntries(), sm.getSessionId());
+    const exactEmptyTrueBytes = Buffer.byteLength(
+      JSON.stringify({ pattern: targetPattern, scope: "all", count: 0, truncated: true, matches: [] }),
+      "utf8",
+    );
+    const withHit = buildSearchPayload(index, sm.getBranch(), { pattern: targetPattern, literal: true }, undefined, exactEmptyTrueBytes) as any;
+    expect(withHit.error).toBeUndefined();
+    expect(withHit).toEqual({ pattern: targetPattern, scope: "all", count: 0, truncated: true, matches: [] });
+    expect(Buffer.byteLength(JSON.stringify(withHit), "utf8")).toBe(exactEmptyTrueBytes);
+
+    // Sibling check: removing the only matching entry makes empty false exceed ceiling -> error
+    const smEmpty = createFakeSession("sess-r2-a2-empty");
+    smEmpty.append({ type: "message", message: { role: "user", content: "unrelated text", timestamp: 1001 } } as any);
+    const idxEmpty = buildSessionIndex(smEmpty.getEntries(), smEmpty.getSessionId());
+    const noHit = buildSearchPayload(idxEmpty, smEmpty.getBranch(), { pattern: targetPattern, literal: true }, undefined, exactEmptyTrueBytes) as any;
+    expect(noHit.error).toContain("physical payload ceiling");
   });
 });

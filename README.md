@@ -78,7 +78,7 @@ pi -e ./pi-context/src/index.ts
 | `acm_tree` | `acm.tree()` | 列出全树所有分支、叶节点 `L<n>`、分叉点 `forkFrom`、离去分支 `headline`、后台索引的 `status`/`hasOpenAsk`、有效条目/轮数/`tokens`（估算）及最近穿越来源 `lastGraftOrigin`。 |
 | `acm_path` | `acm.path(opts?)` | `view: "dialogue"` 仅返回对话和已配置的通信记录（`nodes`），不展开旧交接。沿因果 `parentId` 链查看路径（1-based `offset`，负数从尾部倒数如 `-20`；默认 `view: "nodes"` 返回 `nodes`，`view: "turns"` 返回 `turns`，附带 `effects`、`@pN` 与 `nextOffset`）。 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含 `toolCall` 代码/参数；`imageInfo` 列出图片序号、类型与字节数，`imageCount` 是实际附图数。默认不附图；`images: true` 附全部，`images: [1,3]` 按原顺序附第 1、3 张），默认返回全文（上限 512k 字符，`maxChars: 0` 不限），读 `toolResult` 时附 `callRef`，读非内容元数据节点返回 `nonContent: true` 与相邻内容预览 `adjacent`；按需支持 1-based 行分页与 0-based `charOffset`/`maxChars`。 |
-| `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支检索对话正文与 `toolCall` 代码/参数（默认字面量、不区分大小写；支持 `scope`、`regex`/`literal`、`ignoreCase`/`caseSensitive`、`role`、`limit`），返回 `{ pattern, count, truncated, matches }`。 |
+| `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支检索对话正文与 `toolCall` 代码/参数（默认字面量、不区分大小写；支持 `scope`、`regex`/`literal`、`ignoreCase`/`caseSensitive`、`role`），返回 `{ pattern, scope, count, truncated, matches }`。 |
 | `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` | 格中屏障穿越，默认优先 `"before_current_turn"` 或 `<acm_view>` 列出的安全 `"L<n>"` 锚点（保前缀 KV Cache），仅切换无关话题时用 `"root"`（同主线强切需 `{ forceRoot: true }`）；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]`；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
 
 ### 典型用法
@@ -145,7 +145,7 @@ await acm.graft(
 
 **原语**（`codemode` 中的 `acm.*`；`help("acm")`）：
 - `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、`tokens`（估算）、`lastGraftOrigin`
-- `acm.path({ from?, view?: "nodes" | "turns" | "dialogue", offset?, limit? })` — 祖先链路（`offset` 从 1 起，负数从尾部倒数）。取节点用 `(await acm.path()).nodes`，取轮次用 `(await acm.path({view:"turns"})).turns`。
+- `acm.path({ from?, view?: "nodes" | "turns" | "dialogue", offset? })` — 祖先链路（`offset` 从 1 起，负数从尾部倒数）。取节点用 `(await acm.path()).nodes`，取轮次用 `(await acm.path({view:"turns"})).turns`。
 - `acm.search(pattern, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索正文与 `toolCall` 代码/参数；原文读取（含 `toolCall` 代码/参数，默认不附图，指定 `images: true` 或 `images: [1,3]` 附图，`toolResult` 附 `callRef`，元数据节点返 `nonContent`/`adjacent`；1-based 行 `offset`、0-based `charOffset`）
 - `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````

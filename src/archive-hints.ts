@@ -2588,7 +2588,7 @@ export function findArchiveKeywordMatches(
     if (!tipEntry) continue;
     const rawPath = getPathToEntry(index.byId, tipEntry.id);
     const branchIdx = createBranchIndexView(index, rawPath);
-    const readFreshness = buildAcmReadFreshnessIndex(rawPath);
+    const readFreshness = buildAcmReadFreshnessIndex(rawPath, index);
     const effective = sliceEffectiveBranch(rawPath);
 
     for (let i = 0; i < effective.length; i++) {
@@ -2720,9 +2720,10 @@ function buildShadowQuestions(): Record<string, ClassifierQuestion> {
 interface AcmReadFreshnessIndex {
   posById: Map<string, number>;
   latestEditPosByTarget: Map<string, number>;
+  latestGlobalEditLineByTarget: Map<string, number>;
 }
 
-function buildAcmReadFreshnessIndex(rawPath: readonly SessionEntry[]): AcmReadFreshnessIndex {
+function buildAcmReadFreshnessIndex(rawPath: readonly SessionEntry[], fullIndex?: SessionIndex): AcmReadFreshnessIndex {
   const posById = new Map<string, number>();
   const latestEditPosByTarget = new Map<string, number>();
   for (let i = 0; i < rawPath.length; i++) {
@@ -2733,7 +2734,17 @@ function buildAcmReadFreshnessIndex(rawPath: readonly SessionEntry[]): AcmReadFr
       latestEditPosByTarget.set(raw.targetId, i);
     }
   }
-  return { posById, latestEditPosByTarget };
+  const latestGlobalEditLineByTarget = new Map<string, number>();
+  if (fullIndex) {
+    for (const e of fullIndex.entries) {
+      const raw = e as unknown as { type?: unknown; targetId?: unknown };
+      if (raw.type === "context_edit" && typeof raw.targetId === "string") {
+        const line = fullIndex.lineById.get(e.id);
+        if (line !== undefined) latestGlobalEditLineByTarget.set(raw.targetId, line);
+      }
+    }
+  }
+  return { posById, latestEditPosByTarget, latestGlobalEditLineByTarget };
 }
 
 function extractAcmReadSourceRefs(entry: SessionEntry, index: SessionIndex): string[] | undefined {
@@ -2742,6 +2753,13 @@ function extractAcmReadSourceRefs(entry: SessionEntry, index: SessionIndex): str
   if (msg.toolName !== "acm_read" && msg.toolName !== "acm_path") return [];
   const refs = new Set<string>();
   if (typeof msg.details?.ref === "string") refs.add(msg.details.ref);
+  if (Array.isArray(msg.details?.dialogueSourceIds)) {
+    for (const id of msg.details.dialogueSourceIds) {
+      const line = index.lineById.get(id);
+      if (!line) return undefined;
+      refs.add(formatLine(line));
+    }
+  }
   if (Array.isArray(msg.content)) {
     const textPart = msg.content.find((p): p is { type: "text"; text: string } =>
       Boolean(
@@ -2759,14 +2777,9 @@ function extractAcmReadSourceRefs(entry: SessionEntry, index: SessionIndex): str
           view?: string;
           adjacent?: { prev?: { ref?: unknown }; next?: { ref?: unknown } };
         };
-        if (parsed?.view === "dialogue") {
+        if (parsed?.view === "dialogue" && !msg.details?.dialogueSourceIds) {
           // A line-only receipt cannot establish source identity after a fork.
-          if (!msg.details?.dialogueSourceIds) return undefined;
-          for (const id of msg.details.dialogueSourceIds) {
-            const line = index.lineById.get(id);
-            if (!line) return undefined;
-            refs.add(formatLine(line));
-          }
+          return undefined;
         }
         if (typeof parsed?.ref === "string") refs.add(parsed.ref);
         if (typeof parsed?.callRef === "string") refs.add(parsed.callRef);
@@ -2789,7 +2802,7 @@ function isStaleAcmReadToolResult(
 ): boolean {
   if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
   if (branchIdx.replacements.has(entry.id)) return false;
-  const msg = entry.message as { toolName?: unknown };
+  const msg = entry.message as { toolName?: unknown; details?: { dialogueSourceIds?: unknown } };
   if (msg.toolName !== "acm_read" && msg.toolName !== "acm_path") return false;
   if (visited.has(entry.id)) return false;
   visited.add(entry.id);
@@ -2799,6 +2812,8 @@ function isStaleAcmReadToolResult(
     effectiveReadPos !== undefined && ownPos !== undefined
       ? Math.min(effectiveReadPos, ownPos)
       : (effectiveReadPos ?? ownPos);
+  const hasDialogueSourceIds = msg.toolName === "acm_path" && Array.isArray(msg.details?.dialogueSourceIds);
+  const readLine = branchIdx.lineById.get(entry.id);
 
   const rawRefs = extractAcmReadSourceRefs(entry, branchIdx);
   if (!rawRefs) return true;
@@ -2812,7 +2827,12 @@ function isStaleAcmReadToolResult(
     if (editPos !== undefined) {
       if (readPos === undefined || editPos > readPos) return true;
     } else if (branchIdx.replacements.has(srcId)) {
-      return true;
+      if (hasDialogueSourceIds && readLine !== undefined) {
+        const globalEditLine = freshness.latestGlobalEditLineByTarget.get(srcId);
+        if (globalEditLine === undefined || globalEditLine > readLine) return true;
+      } else {
+        return true;
+      }
     }
     const srcEntry = branchIdx.byId.get(srcId);
     if (srcEntry && isStaleAcmReadToolResult(srcEntry, branchIdx, freshness, readPos, visited)) {
