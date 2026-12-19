@@ -2494,7 +2494,8 @@ export class AmbientJevCoordinator {
         const tierErrors = rawErrors.slice(-tier.errorsMax).map((err) => clipText(err, tier.errorChars));
         const carriedUserMap: JsonObject = {};
         for (const item of selectCarriedForTier(tierAskRefSet, tier.carriedRefsMax)) {
-          carriedUserMap[item.ref] = clipFlex(item.preview, tier.carriedRefChars);
+          const prior = carriedUserMap[item.ref];
+          carriedUserMap[item.ref] = clipFlex(prior ? prior + "\n" + item.preview : item.preview, tier.carriedRefChars);
         }
         const hasCarriedUserRefs = Object.keys(carriedUserMap).length > 0;
         const tierState: JsonObject = {

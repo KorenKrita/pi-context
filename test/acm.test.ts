@@ -2165,8 +2165,9 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(drops([...details.blocks, ...restore.prepared.blocks])).toBe(false);
   });
 
-  for (const activeOriginal of [false, true]) {
-    test(`source-edited dialogue sends only projected handoff text to classifiers (activeOriginal=${activeOriginal})`, async () => {
+  for (const mode of ["redacted", "original", "both"]) {
+    test(`source-edited dialogue sends only projected handoff text to classifiers (${mode})`, async () => {
+      const activeOriginal = mode !== "redacted";
       const h = createHarness({ ambientJev: { enabled: true, cacheDir: null } });
       const sm = createFakeSession();
       const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
@@ -2194,13 +2195,20 @@ describe("pi-context (ACM time-tree primitives)", () => {
         },
       } };
       const staged = await h.tools.get("acm_graft")!.execute("move", {
-        to: "L4", headline: "move", payload: [{ range: ["L5", "L7"], view: "dialogue" }],
+        to: "L4", headline: "move", payload: [
+          ...(mode === "both" ? [{ ref: "L2" }] : []), { range: ["L5", "L7"], view: "dialogue" },
+        ],
       }, undefined, undefined, ctx);
       expect(staged.details.targetId).toBe(comp.id);
       const result = { role: "toolResult", toolCallId: "move", toolName: "acm_graft", content: staged.content, isError: false };
       sm.append({ type: "message", message: result } as any);
       await h.emit("turn_end", { outcome: "completed", messageEntryId: batch.id, toolResults: [result] }, ctx);
       const state = await departed.promise;
+      if (mode === "both") {
+        expect(state.graft_carried_user_refs.L2).toContain("placeholder");
+        expect(state.graft_carried_user_refs.L2).toContain("defer inventory");
+        return;
+      }
       expect(preflight.carried_verbatim_refs.L2).toBe("placeholder");
       expect(state.graft_carried_user_refs.L2).toBe("placeholder");
       expect(state.user_asks).toContain(activeOriginal ? "defer inventory" : "placeholder");
