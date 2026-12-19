@@ -1004,7 +1004,7 @@ export function visibleUserText(
 export function matchingUserIds(active: ReadonlyMap<string, string>, retained: Set<string>) {
   return (entry: SessionEntry, view: SessionIndex) => {
     if (!active.has(entry.id)) return;
-    if (view.globalEdits?.has(entry.id) === false || active.get(entry.id) === extractNodeText(entry, view.replacements)) {
+    if (view.globalEdits?.has(entry.id) === false || cleanText(active.get(entry.id)!) === cleanText(extractNodeText(entry, view.replacements))) {
       retained.add(entry.id);
     }
   };

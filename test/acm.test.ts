@@ -2192,6 +2192,16 @@ describe("pi-context (ACM time-tree primitives)", () => {
     for (const anchor of anchors.filter(a => a.entryId === old)) expect(anchor.dropsOpenRefs).toContain("L2");
   });
 
+  test("projected request retention compares normalized line endings", async () => {
+    const { matchingUserIds } = await import("../src/coords.js");
+    const sm = createFakeSession();
+    const ask = sm.append({ type: "message", message: { role: "user", content: "defer\r\ninventory" } } as any);
+    const retained = new Set<string>();
+    sm.appendContextEdit(ask.id, { content: "defer\r\ninventory" });
+    matchingUserIds(new Map([[ask.id, "defer\ninventory"]]), retained)(ask, buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch()));
+    expect(retained.has(ask.id)).toBe(true);
+  });
+
   for (const mode of ["redacted", "original", "both"]) {
     test(`source-edited dialogue sends only projected handoff text to classifiers (${mode})`, async () => {
       const activeOriginal = mode !== "redacted";
