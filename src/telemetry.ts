@@ -397,6 +397,7 @@ interface BranchMetrics {
   liveScale: number;
   overheadTokens: number;
   hasBranchUsage: boolean;
+  compactionSnapshot: { id: string; tokens: number } | undefined;
   estimatedTotal: number;
   toolTokensScaled: number;
   assistantTokensScaled: number;
@@ -1187,24 +1188,25 @@ function collectBranchMetrics(
   let sysTokensAtEnd = 0;
   let sysDeltaAfterLastUsage = 0;
   let hasUsageSysBaseline = false;
+  let compactionSnapshot: BranchMetrics["compactionSnapshot"];
   if (hasSystemInput) {
+    const systemTokens = (state: EffectiveSystemState) =>
+      (livePrompt !== undefined ? estimateTextTokens(livePrompt) : estimateEffectiveSystemPromptTokens(state))
+      + estimateEffectiveSystemToolTokens(state, hiddenTools);
     const endState = createEffectiveSystemState();
     const usageState = hasBranchUsage ? createEffectiveSystemState() : null;
     for (const ev of effectiveSystemEvents) {
       applySystemMessageState(endState, ev.msg);
+      if (!hasBranchUsage && ev.pos === compactionRawIdx) {
+        compactionSnapshot = { id: active[0]!.id, tokens: systemTokens(endState) };
+      }
       if (usageState && ev.pos <= lastSegUsageRawIdx) {
         applySystemMessageState(usageState, ev.msg);
         hasUsageSysBaseline = true;
       }
     }
-    const endPromptTokens =
-      livePrompt !== undefined
-        ? livePrompt.length > 0
-          ? estimateTextTokens(livePrompt)
-          : 0
-        : estimateEffectiveSystemPromptTokens(endState);
-    const endToolTokens = estimateEffectiveSystemToolTokens(endState, hiddenTools);
-    sysTokensAtEnd = endPromptTokens + endToolTokens;
+    sysTokensAtEnd = compactionSnapshot && effectiveSystemEvents.length === 1
+      ? compactionSnapshot.tokens : systemTokens(endState);
     if (usageState && hasUsageSysBaseline) {
       const usagePromptTokens = estimateEffectiveSystemPromptTokens(usageState);
       const usageToolTokens = estimateEffectiveSystemToolTokens(usageState, hiddenTools);
@@ -1270,6 +1272,7 @@ function collectBranchMetrics(
     totalSource,
     liveScale,
     overheadTokens,
+    compactionSnapshot,
     hasBranchUsage,
     estimatedTotal,
     footprint,
@@ -1333,6 +1336,9 @@ function evaluateTargetAnchorProjection(
   const targetRawPath = getPathToEntry(m.index.byId, targetEntryId);
   const targetIndex = createBranchIndexView(m.index, targetRawPath);
   const targetEffective = sliceEffectiveBranch(targetRawPath);
+  // An uncalibrated compaction replays the snapshot, not later system additions.
+  const snapshotTokens = m.compactionSnapshot && targetEffective[0]?.id === m.compactionSnapshot.id
+    ? m.compactionSnapshot.tokens : 0;
 
   const targetVisibleEntries: SessionEntry[] = [];
   const retainedUserIds = new Set<string>();
@@ -1381,14 +1387,14 @@ function evaluateTargetAnchorProjection(
     const prefixEnd = targetVisibleEntries.at(-1);
     const segTok = prefixEnd && cumTokensByEndEntryId.get(prefixEnd.id);
     if (segTok !== undefined) {
-      return { targetTokens: segTok, prefixCached: true, retainedUserIds, retained };
+      return { targetTokens: segTok + snapshotTokens, prefixCached: true, retainedUserIds, retained };
     }
     let rawSum = 0;
     for (let i = 0; i < targetVisibleEntries.length; i++) {
       rawSum += m.visibleItems[i]!.tok;
     }
     return {
-      targetTokens: Math.max(m.overheadTokens, m.overheadTokens + Math.round(rawSum * m.liveScale)),
+      targetTokens: snapshotTokens + Math.max(m.overheadTokens, m.overheadTokens + Math.round(rawSum * m.liveScale)),
       prefixCached: true,
       retained,
       retainedUserIds,
@@ -1403,7 +1409,7 @@ function evaluateTargetAnchorProjection(
     addFootprint(retained, e, targetIndex, tok);
   }
   return {
-    targetTokens: Math.max(m.overheadTokens, m.overheadTokens + Math.round(targetRawTokens * m.liveScale)),
+    targetTokens: snapshotTokens + Math.max(m.overheadTokens, m.overheadTokens + Math.round(targetRawTokens * m.liveScale)),
     prefixCached: false,
     retained: { ...retained, tool: Math.round(retained.tool * m.liveScale) },
     retainedUserIds,

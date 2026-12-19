@@ -8359,6 +8359,57 @@ ${shortClosing}`;
     expect(rootU.id).toBeTruthy();
   });
 
+  test("Telemetry retained compaction load excludes later system additions and hidden tools", async () => {
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const sm = createFakeSession();
+    const measure = () => computeEligibleSafeAnchors(sm.getBranch(), sm.entries, sm.sessionId, 200_000,
+      undefined, { hiddenTools: new Set(["hidden"]) });
+    const tail = sm.append({ type: "message", message: { role: "user", content: "kept" } } as any);
+    const comp = sm.append({
+      type: "compaction", summary: "checkpoint", firstKeptEntryId: tail.id, tokensBefore: 8000,
+      systemMessage: { role: "system", sections: { goal: "x".repeat(4000) }, toolsAdded: [
+        { name: "visible", description: "x".repeat(4000) }, { name: "hidden", description: "x".repeat(40_000) },
+      ] },
+    } as any);
+    const kept = measure().totalTokens;
+    expect(kept).toBeGreaterThan(2000);
+    expect(kept).toBeLessThan(3000);
+    sm.append({ type: "message", message: { role: "system", content: "late".repeat(1500) } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "x".repeat(120_000) } } as any);
+    expect(measure().anchors.find(a => a.entryId === comp.id)?.targetTokens).toBe(kept);
+  });
+
+  for (const withSystem of [false, true]) {
+    for (const withUsage of [false, true]) {
+      test(`Telemetry retained compaction load (system=${withSystem}, usage=${withUsage})`, async () => {
+        const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+        const sm = createFakeSession("sess-retained-system");
+        const measure = () => computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000);
+        const tail = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } } as any);
+        const comp = sm.append({
+          type: "compaction", summary: "Checkpoint", firstKeptEntryId: tail.id, tokensBefore: 60_000,
+          systemMessage: withSystem ? { role: "system", content: "S".repeat(12_000) } : undefined,
+        } as any);
+        const kept = measure().totalTokens;
+        if (withSystem) expect(kept).toBeGreaterThanOrEqual(3000);
+        sm.append({ type: "message", message: { role: "user", content: "continue" } } as any);
+        const input = measure().totalTokens;
+        sm.append({
+          type: "message",
+          message: {
+            role: "assistant", stopReason: "stop", content: [{ type: "text", text: "x".repeat(160_000) }],
+            usage: withUsage ? { input, output: 40_000, cacheRead: 0, cacheWrite: 0, totalTokens: input + 40_000 } : undefined,
+          },
+        } as any);
+        const current = measure();
+        expect(current.anchors.find((a) => a.entryId === comp.id)).toMatchObject({
+          targetTokens: kept,
+          shedTokens: current.totalTokens - kept,
+        });
+      });
+    }
+  }
+
   test("Telemetry compaction anchor counts only the projected retained prefix, including graft images", async () => {
     const { makeDurableRef } = await import("../src/coords.js");
     const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
