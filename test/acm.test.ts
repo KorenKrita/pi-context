@@ -29,7 +29,7 @@ import {
 } from "../src/index.js";
 import { collectDepartedPageIds, projectAcmContextWithDiagnostics } from "../src/graft.js";
 import { estimateTextTokens } from "../src/coords.js";
-import { buildPathPayload, buildSearchPayload } from "../src/queries.js";
+import { buildPathPayload, buildSearchPayload, buildTreePayload } from "../src/queries.js";
 import { estimateJevRequestTokens, extractCommonPathBase, shortenHomePath } from "../src/archive-hints.js";
 import { resolveCurrentBoundaryId } from "../src/telemetry.js";
 
@@ -1165,6 +1165,20 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(prepMissing.ok).toBe(false);
     if (prepMissing.ok) throw new Error("expected REF_NOT_FOUND");
     expect(prepMissing.code).toBe("REF_NOT_FOUND");
+  });
+
+  test("acm_tree shared ancestors respect edits on a sibling and later calls", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const root = sm.appendMessage({ role: "user", content: "中".repeat(500), timestamp: 1 });
+    const addTip = () => sm.appendMessage({ role: "user", content: "leaf", timestamp: 2 });
+    addTip();
+    sm.branch(root);
+    addTip();
+    const counts = () => buildTreePayload(buildSessionIndex(sm.getEntries(), sm.getSessionId()), sm.getBranch(), sm.getLeafId())
+      .branches.map(b => b.tokens).sort((a, b) => a - b);
+    expect(counts()).toEqual([351, 351]);
+    sm.appendContextEdit(root, null);
+    expect(counts()).toEqual([1, 351]);
   });
 
   test("10. Review regressions: branch-local context_edit scoping and preserved verbatim indentation after images", async () => {

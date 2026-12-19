@@ -254,6 +254,8 @@ export function buildTreePayload(
     if (!kids || kids.length === 0) tips.push(entry);
   }
 
+  // Only plain messages without edits have branch-independent estimates.
+  const estimates = tips.length > 1 && index.globalEdits?.size === 0 ? new Map<SessionEntry, number>() : undefined;
   const branches = tips.map((tip) => {
     const path = getPathToEntry(index.byId, tip.id);
     const branchIndex = createBranchIndexView(index, path);
@@ -279,7 +281,12 @@ export function buildTreePayload(
       if (!isContentBearingEntry(e)) continue;
       entriesCount++;
       if (!isExcludedBashExecution(e)) {
-        tokens += estimateEntryTokens(e, branchIndex);
+        let count = estimates?.get(e);
+        if (count === undefined) {
+          count = estimateEntryTokens(e, branchIndex);
+          if (e.type === "message") estimates?.set(e, count);
+        }
+        tokens += count;
       }
       if (e.type === "message" && e.message.role === "user") {
         directUserIds.add(e.id);
