@@ -27,7 +27,7 @@ import {
   type AcmGraftDetails,
   type MidTurnBaseline,
 } from "../src/index.js";
-import { collectDepartedPageIds, projectAcmContextWithDiagnostics } from "../src/graft.js";
+import { collectDepartedPageIds, extractVisibleToolResultText, isGraftStagedToolResult, projectAcmContextWithDiagnostics } from "../src/graft.js";
 import { estimateTextTokens } from "../src/coords.js";
 import { buildPathPayload, buildSearchPayload, buildTreePayload } from "../src/queries.js";
 import { estimateJevRequestTokens, extractCommonPathBase, shortenHomePath } from "../src/archive-hints.js";
@@ -2004,6 +2004,26 @@ describe("pi-context (ACM time-tree primitives)", () => {
     if (exclPrep.ok) {
       expect(exclPrep.prepared.estimatedResultTokens).toBeLessThan(1_000);
     }
+  });
+
+  test("tool receipt emptiness follows the visible text extractor, including controls and barriers", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const receipt = (text: string, toolName = "read", details = {}, isError = false) => {
+      const id = sm.appendMessage({ role: "toolResult", toolName, toolCallId: "t", details, isError,
+        content: [{ type: "text", text }], timestamp: 1 });
+      return sm.getEntry(id)!;
+    };
+    const staged = "Graft staged -> L2";
+    const barrier = { postBarrier: { tool: "acm_graft", hasContent: false } };
+    for (const text of ["", "\0\r\n\t\x1f\x7f\x85\x9f\u3000\ufeff", "\u200b", "\0中\r", "😀", staged, `pre\r\n${staged}\npost`]) {
+      for (const row of [receipt(text), receipt(text, "acm_graft"), receipt(text, "other", { status: "staged", target: "L2" }),
+        receipt(text, "codemode", barrier), receipt(text, "codemode", barrier, true)]) {
+        expect(isGraftStagedToolResult(row)).toBe(extractVisibleToolResultText(row).length === 0);
+      }
+    }
+    const mixed = receipt(`pre\r\n${staged}\npost`, "codemode", barrier);
+    expect(extractVisibleToolResultText(mixed)).toBe("pre\npost");
+    expect(isGraftStagedToolResult(mixed, new Map([[mixed.id, ""]]))).toBe(false);
   });
 
   test("viewport counts projected media in active history and retained anchor prefixes", () => {

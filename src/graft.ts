@@ -154,6 +154,13 @@ export function isGraftStagedToolResult(
 ): boolean {
   if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
   if (replacements?.has(entry.id)) return false;
+  const { content, details, toolName } = entry.message;
+  const info = details as { status?: unknown; postBarrier?: { tool?: unknown } } | undefined;
+  // A non-whitespace, non-control character survives cleanText + trim. Leave all
+  // barrier receipts and ambiguous content shapes to the original extractor.
+  if (toolName !== "acm_graft" && info?.status !== "staged" && info?.postBarrier?.tool !== "acm_graft" &&
+      Array.isArray(content) && content.length === 1 && content[0]?.type === "text" &&
+      typeof content[0].text === "string") return !/[^\s\x00-\x1F\x7F-\x9F]/.test(content[0].text);
   return extractVisibleToolResultText(entry, replacements).length === 0;
 }
 
