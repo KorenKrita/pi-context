@@ -2690,6 +2690,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           let index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
           let boundaryBlocksGraft = false;
           if (boundaryDrafts.length > 0) {
+            index.extensionUserIds = ambientJev.extensionUserIds(sm as object, index.sessionId);
             const exposedIds = collectGraftExposedIds(index, pending.prepared.targetId, pending.prepared.blocks);
             const canFlushAll = boundaryDrafts.every((d) => {
               if (d.type === "context_edit") {
