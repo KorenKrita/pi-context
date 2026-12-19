@@ -8,7 +8,11 @@ import {
   buildSessionIndex,
   cleanText,
   collectCarriedUserIdsInBlocks,
+  matchingUserIds,
+  visibleUserText,
+  visitVisibleUsers,
   createBranchIndexView,
+  dialogueSourceView,
   entryRole,
   extractNodeEffects,
   extractNodeText,
@@ -962,7 +966,7 @@ function extractLatestSettledHumanTurn(
       if (!carriedUid || index.hiddenIds.has(carriedUid)) continue;
       const uEntry = index.byId.get(carriedUid);
       if (!uEntry || uEntry.type !== "message" || uEntry.message.role !== "user") continue;
-      const rawText = extractNodeText(uEntry, index.replacements);
+      const rawText = visibleUserText(index, [e]).get(carriedUid) ?? "";
       if (!rawText.trim() || isSyntheticUserPrompt(rawText)) continue;
       userPositions.push({ idx: i, entry: uEntry, text: rawText, isGrafted: true, summaryId: e.id });
     }
@@ -1318,26 +1322,8 @@ export class AmbientJevCoordinator {
     if (st.turnTags.size === 0) return [];
     const effective = sliceEffectiveBranch(activeBranch);
 
-    // Collect visible user entries along activeBranch (direct + carried verbatim in branch_summary)
-    const visibleUserIds: string[] = [];
-    const seen = new Set<string>();
-    const addUser = (uid: string) => {
-      if (seen.has(uid) || index.hiddenIds.has(uid)) return;
-      const e = index.byId.get(uid);
-      if (!e || e.type !== "message" || e.message.role !== "user") return;
-      seen.add(uid);
-      visibleUserIds.push(uid);
-    };
-    for (const e of effective) {
-      if (index.hiddenIds.has(e.id)) continue;
-      if (e.type === "message" && e.message.role === "user") {
-        addUser(e.id);
-      } else if (e.type === "branch_summary") {
-        const carried = new Set<string>();
-        collectCarriedUserIdsInGraft(index, e, carried);
-        for (const uid of carried) addUser(uid);
-      }
-    }
+    const visible = visibleUserText(index, effective);
+    const visibleUserIds = [...visible.keys()];
 
     const directEffectiveIds = new Set<string>();
     for (const e of effective) {
@@ -1361,8 +1347,7 @@ export class AmbientJevCoordinator {
       const kinds = extractOpenKinds(rec);
       if (kinds.length === 0) continue;
       const line = index.lineById.get(uid) ?? rec.line;
-      const entry = index.byId.get(uid);
-      const freshPreview = entry ? previewText(cleanText(extractNodeText(entry, index.replacements)), 72) : rec.preview;
+      const freshPreview = previewText(cleanText(visible.get(uid)!), 72);
       if (!freshPreview) continue;
       for (const kind of kinds) {
         if (resolvedKeys.has(openItemKey(uid, kind))) continue;
@@ -1771,7 +1756,7 @@ export class AmbientJevCoordinator {
     );
     const humanDropped = rawDropped.filter((d) => {
       if (st.extensionUserIds.has(d.entryId)) return false;
-      const txt = extractNodeText(d.entry, params.index.replacements);
+      const txt = d.text;
       return txt.trim().length > 0 && !isSyntheticUserPrompt(txt);
     });
 
@@ -1858,12 +1843,13 @@ export class AmbientJevCoordinator {
           carriedRaw.push({ ref: lineStr, text: extractNodeText(entry, targetIndex.replacements) });
         }
       } else if (blk.kind === "verbatim_range" && carriedRaw.length < MAX_PREFLIGHT_CARRIED) {
+        const view = dialogueSourceView(targetIndex, blk.source);
         for (const r of blk.refs) {
           if (carriedRaw.length >= MAX_PREFLIGHT_CARRIED) break;
-          const lineStr = resolveDurableRefLine(r, targetIndex);
-          const entry = lineStr ? targetIndex.byId.get(r.entryId) : undefined;
-          if (lineStr && entry && !targetIndex.hiddenIds.has(entry.id) && entryRole(entry) === "user") {
-            carriedRaw.push({ ref: lineStr, text: extractNodeText(entry, targetIndex.replacements) });
+          const lineStr = resolveDurableRefLine(r, view);
+          const entry = lineStr ? view.byId.get(r.entryId) : undefined;
+          if (lineStr && entry && !view.hiddenIds.has(entry.id) && entryRole(entry) === "user") {
+            carriedRaw.push({ ref: lineStr, text: extractNodeText(entry, view.replacements) });
           }
         }
       }
@@ -1874,33 +1860,11 @@ export class AmbientJevCoordinator {
     const knownOpenDropped = candidateDropped.filter((d) => activeOpenIds.has(d.entryId));
     const untaggedDropped = candidateDropped.filter((d) => !activeOpenIds.has(d.entryId));
     const effectiveBranch = sliceEffectiveBranch(params.activeBranch);
-    const timelineUsersByLine = new Map<number, { ref: string; line: number; text: string }>();
-    const addTimelineUser = (entry: SessionEntry) => {
-      if (params.index.hiddenIds.has(entry.id) || st.extensionUserIds.has(entry.id)) return;
-      const txt = extractNodeText(entry, params.index.replacements).trim();
-      if (!txt || isSyntheticUserPrompt(txt)) return;
-      const ln = params.index.lineById.get(entry.id);
-      if (ln !== undefined && !timelineUsersByLine.has(ln)) {
-        timelineUsersByLine.set(ln, { ref: formatLine(ln), line: ln, text: txt });
-      }
-    };
-    for (const e of effectiveBranch) {
-      if (params.index.hiddenIds.has(e.id)) continue;
-      if (e.type === "message" && e.message.role === "user") {
-        addTimelineUser(e);
-      } else if (e.type === "branch_summary") {
-        const carriedIds = new Set<string>();
-        collectCarriedUserIdsInGraft(params.index, e, carriedIds);
-        for (const id of carriedIds) {
-          const carriedEntry = params.index.byId.get(id);
-          if (carriedEntry) addTimelineUser(carriedEntry);
-        }
-      }
-    }
-    for (const d of candidateDropped) {
-      addTimelineUser(d.entry);
-    }
-    const timelineUsers = [...timelineUsersByLine.values()].sort((a, b) => a.line - b.line);
+    const timelineUsers = [...visibleUserText(params.index, effectiveBranch)].flatMap(([id, text]) => {
+      const line = params.index.lineById.get(id);
+      if (line === undefined || st.extensionUserIds.has(id) || !text.trim() || isSyntheticUserPrompt(text)) return [];
+      return [{ ref: formatLine(line), line, text: text.trim() }];
+    }).sort((a, b) => a.line - b.line);
     type DroppedTurnData = {
       userText: string;
       replyText: string;
@@ -1911,7 +1875,7 @@ export class AmbientJevCoordinator {
       const existing = droppedTextCache.get(d.entryId);
       if (existing) return existing;
       const computed: DroppedTurnData = {
-        userText: extractNodeText(d.entry, params.index.replacements),
+        userText: d.text,
         replyText: extractDroppedTurnReply(d.entryId, effectiveBranch, params.index),
         nextUser: timelineUsers.find((u) => u.line > d.line),
       };
@@ -2074,17 +2038,14 @@ export class AmbientJevCoordinator {
           : droppedSample;
       if (missedItems.length > 0) {
       const excerpts = missedItems
-        .map((d) => `${d.ref}: "${clipText(extractNodeText(d.entry, params.index.replacements), 120)}"`)
+        .map((d) => `${d.ref}: "${clipText(d.text, 120)}"`)
         .join("; ");
+      const missed = new Map(missedItems.map(d => [d.entryId, d.text]));
       const keepingAnchor = params.eligibleAnchors.find((a) => {
         const targetRawPath = getPathToEntry(params.index.byId, a.entryId);
         const targetIndex = createBranchIndexView(params.index, targetRawPath);
         const retained = new Set<string>();
-        for (const e of sliceEffectiveBranch(targetRawPath)) {
-          if (targetIndex.hiddenIds.has(e.id)) continue;
-          if (e.type === "message" && e.message.role === "user") retained.add(e.id);
-          else if (e.type === "branch_summary") collectCarriedUserIdsInGraft(targetIndex, e, retained);
-        }
+        visitVisibleUsers(targetIndex, sliceEffectiveBranch(targetRawPath), matchingUserIds(missed, retained));
         return missedItems.every((d) => retained.has(d.entryId));
       });
       const anchorHint = keepingAnchor
@@ -2196,9 +2157,13 @@ export class AmbientJevCoordinator {
     }
     const effective = sliceEffectiveBranch(path);
     const exclusiveIds = new Set(path.slice(startIdx).map((e) => e.id));
-    const carriedUserRefSet = new Set(
-      (params.graftCarriedUserRefs ?? []).map((item) => item.ref).filter((r): r is string => Boolean(r)),
-    );
+    const visible = visibleUserText(branchView, effective);
+    const carriedUserRefSet = new Set<string>();
+    for (const { ref, preview } of params.graftCarriedUserRefs ?? []) {
+      const line = parseLineRef(ref);
+      const uid = line === null ? undefined : index.idByLine.get(line);
+      if (uid && visible.get(uid)?.trim() === preview) carriedUserRefSet.add(ref);
+    }
     const formatEntryRef = (uid: string): string => {
       const uLine = index.lineById.get(uid);
       return uLine !== undefined ? formatLine(uLine) : uid;
@@ -2206,10 +2171,10 @@ export class AmbientJevCoordinator {
 
     const userAskEntries: Array<{ ref: string; text: string }> = [];
     const seenAskRefs = new Set<string>();
-    const addUserAsk = (uid: string, entry: SessionEntry) => {
+    const addUserAsk = (uid: string) => {
       const ref = formatEntryRef(uid);
       if (seenAskRefs.has(ref)) return;
-      const txt = extractNodeText(entry, branchView.replacements);
+      const txt = visible.get(uid) ?? "";
       if (!txt.trim() || isSyntheticUserPrompt(txt)) return;
       seenAskRefs.add(ref);
       userAskEntries.push({ ref, text: txt });
@@ -2339,7 +2304,7 @@ export class AmbientJevCoordinator {
     let fallbackConclusion = "";
 
     for (const seg of segments) {
-      const segAsks: Array<{ uid: string; entry: SessionEntry }> = [];
+      const segAsks: string[] = [];
       let segSettled = "";
       let segFallback = "";
       const segErrTracker = createToolErrorTracker<string>();
@@ -2355,7 +2320,7 @@ export class AmbientJevCoordinator {
       for (const e of seg.entries) {
         if (branchView.hiddenIds.has(e.id) || isExcludedBashExecution(e)) continue;
         if (e.type === "message" && e.message.role === "user") {
-          segAsks.push({ uid: e.id, entry: e });
+          segAsks.push(e.id);
           if (carriedUserRefSet.has(formatEntryRef(e.id))) handedOffId = e.id;
           continue;
         }
@@ -2365,12 +2330,7 @@ export class AmbientJevCoordinator {
           const carriedList = [...carried]
             .filter((uid) => !branchView.hiddenIds.has(uid))
             .sort((a, b) => (index.lineById.get(a) ?? 0) - (index.lineById.get(b) ?? 0));
-          for (const uid of carriedList) {
-            const uEntry = index.byId.get(uid);
-            if (uEntry && uEntry.type === "message" && uEntry.message.role === "user") {
-              segAsks.push({ uid, entry: uEntry });
-            }
-          }
+          segAsks.push(...carriedList);
           const activeCarriedUid = resolveCarriedActiveUserId(e, branchView, index);
           if (
             (activeCarriedUid && carriedUserRefSet.has(formatEntryRef(activeCarriedUid))) ||
@@ -2400,12 +2360,12 @@ export class AmbientJevCoordinator {
       if (seenSettledReply && !segSettled && handedOffId !== null) {
         // Drop the handed-off unsettled turn and its preflight rejection errors, while preserving any
         // independent uncarried historical asks that were explicitly carried in the same summary (A4).
-        for (const a of segAsks) {
-          if (!carriedUserRefSet.has(formatEntryRef(a.uid))) addUserAsk(a.uid, a.entry);
+        for (const uid of segAsks) {
+          if (!carriedUserRefSet.has(formatEntryRef(uid))) addUserAsk(uid);
         }
         continue;
       }
-      for (const a of segAsks) addUserAsk(a.uid, a.entry);
+      for (const uid of segAsks) addUserAsk(uid);
       for (const err of segErrTracker.getUnresolved()) rawErrors.push(err.payload);
       if (segFallback) fallbackConclusion = segFallback;
       if (segSettled) {

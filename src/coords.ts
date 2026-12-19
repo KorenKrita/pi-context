@@ -964,6 +964,37 @@ export function isSyntheticUserPrompt(rawPrompt: string): boolean {
   return SYNTHETIC_USER_PROMPT_PATTERNS.some((re) => re.test(userBody));
 }
 
+type UserVisitor = (entry: SessionEntry, view: SessionIndex) => void;
+type UserCollector = Set<string> | UserVisitor;
+
+export function visitVisibleUsers(index: SessionIndex, effective: readonly SessionEntry[], visit: UserVisitor): void {
+  for (const entry of effective) {
+    if (index.hiddenIds.has(entry.id)) continue;
+    if (entry.type === "message" && entry.message.role === "user") visit(entry, index);
+    else if (entry.type === "branch_summary") collectCarriedUserIdsInGraft(index, entry, visit);
+  }
+}
+
+// A user can be quoted through multiple source views. Prefer the branch's own version
+// only when it really appears; never reconstruct a missing version from its ID.
+export function visibleUserText(index: SessionIndex, effective: readonly SessionEntry[]): Map<string, string> {
+  const users = new Map<string, string>();
+  visitVisibleUsers(index, effective, (entry, view) => {
+    const text = extractNodeText(entry, view.replacements);
+    if (!users.has(entry.id) || view.replacements.get(entry.id) === index.replacements.get(entry.id)) users.set(entry.id, text);
+  });
+  return users;
+}
+
+export function matchingUserIds(active: ReadonlyMap<string, string>, retained: Set<string>) {
+  return (entry: SessionEntry, view: SessionIndex) => {
+    if (!active.has(entry.id)) return;
+    if (view.globalEdits?.has(entry.id) === false || active.get(entry.id) === extractNodeText(entry, view.replacements)) {
+      retained.add(entry.id);
+    }
+  };
+}
+
 /**
  * Recursively collects all non-hidden user entry IDs carried verbatim by an `acm_graft`
  * `branch_summary` entry under `index`'s branch-local visibility.
@@ -971,7 +1002,7 @@ export function isSyntheticUserPrompt(rawPrompt: string): boolean {
 export function collectCarriedUserIdsInGraft(
   index: SessionIndex,
   graftEntry: SessionEntry,
-  out: Set<string> | undefined,
+  out: UserCollector | undefined,
   visited = new Set<string>(),
   dialogue = false,
   synthesis?: string[],
@@ -992,7 +1023,7 @@ type CarriedBlock = { kind?: string; text?: string; ref?: DurableRef; refs?: Dur
 export function collectCarriedUserIdsInBlocks(
   index: SessionIndex,
   blocks: readonly CarriedBlock[],
-  out: Set<string> | undefined,
+  out: UserCollector | undefined,
   synthesis?: string[],
   visited = new Set<string>(),
   dialogue = false,
@@ -1001,7 +1032,9 @@ export function collectCarriedUserIdsInBlocks(
     if (!resolveDurableRefLine(ref, view)) return;
     const target = view.byId.get(ref.entryId);
     if (target?.type === "message" && target.message.role === "user") {
-      if (out && (!inDialogue || dialogueText(target, view)?.role === "user")) out.add(target.id);
+      if (!out || (inDialogue && dialogueText(target, view)?.role !== "user")) return;
+      if (typeof out === "function") out(target, view);
+      else out.add(target.id);
     } else if (target?.type === "branch_summary") {
       collectCarriedUserIdsInGraft(view, target, out, visited, inDialogue, synthesis);
     }

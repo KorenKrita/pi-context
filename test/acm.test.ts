@@ -2126,6 +2126,92 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(select(["L2"]).ok).toBe(false);
   });
 
+  test("source-edited dialogue cannot keep an open ask by ID alone", async () => {
+    const { buildProjectedContent, collectDroppedUserEntries } = await import("../src/graft.js");
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const sm = createFakeSession();
+    const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+    const index = () => buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch());
+    const ask = user("defer inventory"); // L2
+    const kept = user("keep this"); // L3
+    const comp = sm.append({ type: "compaction", firstKeptEntryId: kept.id, summary: "base", tokensBefore: 100 } as any); // L4
+    const inner = prepareGraft(index(), sm.getBranch(), "L4", "prior", [{ ref: "L2" }]);
+    if (!inner.ok) throw Error(inner.message);
+    sm.branchWithSummary(comp.id, "prior", { kind: "acm_graft", blocks: inner.prepared.blocks }); // L5
+    sm.appendContextEdit(ask.id, { content: "placeholder" });
+    user("visible"); // L7
+    const outer = prepareGraft(index(), sm.getBranch(), "L4", "outer", [{ range: ["L5", "L7"], view: "dialogue" }]);
+    if (!outer.ok) throw Error(outer.message);
+    const details: AcmGraftDetails = { kind: "acm_graft", version: 1, target: "L4", targetId: comp.id,
+      preserveVm: false, origin: null, blocks: outer.prepared.blocks };
+    const old = sm.branchWithSummary(comp.id, "outer", details); // L8
+    const projection = JSON.stringify(buildProjectedContent(details, index()));
+    expect(projection).toContain("placeholder");
+    expect(projection).not.toContain("defer inventory");
+    const sameVersion = collectDroppedUserEntries(index(), sm.getBranch(), comp.id, details.blocks);
+    expect(sameVersion.some(d => d.entryId === ask.id)).toBe(false);
+    const restore = prepareGraft(index(), sm.getBranch(), "L8", "restore", [{ ref: "L2" }]);
+    if (!restore.ok) throw Error(restore.message);
+    sm.branchWithSummary(old, "restore", { kind: "acm_graft", blocks: restore.prepared.blocks });
+    user("x".repeat(120_000));
+    const phase = (open: boolean) => computeEligibleSafeAnchors(sm.getBranch(), sm.entries, sm.sessionId, 100_000,
+      { priorSlot2EntryId: old, openItems: open ? [{ entryId: ask.id, line: 2, ref: "L2", preview: "defer inventory", kind: "deferred" }] : [] })
+      .anchors.find(a => a.slot === "clean_phase_boundary")?.entryId;
+    expect(phase(false)).toBe(old);
+    expect(phase(true)).not.toBe(old);
+    const drops = (blocks: AcmGraftDetails["blocks"]) => collectDroppedUserEntries(index(), sm.getBranch(), comp.id, blocks)
+      .some(d => d.entryId === ask.id);
+    expect(drops(details.blocks)).toBe(true);
+    expect(drops([...details.blocks, ...restore.prepared.blocks])).toBe(false);
+  });
+
+  for (const activeOriginal of [false, true]) {
+    test(`source-edited dialogue sends only projected handoff text to classifiers (activeOriginal=${activeOriginal})`, async () => {
+      const h = createHarness({ ambientJev: { enabled: true, cacheDir: null } });
+      const sm = createFakeSession();
+      const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+      const ask = user("defer inventory"); // L2
+      const kept = user("keep this");
+      const comp = sm.append({ type: "compaction", firstKeptEntryId: kept.id, summary: "base", tokensBefore: 100 } as any); // L4
+      const inner = sm.branchWithSummary(comp.id, "prior", { kind: "acm_graft", blocks: [
+        { kind: "verbatim", ref: { sessionId: sm.sessionId, entryId: ask.id, line: 2 } },
+      ] }); // L5
+      sm.appendContextEdit(ask.id, { content: "placeholder" });
+      sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] } } as any); // L7
+      if (activeOriginal) sm.leafId = inner;
+      user("next task");
+      const batch = sm.append({ type: "message", message: { role: "assistant", content: [
+        { type: "toolCall", id: "move", name: "acm_graft", arguments: {} },
+      ] } } as any);
+      let preflight: any;
+      const departed = Promise.withResolvers<any>();
+      const ctx = { sessionManager: sm, model: { contextWindow: 200_000 }, modelRegistry: {
+        findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
+        classify: async (_: unknown, req: any) => {
+          if (req.questions.branch_status) departed.resolve(req.state);
+          if (req.questions.dropped_has_open_obligation) preflight = req.state;
+          return { stopReason: "stop", answers: { dropped_has_open_obligation: { type: "bool", probability: 0.1 } } };
+        },
+      } };
+      const staged = await h.tools.get("acm_graft")!.execute("move", {
+        to: "L4", headline: "move", payload: [{ range: ["L5", "L7"], view: "dialogue" }],
+      }, undefined, undefined, ctx);
+      expect(staged.details.targetId).toBe(comp.id);
+      const result = { role: "toolResult", toolCallId: "move", toolName: "acm_graft", content: staged.content, isError: false };
+      sm.append({ type: "message", message: result } as any);
+      await h.emit("turn_end", { outcome: "completed", messageEntryId: batch.id, toolResults: [result] }, ctx);
+      const state = await departed.promise;
+      expect(state.graft_carried_user_refs.L2).toBe("placeholder");
+      expect(state.user_asks).toContain(activeOriginal ? "defer inventory" : "placeholder");
+      if (activeOriginal) {
+        expect(preflight.dropped_user_turns.L2.user).toBe("defer inventory");
+      } else {
+        expect(JSON.stringify([preflight, state])).not.toContain("defer inventory");
+        expect(preflight.dropped_user_turns.L2).toBeUndefined();
+      }
+    });
+  }
+
   test("nested dialogue anchor retains only users visible through its source, even when another path restores them", async () => {
     const { buildProjectedContent, collectDroppedUserEntries } = await import("../src/graft.js");
     const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");

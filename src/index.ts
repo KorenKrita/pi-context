@@ -2839,18 +2839,14 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 ? getPathToEntry(preCommitIndex.byId, pending.prepared.targetId)
                 : [];
               const targetView = createBranchIndexView(preCommitIndex, targetRawPath);
-              const carriedUserIds = new Set<string>();
               const synthesis: string[] = [];
-              collectCarriedUserIdsInBlocks(targetView, pending.prepared.blocks, carriedUserIds, synthesis);
-              const graftCarriedUserRefs: Array<{ ref: string; preview: string }> = [];
-              for (const uid of carriedUserIds) {
-                const entry = targetView.byId.get(uid);
-                const line = targetView.lineById.get(uid);
-                if (!entry || line === undefined) continue;
-                const txt = extractNodeText(entry, targetView.replacements).trim();
-                if (!txt || isSyntheticUserPrompt(txt)) continue;
-                graftCarriedUserRefs.push({ ref: formatLine(line), preview: txt });
-              }
+              const carried = new Map<string, string>();
+              collectCarriedUserIdsInBlocks(targetView, pending.prepared.blocks, (entry, view) => {
+                const line = view.lineById.get(entry.id);
+                const txt = extractNodeText(entry, view.replacements).trim();
+                if (line !== undefined && txt && !isSyntheticUserPrompt(txt)) carried.set(formatLine(line), txt);
+              }, synthesis);
+              const graftCarriedUserRefs = Array.from(carried, ([ref, preview]) => ({ ref, preview }));
               const synthesisOnlyText = synthesis.map(text => text.trim()).filter(Boolean).join("\n\n");
               ambientJev.scheduleDepartedBranchIndexing({
                 smKey: sm as object,

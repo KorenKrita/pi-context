@@ -6,6 +6,9 @@ import {
   buildSessionIndex,
   cleanText,
   collectCarriedUserIdsInBlocks,
+  matchingUserIds,
+  visibleUserText,
+  visitVisibleUsers,
   collectCarriedUserIdsInGraft,
   createBranchIndexView,
   dialogueSourceView,
@@ -402,51 +405,21 @@ export function collectDroppedUserEntries(
   activeBranch: readonly SessionEntry[],
   targetId: string | null,
   blocks: readonly GraftBlock[],
-): Array<{ entry: SessionEntry; entryId: string; line: number; ref: string }> {
-  const effectiveActive = sliceEffectiveBranch(activeBranch);
-
-  // Build set of user entry IDs that remain visible under the target branch's actual projection
-  // (direct ancestry, surviving grafts, and new verbatim blocks resolved against targetIndex).
+): Array<{ entry: SessionEntry; entryId: string; line: number; ref: string; text: string }> {
+  const active = visibleUserText(index, sliceEffectiveBranch(activeBranch));
   const targetRawPath = targetId ? getPathToEntry(index.byId, targetId) : [];
   const targetIndex = createBranchIndexView(index, targetRawPath);
-  const retainedUserIds = new Set<string>();
-  if (targetRawPath.length > 0) {
-    const targetPath = sliceEffectiveBranch(targetRawPath);
-    for (const e of targetPath) {
-      if (targetIndex.hiddenIds.has(e.id)) continue;
-      if (e.type === "message" && e.message.role === "user") {
-        retainedUserIds.add(e.id);
-      } else if (e.type === "branch_summary") {
-        collectCarriedUserIdsInGraft(targetIndex, e, retainedUserIds);
-      }
-    }
-  }
+  const retained = new Set<string>();
+  const retain = matchingUserIds(active, retained);
+  visitVisibleUsers(targetIndex, sliceEffectiveBranch(targetRawPath), retain);
+  collectCarriedUserIdsInBlocks(targetIndex, blocks, retain);
 
-  // Add user entry IDs carried verbatim by the new graft's blocks under targetIndex visibility.
-  collectCarriedUserIdsInBlocks(targetIndex, blocks, retainedUserIds);
-
-  // Collect all user entries visible on activeBranch that are NOT retained.
-  const seenDropped = new Set<string>();
-  const dropped: Array<{ entry: SessionEntry; entryId: string; line: number; ref: string }> = [];
-  const considerUserId = (userId: string) => {
-    if (retainedUserIds.has(userId) || seenDropped.has(userId) || index.hiddenIds.has(userId)) return;
-    const entry = index.byId.get(userId);
-    const line = index.lineById.get(userId);
-    if (!entry || line === undefined) return;
-    if (entry.type !== "message" || entry.message.role !== "user") return;
-    seenDropped.add(userId);
-    dropped.push({ entry, entryId: userId, line, ref: formatLine(line) });
-  };
-
-  for (const entry of effectiveActive) {
-    if (index.hiddenIds.has(entry.id)) continue;
-    if (entry.type === "message" && entry.message.role === "user") {
-      considerUserId(entry.id);
-    } else if (entry.type === "branch_summary") {
-      const carried = new Set<string>();
-      collectCarriedUserIdsInGraft(index, entry, carried);
-      for (const uid of carried) considerUserId(uid);
-    }
+  const dropped = [];
+  for (const [entryId, text] of active) {
+    if (retained.has(entryId)) continue;
+    const entry = index.byId.get(entryId);
+    const line = index.lineById.get(entryId);
+    if (entry && line !== undefined) dropped.push({ entry, entryId, line, ref: formatLine(line), text });
   }
 
   dropped.sort((a, b) => a.line - b.line);

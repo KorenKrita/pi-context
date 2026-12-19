@@ -4,6 +4,8 @@ import { sanitizeMetricText } from "./metrics.js";
 import {
   buildSessionIndex,
   cleanText,
+  matchingUserIds,
+  visibleUserText,
   collectCarriedUserIdsInGraft,
   createBranchIndexView,
   entryRole,
@@ -1326,6 +1328,7 @@ function evaluateTargetAnchorProjection(
   m: BranchMetrics,
   targetEntryId: string,
   cumTokensByEndEntryId: ReadonlyMap<string, number>,
+  activeUsers: ReadonlyMap<string, string>,
 ) {
   const targetRawPath = getPathToEntry(m.index.byId, targetEntryId);
   const targetIndex = createBranchIndexView(m.index, targetRawPath);
@@ -1333,13 +1336,11 @@ function evaluateTargetAnchorProjection(
 
   const targetVisibleEntries: SessionEntry[] = [];
   const retainedUserIds = new Set<string>();
+  const retain = matchingUserIds(activeUsers, retainedUserIds);
   for (const e of targetEffective) {
     if (targetIndex.hiddenIds.has(e.id)) continue;
-    if (e.type === "message" && e.message.role === "user") {
-      retainedUserIds.add(e.id);
-    } else if (e.type === "branch_summary") {
-      collectCarriedUserIdsInGraft(targetIndex, e, retainedUserIds);
-    }
+    if (e.type === "message" && e.message.role === "user") retain(e, targetIndex);
+    else if (e.type === "branch_summary") collectCarriedUserIdsInGraft(targetIndex, e, retain);
     if (!isContentBearingEntry(e) || isExcludedBashExecution(e) || isUnreplayedAssistant(e)) continue;
     targetVisibleEntries.push(e);
   }
@@ -1465,15 +1466,7 @@ function selectSafeAnchorsFromMetrics(
     ambient?.currentPromptUserId !== undefined
       ? (ambient.currentPromptUserId ?? undefined)
       : findLatestVisibleUserEntry(m.index, effectiveActive)?.entry.id;
-  const activeUserIds = new Set<string>();
-  for (const e of effectiveActive) {
-    if (m.index.hiddenIds.has(e.id)) continue;
-    if (e.type === "message" && e.message.role === "user") {
-      activeUserIds.add(e.id);
-    } else if (e.type === "branch_summary") {
-      collectCarriedUserIdsInGraft(m.index, e, activeUserIds);
-    }
-  }
+  const activeUsers = visibleUserText(m.index, effectiveActive);
   const anchors: SafeAnchorRecommendation[] = [];
   const usedEntryIds = new Set<string>();
 
@@ -1502,11 +1495,9 @@ function selectSafeAnchorsFromMetrics(
       }
     }
     let droppedUserTurns = 0;
-    for (const uid of activeUserIds) {
+    for (const [uid, text] of activeUsers) {
       if (retainedUserIds.has(uid) || uid === currentUserEntryId) continue;
-      const uEntry = m.index.byId.get(uid);
-      if (!uEntry || m.index.hiddenIds.has(uid)) continue;
-      if (isSyntheticUserPrompt(extractNodeText(uEntry, m.index.replacements))) continue;
+      if (isSyntheticUserPrompt(text)) continue;
       droppedUserTurns++;
     }
     const shedToolTokens = Math.min(shedTokens, rawTool);
@@ -1517,7 +1508,7 @@ function selectSafeAnchorsFromMetrics(
   // Slot 1: before_current_turn (keeps prior lineage, sheds trailing work)
   const bct = resolveBeforeCurrentTurnTarget(m.index, branch);
   if (bct.targetId && bct.targetDisplay !== "root" && isSafeGraftTarget(m.index.byId, bct.targetId).safe) {
-    const proj = evaluateTargetAnchorProjection(m, bct.targetId, cumTokensByEndEntryId);
+    const proj = evaluateTargetAnchorProjection(m, bct.targetId, cumTokensByEndEntryId, activeUsers);
     const targetTokens = proj.targetTokens;
     const shedTokens = Math.max(0, m.totalTokens - targetTokens);
     const midTurnHeavy = isMidTurn && (lastSeg.scaledTokens >= 25_000 || m.currentTurnSteps.length >= 6);
@@ -1583,7 +1574,7 @@ function selectSafeAnchorsFromMetrics(
       if (shed < minShedTokens || target > maxTargetTokens || rank(i, target, shed).score <= bestScore) continue;
     }
     if (!isSafeGraftTarget(m.index.byId, entryId).safe) continue;
-    const proj = evaluateTargetAnchorProjection(m, entryId, cumTokensByEndEntryId);
+    const proj = evaluateTargetAnchorProjection(m, entryId, cumTokensByEndEntryId, activeUsers);
     const targetTokens = proj.targetTokens;
     const shedTokens = Math.max(0, m.totalTokens - targetTokens);
     if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
@@ -1639,7 +1630,7 @@ function selectSafeAnchorsFromMetrics(
     if (!entry || entry.type !== "branch_summary") continue;
     if (usedEntryIds.has(seg.endEntryId)) continue;
     if (!isSafeGraftTarget(m.index.byId, seg.endEntryId).safe) continue;
-    const proj = evaluateTargetAnchorProjection(m, seg.endEntryId, cumTokensByEndEntryId);
+    const proj = evaluateTargetAnchorProjection(m, seg.endEntryId, cumTokensByEndEntryId, activeUsers);
     const targetTokens = proj.targetTokens;
     const shedTokens = Math.max(0, m.totalTokens - targetTokens);
     if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
