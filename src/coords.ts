@@ -745,7 +745,7 @@ export function extractNodePageIds(
   return [...ids];
 }
 
-const CJK_CHAR_RE = /[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/g;
+const CJK_PRESENT = /[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
 
 /**
  * CJK-aware token heuristic (~0.7 tokens per CJK/full-width char, ~0.25 per ASCII/code char).
@@ -753,8 +753,14 @@ const CJK_CHAR_RE = /[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/g;
  */
 export function estimateTextTokens(text: string): number {
   if (!text) return 0;
-  const cjk = text.match(CJK_CHAR_RE)?.length ?? 0;
-  if (cjk === 0) return Math.ceil(text.length / 4);
+  const first = text.search(CJK_PRESENT);
+  if (first < 0) return Math.ceil(text.length / 4);
+  // Match the existing UTF-16 ranges without allocating one match per character.
+  let cjk = 1;
+  for (let i = first + 1; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if ((c >= 0x3000 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)) cjk++;
+  }
   const other = text.length - cjk;
   return Math.ceil(cjk * 0.7 + other * 0.25);
 }

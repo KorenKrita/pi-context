@@ -28,6 +28,7 @@ import {
   type MidTurnBaseline,
 } from "../src/index.js";
 import { collectDepartedPageIds, projectAcmContextWithDiagnostics } from "../src/graft.js";
+import { estimateTextTokens } from "../src/coords.js";
 import { buildPathPayload, buildSearchPayload } from "../src/queries.js";
 import { estimateJevRequestTokens, extractCommonPathBase, shortenHomePath } from "../src/archive-hints.js";
 import { resolveCurrentBoundaryId } from "../src/telemetry.js";
@@ -185,6 +186,12 @@ function createHarness(opts?: Parameters<typeof createAcmExtension>[0]) {
 }
 
 describe("pi-context (ACM time-tree primitives)", () => {
+  test("UTF-16 token estimates preserve CJK range endpoints, surrogate pairs and mixed text", () => {
+    for (const text of ["", "\u2fff\u3000\u9fff\ua000", "\uf8ff\uf900\ufaff\ufb00", "\ufeff\uff00\uffef\ufff0", "😀\ud800中\udc00", "中文 a".repeat(300)]) {
+      const cjk = text.match(/[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/g)?.length ?? 0;
+      expect(estimateTextTokens(text)).toBe(Math.ceil(cjk * 0.7 + (text.length - cjk) * 0.25));
+    }
+  });
   test("1. L<n> coordinates map 1-indexed JSONL lines, root preserves setup entries, and unsafe toolCall targets are rejected", () => {
     const sm = createFakeSession("sess-coords");
     const setupModel = sm.append({ type: "model_change", provider: "test", modelId: "m1" } as any);
