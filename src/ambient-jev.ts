@@ -1833,7 +1833,6 @@ export class AmbientJevCoordinator {
     const targetRawPath = params.prepared.targetId ? getPathToEntry(params.index.byId, params.prepared.targetId) : [];
     const targetIndex = createBranchIndexView(params.index, targetRawPath);
     const synthParts: string[] = [];
-    collectCarriedUserIdsInBlocks(targetIndex, params.prepared.blocks, undefined, synthParts);
     const carriedRaw: Array<{ ref: string; text: string }> = [];
     for (const blk of params.prepared.blocks) {
       if (blk.kind === "verbatim" && carriedRaw.length < MAX_PREFLIGHT_CARRIED) {
@@ -1854,6 +1853,15 @@ export class AmbientJevCoordinator {
         }
       }
     }
+    // Fill remaining evidence slots from nested quotes without displacing explicit refs.
+    collectCarriedUserIdsInBlocks(targetIndex, params.prepared.blocks, (entry, view) => {
+      if (carriedRaw.length >= MAX_PREFLIGHT_CARRIED) return;
+      const line = view.lineById.get(entry.id);
+      if (line === undefined) return;
+      const ref = formatLine(line);
+      const text = extractNodeText(entry, view.replacements);
+      if (!carriedRaw.some(item => item.ref === ref && item.text === text)) carriedRaw.push({ ref, text });
+    }, synthParts);
     const rawSynthesis = synthParts.join("\n\n") || "(no synthesis text)";
 
     // Prioritize known-open obligations first within each tier's sample cap so recent untagged turns never evict them.
@@ -1892,7 +1900,8 @@ export class AmbientJevCoordinator {
     for (const tier of PREFLIGHT_TIERS) {
       const carriedVerbatim: JsonObject = {};
       for (const item of carriedRaw.slice(0, tier.carriedMax)) {
-        carriedVerbatim[item.ref] = clipFlex(item.text, tier.carriedChars);
+        const prior = carriedVerbatim[item.ref];
+        carriedVerbatim[item.ref] = clipFlex(prior ? prior + "\n" + item.text : item.text, tier.carriedChars);
       }
       const pickedKnown = knownOpenDropped.slice(-tier.dropMax);
       const remainingSlots = Math.max(0, tier.dropMax - pickedKnown.length);

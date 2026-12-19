@@ -2201,6 +2201,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
       sm.append({ type: "message", message: result } as any);
       await h.emit("turn_end", { outcome: "completed", messageEntryId: batch.id, toolResults: [result] }, ctx);
       const state = await departed.promise;
+      expect(preflight.carried_verbatim_refs.L2).toBe("placeholder");
       expect(state.graft_carried_user_refs.L2).toBe("placeholder");
       expect(state.user_asks).toContain(activeOriginal ? "defer inventory" : "placeholder");
       if (activeOriginal) {
