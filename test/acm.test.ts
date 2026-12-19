@@ -2126,6 +2126,43 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(select(["L2"]).ok).toBe(false);
   });
 
+  test("nested dialogue anchor retains only users visible through its source, even when another path restores them", async () => {
+    const { buildProjectedContent, collectDroppedUserEntries } = await import("../src/graft.js");
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const sm = createFakeSession("nested-dialogue");
+    const user = (content: string) => sm.append({ type: "message", message: { role: "user", content } } as any);
+    const index = () => buildSessionIndex(sm.entries, sm.sessionId, sm.getBranch());
+    const carry = (to: string, payload: Parameters<typeof prepareGraft>[4]) => {
+      const result = prepareGraft(index(), sm.getBranch(), to, "checkpoint", payload);
+      if (!result.ok) throw Error(result.message);
+      const details: AcmGraftDetails = { kind: "acm_graft", version: 1, target: to, targetId: result.prepared.targetId,
+        preserveVm: false, origin: null, blocks: result.prepared.blocks };
+      const id = sm.branchWithSummary(details.targetId, "checkpoint", details);
+      return { id, details };
+    };
+    user("keep this"); // L2
+    const ask = user("deferred work"); // L3
+    carry("root", [{ range: ["L2", "L3"] }]); // L4
+    sm.appendContextEdit(ask.id, null);
+    user("end of source"); // L6
+    const old = carry("root", [{ range: ["L4", "L6"], view: "dialogue" }]); // L7
+    sm.appendContextEdit(ask.id, { content: "deferred work" }); // L8: restore only outside the source path
+    const projected = JSON.stringify(buildProjectedContent(old.details, index()));
+    expect(projected).toContain("keep this");
+    expect(projected).not.toContain("deferred work");
+    const restored = carry("L7", [{ ref: "L3" }]); // L9
+    expect(JSON.stringify(buildProjectedContent(restored.details, index()))).toContain("deferred work");
+    user("x".repeat(120_000));
+    const anchors = (entryId: string, line: number) => computeEligibleSafeAnchors(sm.getBranch(), sm.entries, sm.sessionId,
+      100_000, { openItems: [{ entryId, line, ref: `L${line}`, preview: "pending", kind: "deferred" }] }).anchors;
+    expect(anchors(sm.entries[0]!.id, 2).find(a => a.slot === "clean_phase_boundary")?.entryId).toBe(old.id);
+    expect(anchors(ask.id, 3).find(a => a.slot === "clean_phase_boundary")?.entryId).not.toBe(old.id);
+    const dropsAsk = (blocks: AcmGraftDetails["blocks"]) => collectDroppedUserEntries(index(), sm.getBranch(), null, blocks)
+      .some(item => item.entryId === ask.id);
+    expect(dropsAsk(old.details.blocks)).toBe(true);
+    expect(dropsAsk([...old.details.blocks, { kind: "verbatim", ref: { sessionId: sm.sessionId, entryId: sm.entries[2]!.id, line: 4 } }])).toBe(false);
+  });
+
   test("dialogue range reprojects earlier grafts without logs or images and respects later edits", async () => {
     const { buildProjectedContent, formatPlainGraftSummary } = await import("../src/graft.js");
     const { estimateEntryTokens } = await import("../src/coords.js");

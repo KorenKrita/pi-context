@@ -5,6 +5,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   buildSessionIndex,
   cleanText,
+  collectCarriedUserIdsInBlocks,
   collectCarriedUserIdsInGraft,
   createBranchIndexView,
   dialogueSourceView,
@@ -422,23 +423,7 @@ export function collectDroppedUserEntries(
   }
 
   // Add user entry IDs carried verbatim by the new graft's blocks under targetIndex visibility.
-  const inspectRef = (ref: DurableRef) => {
-    if (!resolveDurableRefLine(ref, targetIndex)) return;
-    const target = targetIndex.byId.get(ref.entryId);
-    if (!target || targetIndex.hiddenIds.has(target.id)) return;
-    if (target.type === "message" && target.message.role === "user") {
-      retainedUserIds.add(target.id);
-    } else if (target.type === "branch_summary") {
-      collectCarriedUserIdsInGraft(targetIndex, target, retainedUserIds);
-    }
-  };
-  for (const block of blocks) {
-    if (block.kind === "verbatim") {
-      inspectRef(block.ref);
-    } else if (block.kind === "verbatim_range") {
-      for (const r of block.refs) inspectRef(r);
-    }
-  }
+  collectCarriedUserIdsInBlocks(targetIndex, blocks, retainedUserIds);
 
   // Collect all user entries visible on activeBranch that are NOT retained.
   const seenDropped = new Set<string>();

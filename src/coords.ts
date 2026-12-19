@@ -973,35 +973,45 @@ export function collectCarriedUserIdsInGraft(
   graftEntry: SessionEntry,
   out: Set<string>,
   visited = new Set<string>(),
+  dialogue = false,
 ): void {
   if (visited.has(graftEntry.id) || index.hiddenIds.has(graftEntry.id)) return;
-  visited.add(graftEntry.id);
-  if (graftEntry.type !== "branch_summary") return;
-  const details = (graftEntry as { details?: unknown }).details as
-    | {
-        kind?: unknown;
-        blocks?: Array<{ kind?: string; ref?: DurableRef; refs?: DurableRef[] }>;
-      }
-    | undefined;
-  if (!details || details.kind !== "acm_graft" || !Array.isArray(details.blocks)) return;
+  if (graftEntry.type !== "branch_summary" || (dialogue && index.replacements.has(graftEntry.id))) return;
+  const details = graftEntry.details as { kind?: unknown; blocks?: CarriedBlock[] } | undefined;
+  if (details?.kind !== "acm_graft" || !Array.isArray(details.blocks)) return;
 
-  const inspectRef = (ref: DurableRef) => {
-    if (!resolveDurableRefLine(ref, index)) return;
-    const target = index.byId.get(ref.entryId);
-    if (!target || index.hiddenIds.has(target.id)) return;
-    if (target.type === "message" && target.message.role === "user") {
-      out.add(target.id);
-    } else if (target.type === "branch_summary") {
-      collectCarriedUserIdsInGraft(index, target, out, visited);
+  // Guard cycles on this path only: a sibling can quote the same graft through a different source view.
+  visited.add(graftEntry.id);
+  collectCarriedUserIdsInBlocks(index, details.blocks, out, visited, dialogue);
+  visited.delete(graftEntry.id);
+}
+
+type CarriedBlock = { kind?: string; ref?: DurableRef; refs?: DurableRef[]; view?: string; source?: DurableRef };
+
+export function collectCarriedUserIdsInBlocks(
+  index: SessionIndex,
+  blocks: readonly CarriedBlock[],
+  out: Set<string>,
+  visited = new Set<string>(),
+  dialogue = false,
+): void {
+  const inspectRef = (ref: DurableRef, view: SessionIndex, inDialogue: boolean) => {
+    if (!resolveDurableRefLine(ref, view)) return;
+    const target = view.byId.get(ref.entryId);
+    if (target?.type === "message" && target.message.role === "user") {
+      if (!inDialogue || dialogueText(target, view)?.role === "user") out.add(target.id);
+    } else if (target?.type === "branch_summary") {
+      collectCarriedUserIdsInGraft(view, target, out, visited, inDialogue);
     }
   };
 
-  for (const block of details.blocks) {
+  for (const block of blocks) {
     if (!block || typeof block !== "object") continue;
     if (block.kind === "verbatim" && block.ref) {
-      inspectRef(block.ref);
+      inspectRef(block.ref, index, dialogue);
     } else if (block.kind === "verbatim_range" && Array.isArray(block.refs)) {
-      for (const r of block.refs) inspectRef(r);
+      const view = dialogueSourceView(index, block.source);
+      for (const r of block.refs) inspectRef(r, view, dialogue || block.view === "dialogue");
     }
   }
 }

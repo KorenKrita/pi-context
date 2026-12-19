@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { Type, type Static } from "typebox";
 import {
   buildSessionIndex,
-  collectCarriedUserIdsInGraft,
+  collectCarriedUserIdsInBlocks,
   createBranchIndexView,
   dialogueSourceView,
   dialogueText,
@@ -20,7 +20,6 @@ import {
   isContentBearingEntry,
   parseLineRef,
   makeDurableRef,
-  resolveDurableRefLine,
   type SessionIndex,
 } from "./coords.js";
 import {
@@ -2832,22 +2831,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 : [];
               const targetView = createBranchIndexView(preCommitIndex, targetRawPath);
               const carriedUserIds = new Set<string>();
-              const inspectCarriedRef = (ref: { entryId: string; sessionId: string; line: number }) => {
-                if (!resolveDurableRefLine(ref, targetView)) return;
-                const entry = targetView.byId.get(ref.entryId);
-                if (!entry || targetView.hiddenIds.has(entry.id)) return;
-                if (entry.type === "message" && entry.message.role === "user") {
-                  carriedUserIds.add(entry.id);
-                } else if (entry.type === "branch_summary") {
-                  collectCarriedUserIdsInGraft(targetView, entry, carriedUserIds);
-                }
-              };
-              for (const blk of pending.prepared.blocks) {
-                if (blk.kind === "verbatim") inspectCarriedRef(blk.ref);
-                else if (blk.kind === "verbatim_range") {
-                  for (const r of blk.refs) inspectCarriedRef(r);
-                }
-              }
+              collectCarriedUserIdsInBlocks(targetView, pending.prepared.blocks, carriedUserIds);
               const graftCarriedUserRefs: Array<{ ref: string; preview: string }> = [];
               for (const uid of carriedUserIds) {
                 const entry = targetView.byId.get(uid);
