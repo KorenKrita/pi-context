@@ -1190,8 +1190,8 @@ function collectBranchMetrics(
   let hasUsageSysBaseline = false;
   let compactionSnapshot: BranchMetrics["compactionSnapshot"];
   if (hasSystemInput) {
-    const systemTokens = (state: EffectiveSystemState) =>
-      (livePrompt !== undefined ? estimateTextTokens(livePrompt) : estimateEffectiveSystemPromptTokens(state))
+    const systemTokens = (state: EffectiveSystemState, prompt?: string) =>
+      (prompt !== undefined ? estimateTextTokens(prompt) : estimateEffectiveSystemPromptTokens(state))
       + estimateEffectiveSystemToolTokens(state, hiddenTools);
     const endState = createEffectiveSystemState();
     const usageState = hasBranchUsage ? createEffectiveSystemState() : null;
@@ -1205,8 +1205,8 @@ function collectBranchMetrics(
         hasUsageSysBaseline = true;
       }
     }
-    sysTokensAtEnd = compactionSnapshot && effectiveSystemEvents.length === 1
-      ? compactionSnapshot.tokens : systemTokens(endState);
+    sysTokensAtEnd = compactionSnapshot && effectiveSystemEvents.length === 1 && livePrompt === undefined
+      ? compactionSnapshot.tokens : systemTokens(endState, livePrompt);
     if (usageState && hasUsageSysBaseline) {
       const usagePromptTokens = estimateEffectiveSystemPromptTokens(usageState);
       const usageToolTokens = estimateEffectiveSystemToolTokens(usageState, hiddenTools);

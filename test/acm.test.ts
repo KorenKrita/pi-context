@@ -8423,6 +8423,9 @@ ${shortClosing}`;
     sm.append({ type: "message", message: { role: "system", content: "late".repeat(1500) } } as any);
     sm.append({ type: "message", message: { role: "user", content: "x".repeat(120_000) } } as any);
     expect(measure().anchors.find(a => a.entryId === comp.id)?.targetTokens).toBe(kept);
+    const live = computeEligibleSafeAnchors(sm.getBranch(), sm.entries, sm.sessionId, 200_000, undefined,
+      { hiddenTools: new Set(["hidden"]), systemPrompt: "x".repeat(4000) + "\n\n" + "late".repeat(1500) });
+    expect(live.anchors.find(a => a.entryId === comp.id)).toMatchObject({ targetTokens: kept, shedTokens: live.totalTokens - kept });
   });
 
   for (const withSystem of [false, true]) {
