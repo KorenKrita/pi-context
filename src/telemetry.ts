@@ -1531,20 +1531,8 @@ function selectSafeAnchorsFromMetrics(
 
   // Slot 2: best clean semantic phase boundary (drops 0 open obligations)
   const turnTags = ambient?.turnTags;
-  const phaseCandidates: SafeAnchorRecommendation[] = [];
-  const maxSegIdx = m.segments.length - 2; // strictly prior to trailing segment
-  for (let i = 0; i <= maxSegIdx; i++) {
+  const rank = (i: number, targetTokens: number, shedTokens: number) => {
     const seg = m.segments[i]!;
-    const entryId = seg.endEntryId;
-    if (usedEntryIds.has(entryId)) continue;
-    if (!isSafeGraftTarget(m.index.byId, entryId).safe) continue;
-    const proj = evaluateTargetAnchorProjection(m, entryId, cumTokensByEndEntryId);
-    const targetTokens = proj.targetTokens;
-    const shedTokens = Math.max(0, m.totalTokens - targetTokens);
-    if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
-    const dropsOpenRefs = computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId);
-    if (dropsOpenRefs.length > 0) continue;
-
     const segTag = turnTags?.get(seg.baseEntryId);
     const nextSeg = m.segments[i + 1];
     const nextTag = nextSeg ? turnTags?.get(nextSeg.baseEntryId) : undefined;
@@ -1554,6 +1542,38 @@ function selectSafeAnchorsFromMetrics(
     if (segTag?.outcome === "completed" || seg.commits > 0) score += 2;
     if (nextTag?.outcome === "dead_end") score += 2;
     if (targetTokens > contextWindow * 0.45) score -= 2;
+    return { nextTag, segTag, score };
+  };
+  // On an unedited canonical chain each target is the exact visible prefix.
+  // Cumulative tokens cannot decrease, so a later tied score cannot win the stable sort.
+  const plain = m.segments.length >= 32 && Number.isFinite(m.totalTokens) && Number.isFinite(running) &&
+    m.index.globalEdits?.size === 0 &&
+    m.index.byId.size === m.index.entries.length &&
+    branch.every((entry, i) => entry.id && m.index.byId.get(entry.id) === entry &&
+      entry.parentId === (i === 0 ? null : branch[i - 1]!.id) &&
+      entry.type !== "compaction" && entry.type !== "branch_summary");
+  let bestScore = -Infinity;
+  const phaseCandidates: SafeAnchorRecommendation[] = [];
+  const maxSegIdx = m.segments.length - 2; // strictly prior to trailing segment
+  for (let i = 0; i <= maxSegIdx; i++) {
+    const seg = m.segments[i]!;
+    const entryId = seg.endEntryId;
+    if (usedEntryIds.has(entryId)) continue;
+    if (plain && entryId !== ambient?.priorSlot2EntryId) {
+      const target = cumTokens[i]!;
+      const shed = Math.max(0, m.totalTokens - target);
+      if (shed < minShedTokens || target > maxTargetTokens || rank(i, target, shed).score <= bestScore) continue;
+    }
+    if (!isSafeGraftTarget(m.index.byId, entryId).safe) continue;
+    const proj = evaluateTargetAnchorProjection(m, entryId, cumTokensByEndEntryId);
+    const targetTokens = proj.targetTokens;
+    const shedTokens = Math.max(0, m.totalTokens - targetTokens);
+    if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
+    const dropsOpenRefs = computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId);
+    if (dropsOpenRefs.length > 0) continue;
+
+    const { nextTag, segTag, score } = rank(i, targetTokens, shedTokens);
+    bestScore = Math.max(bestScore, score);
 
     let reason = `keeps through L${seg.endLine}`;
     if (nextTag?.pivotsFromPrev) reason = "before topic shift";

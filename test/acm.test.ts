@@ -8352,6 +8352,18 @@ ${shortClosing}`;
     expect(u0.id).toBeTruthy();
   });
 
+  test("deep clean phase anchors keep stable ties and the prior eligible anchor", async () => {
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const sm = SessionManager.inMemory("/tmp");
+    for (let i = 0; i < 40; i++) sm.appendMessage({ role: "user", content: `step ${i} ` + "x".repeat(4000), timestamp: i });
+    const entries = sm.getEntries();
+    const branch = sm.getBranch();
+    const phase = (prior?: string) => computeEligibleSafeAnchors(branch, entries, sm.getSessionId(), 100_000,
+      { priorSlot2EntryId: prior ?? null }, undefined, false).anchors.find(a => a.slot === "clean_phase_boundary");
+    expect(phase()?.entryId).toBe(branch[0]!.id);
+    expect(phase(branch[7]!.id)?.entryId).toBe(branch[7]!.id);
+  });
+
   test("72. INC3 regression: before_current_turn landing on excluded local bash entry does not count retained prior segments as shed", async () => {
     const sm = createFakeSession("sess-inc3-bash");
     const bigTool = "x".repeat(120_000);
