@@ -552,15 +552,18 @@ function collectGraftExposedIds(
         if (!ancestors) exposed.add(ref.entryId);
         if (view.hiddenIds.has(ref.entryId)) continue;
         const src = index.byId.get(ref.entryId);
-        if (dialogue && src?.type === "message" && src.message.role === "toolResult") {
-          const caller = dialogueText(src, view)?.callerId;
-          if (caller) {
-            exposed.add(ref.entryId);
-            exposed.add(caller);
-          }
+        if (!src) continue;
+        if (dialogue && src.type !== "branch_summary") {
+          if (src.type !== "message" || (!ancestors && src.message.role !== "toolResult")) continue;
+          const item = dialogueText(src, view);
+          if (item) exposed.add(ref.entryId);
+          if (item?.callerId) exposed.add(item.callerId);
+          continue;
         }
+        if (ancestors && dialogue && view.replacements.has(src.id)) continue;
+        if (ancestors) exposed.add(ref.entryId);
         const key = `${ref.entryId}:${dialogue}`;
-        if (src?.type === "branch_summary" && !visited.has(key)) {
+        if (src.type === "branch_summary" && !visited.has(key)) {
           const nested = src.details as Partial<AcmGraftDetails> | undefined;
           if (nested?.kind === "acm_graft" && Array.isArray(nested.blocks)) {
             visited.add(key);

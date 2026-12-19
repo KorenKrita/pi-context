@@ -4655,6 +4655,46 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(viewReplaced!).not.toContain("Legacy synthesis body here");
   });
 
+  for (const inherited of [true, false]) {
+    test(`Boundary edit of an archived source blocks graft only when inherited (inherited=${inherited})`, async () => {
+      const h = createHarness({ ambientJev: { enabled: false } });
+      const sm = createFakeSession();
+      const source = sm.append({ type: "message", message: { role: "user", content: "original" } } as any); // L2
+      const target = sm.branchWithSummary(null, "prior handoff", {
+        kind: "acm_graft",
+        blocks: inherited
+          ? [{ kind: "verbatim", ref: { sessionId: sm.sessionId, entryId: source.id, line: 2 } }]
+          : [{ kind: "synthesis", text: "independent" }],
+      }); // L3
+      const batch = sm.append({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "move", name: "acm_graft", arguments: {} }] },
+      } as any);
+      const ctx = { sessionManager: sm, getContextUsage: () => ({ tokens: 1000, contextWindow: 200_000, percent: 0.5 }) };
+      const staged = await h.tools.get("acm_graft")!.execute(
+        "move", { to: "L3", headline: "move", payload: "next" }, undefined, undefined, ctx,
+      );
+      expect(staged.details.targetId).toBe(target);
+      const result = { role: "toolResult", toolCallId: "move", toolName: "acm_graft", content: staged.content, isError: false };
+      const leaf = sm.append({ type: "message", message: result } as any);
+      const draft = { type: "context_edit", targetId: source.id, replacement: null };
+      const end = await h.emit("turn_end", {
+        outcome: "completed", messageEntryId: batch.id, toolResults: [result], entries: [draft],
+      }, ctx);
+      if (inherited) {
+        expect(end).toBeUndefined();
+        expect(sm.getLeafId()).toBe(leaf.id);
+        sm.appendContextEdit(draft.targetId, draft.replacement); // Host applies the unconsumed draft.
+      } else {
+        expect(end).toEqual({ entries: [] });
+      }
+      const edits = sm.getEntries().filter((e) => e.type === "context_edit");
+      expect(edits).toHaveLength(1);
+      expect(edits[0]).toMatchObject({ ...draft, parentId: leaf.id });
+      expect(sm.getEntries().filter((e) => e.type === "branch_summary")).toHaveLength(inherited ? 1 : 2);
+    });
+  }
+
   test("35. L1 archive terrain reminder triggers only on user runs, enforces redaction, surfaces neutral coordinate lines in <acm_view>, and caches/clears cleanly", async () => {
     const sm = createFakeSession("sess-l1-e2e");
     const u1 = sm.append({ type: "message", message: { role: "user", content: "Design payment retry policy; never touch legacy billing table" } } as any);
