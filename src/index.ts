@@ -20,6 +20,7 @@ import {
   isContentBearingEntry,
   parseLineRef,
   makeDurableRef,
+  resolveDurableRefLine,
   type SessionIndex,
 } from "./coords.js";
 import {
@@ -543,6 +544,13 @@ function collectGraftExposedIds(
   const visited = new Set<string>();
   const walk = (list: readonly GraftBlock[], ancestors: boolean, parent = target, inheritedDialogue = false) => {
     for (const block of list) {
+      if (ancestors && block.kind === "synthesis") {
+        // Provenance labels must still resolve even though they do not quote the source.
+        for (const ref of block.refs ?? []) {
+          if (resolveDurableRefLine(ref, parent)) exposed.add(ref.entryId);
+        }
+        continue;
+      }
       const dialogue = inheritedDialogue || (block.kind === "verbatim_range" && block.view === "dialogue");
       const view = block.kind === "verbatim_range" ? dialogueSourceView(parent, block.source) : parent;
       const refs = block.kind === "verbatim" ? [block.ref] : block.kind === "verbatim_range" ? block.refs : [];
