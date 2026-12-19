@@ -1181,6 +1181,25 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(counts()).toEqual([1, 351]);
   });
 
+  test("acm_tree estimates an edited ancestor separately on replaced, hidden and original branches", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    sm.appendMessage({ role: "user", content: "shared", timestamp: 1 });
+    const source = sm.appendMessage({ role: "user", content: "abcd", timestamp: 2 });
+    sm.appendContextEdit(source, { content: "中".repeat(100) });
+    sm.branch(source);
+    sm.appendContextEdit(source, { content: "x".repeat(80) });
+    sm.branch(source);
+    sm.appendContextEdit(source, null);
+    sm.branch(source);
+    sm.appendMessage({ role: "user", content: "tail", timestamp: 3 });
+    const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    const tree = () => buildTreePayload(index, sm.getBranch(), sm.getLeafId());
+    const result = tree();
+    expect(result.branches.map(b => b.tokens)).toEqual([72, 22, 2, 4]);
+    delete index.globalEdits;
+    expect(tree()).toEqual(result);
+  });
+
   test("10. Review regressions: branch-local context_edit scoping and preserved verbatim indentation after images", async () => {
     const sm = SessionManager.inMemory("/tmp");
     const pi = createHarness();
