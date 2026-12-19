@@ -7,6 +7,7 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import {
   buildSessionIndex,
   cleanText,
+  collectCarriedUserIdsInBlocks,
   createBranchIndexView,
   entryRole,
   extractNodeEffects,
@@ -1847,11 +1848,10 @@ export class AmbientJevCoordinator {
     const targetRawPath = params.prepared.targetId ? getPathToEntry(params.index.byId, params.prepared.targetId) : [];
     const targetIndex = createBranchIndexView(params.index, targetRawPath);
     const synthParts: string[] = [];
+    collectCarriedUserIdsInBlocks(targetIndex, params.prepared.blocks, undefined, synthParts);
     const carriedRaw: Array<{ ref: string; text: string }> = [];
     for (const blk of params.prepared.blocks) {
-      if (blk.kind === "synthesis") {
-        synthParts.push(blk.text);
-      } else if (blk.kind === "verbatim" && carriedRaw.length < MAX_PREFLIGHT_CARRIED) {
+      if (blk.kind === "verbatim" && carriedRaw.length < MAX_PREFLIGHT_CARRIED) {
         const lineStr = resolveDurableRefLine(blk.ref, targetIndex);
         const entry = lineStr ? targetIndex.byId.get(blk.ref.entryId) : undefined;
         if (lineStr && entry && !targetIndex.hiddenIds.has(entry.id)) {

@@ -971,9 +971,10 @@ export function isSyntheticUserPrompt(rawPrompt: string): boolean {
 export function collectCarriedUserIdsInGraft(
   index: SessionIndex,
   graftEntry: SessionEntry,
-  out: Set<string>,
+  out: Set<string> | undefined,
   visited = new Set<string>(),
   dialogue = false,
+  synthesis?: string[],
 ): void {
   if (visited.has(graftEntry.id) || index.hiddenIds.has(graftEntry.id)) return;
   if (graftEntry.type !== "branch_summary" || (dialogue && index.replacements.has(graftEntry.id))) return;
@@ -982,16 +983,17 @@ export function collectCarriedUserIdsInGraft(
 
   // Guard cycles on this path only: a sibling can quote the same graft through a different source view.
   visited.add(graftEntry.id);
-  collectCarriedUserIdsInBlocks(index, details.blocks, out, visited, dialogue);
+  collectCarriedUserIdsInBlocks(index, details.blocks, out, synthesis, visited, dialogue);
   visited.delete(graftEntry.id);
 }
 
-type CarriedBlock = { kind?: string; ref?: DurableRef; refs?: DurableRef[]; view?: string; source?: DurableRef };
+type CarriedBlock = { kind?: string; text?: string; ref?: DurableRef; refs?: DurableRef[]; view?: string; source?: DurableRef };
 
 export function collectCarriedUserIdsInBlocks(
   index: SessionIndex,
   blocks: readonly CarriedBlock[],
-  out: Set<string>,
+  out: Set<string> | undefined,
+  synthesis?: string[],
   visited = new Set<string>(),
   dialogue = false,
 ): void {
@@ -999,15 +1001,17 @@ export function collectCarriedUserIdsInBlocks(
     if (!resolveDurableRefLine(ref, view)) return;
     const target = view.byId.get(ref.entryId);
     if (target?.type === "message" && target.message.role === "user") {
-      if (!inDialogue || dialogueText(target, view)?.role === "user") out.add(target.id);
+      if (out && (!inDialogue || dialogueText(target, view)?.role === "user")) out.add(target.id);
     } else if (target?.type === "branch_summary") {
-      collectCarriedUserIdsInGraft(view, target, out, visited, inDialogue);
+      collectCarriedUserIdsInGraft(view, target, out, visited, inDialogue, synthesis);
     }
   };
 
   for (const block of blocks) {
     if (!block || typeof block !== "object") continue;
-    if (block.kind === "verbatim" && block.ref) {
+    if (block.kind === "synthesis" && typeof block.text === "string") {
+      synthesis?.push(block.text);
+    } else if (block.kind === "verbatim" && block.ref) {
       inspectRef(block.ref, index, dialogue);
     } else if (block.kind === "verbatim_range" && Array.isArray(block.refs)) {
       const view = dialogueSourceView(index, block.source);

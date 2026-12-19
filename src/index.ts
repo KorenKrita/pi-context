@@ -2840,7 +2840,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 : [];
               const targetView = createBranchIndexView(preCommitIndex, targetRawPath);
               const carriedUserIds = new Set<string>();
-              collectCarriedUserIdsInBlocks(targetView, pending.prepared.blocks, carriedUserIds);
+              const synthesis: string[] = [];
+              collectCarriedUserIdsInBlocks(targetView, pending.prepared.blocks, carriedUserIds, synthesis);
               const graftCarriedUserRefs: Array<{ ref: string; preview: string }> = [];
               for (const uid of carriedUserIds) {
                 const entry = targetView.byId.get(uid);
@@ -2850,11 +2851,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 if (!txt || isSyntheticUserPrompt(txt)) continue;
                 graftCarriedUserRefs.push({ ref: formatLine(line), preview: txt });
               }
-              const synthesisOnlyText = pending.prepared.blocks
-                .filter((blk): blk is Extract<(typeof pending.prepared.blocks)[number], { kind: "synthesis" }> => blk.kind === "synthesis")
-                .map((blk) => blk.text.trim())
-                .filter(Boolean)
-                .join("\n\n");
+              const synthesisOnlyText = synthesis.map(text => text.trim()).filter(Boolean).join("\n\n");
               ambientJev.scheduleDepartedBranchIndexing({
                 smKey: sm as object,
                 sm,
