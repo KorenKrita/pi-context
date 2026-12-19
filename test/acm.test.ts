@@ -8352,6 +8352,36 @@ ${shortClosing}`;
     expect(u0.id).toBeTruthy();
   });
 
+  test("nested graft prefix reuse requires equivalent visibility of a compacted source", async () => {
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const sm = SessionManager.inMemory("/tmp");
+    const sessionId = sm.getSessionId();
+    const source = sm.appendMessage({ role: "user", content: "original", timestamp: 1 });
+    const carry = (entryId: string, line: number) => sm.branchWithSummary(sm.getLeafId(), `carry ${line}`, {
+      kind: "acm_graft", target: "root", targetId: null, origin: null,
+      blocks: [{ kind: "verbatim", ref: { sessionId, entryId, line } }],
+    });
+    const inner = carry(source, 2);
+    sm.appendCompaction("earlier context", inner, 100);
+    sm.appendContextEdit(source, { content: "corrected" });
+    const outer = carry(inner, 3);
+    const anchor = () => computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sessionId, 100_000)
+      .anchors.find(a => a.entryId === outer);
+    const ask = () => sm.appendMessage({ role: "user", content: "x".repeat(100_000), timestamp: 2 });
+    ask();
+    expect(anchor()?.prefixCached).toBe(true);
+
+    // The original is outside the effective prefix but still referenced by the graft.
+    sm.branch(outer);
+    sm.appendContextEdit(source, { content: "different" });
+    ask();
+    expect(anchor()?.prefixCached).toBe(false);
+    sm.branch(outer);
+    sm.appendContextEdit(source, null);
+    ask();
+    expect(anchor()?.prefixCached).toBe(false);
+  });
+
   test("deep clean phase anchors keep stable ties and the prior eligible anchor", async () => {
     const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
     const sm = SessionManager.inMemory("/tmp");

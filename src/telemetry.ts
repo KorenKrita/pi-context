@@ -1309,6 +1309,19 @@ function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[
   ];
 }
 
+// createBranchIndexView shares the tree and coordinates. Only skip the pair of
+// projections when every source (including nested grafts) sees the same edits.
+function sameProjectionInputs(a: SessionIndex, b: SessionIndex): boolean {
+  if (a.sessionId !== b.sessionId || a.byId !== b.byId || a.lineById !== b.lineById ||
+      a.globalEdits !== b.globalEdits || a.extensionUserIds !== b.extensionUserIds ||
+      a.hiddenIds.size !== b.hiddenIds.size || a.replacements.size !== b.replacements.size) return false;
+  for (const id of a.hiddenIds) if (!b.hiddenIds.has(id)) return false;
+  for (const [id, content] of a.replacements) {
+    if (!b.replacements.has(id) || !Object.is(content, b.replacements.get(id))) return false;
+  }
+  return true;
+}
+
 function evaluateTargetAnchorProjection(
   m: BranchMetrics,
   targetEntryId: string,
@@ -1331,6 +1344,7 @@ function evaluateTargetAnchorProjection(
     targetVisibleEntries.push(e);
   }
 
+  let equivalentProjection: boolean | undefined;
   let prefixCached = m.visibleItems.length >= targetVisibleEntries.length;
   if (prefixCached) {
     for (let i = 0; i < targetVisibleEntries.length; i++) {
@@ -1346,6 +1360,8 @@ function evaluateTargetAnchorProjection(
       if (e.type === "branch_summary") {
         const d = e.details as Partial<AcmGraftDetails> | undefined;
         if (d?.kind === "acm_graft" && Array.isArray(d.blocks)) {
+          equivalentProjection ??= sameProjectionInputs(m.index, targetIndex);
+          if (equivalentProjection) continue;
           const targetProjected = JSON.stringify(buildProjectedContent(d as AcmGraftDetails, targetIndex));
           const currentProjected = JSON.stringify(buildProjectedContent(d as AcmGraftDetails, m.index));
           if (targetProjected !== currentProjected) {
