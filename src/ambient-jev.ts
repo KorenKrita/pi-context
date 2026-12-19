@@ -1322,7 +1322,7 @@ export class AmbientJevCoordinator {
     if (st.turnTags.size === 0) return [];
     const effective = sliceEffectiveBranch(activeBranch);
 
-    const visible = visibleUserText(index, effective);
+    const visible = visibleUserText(index, effective, st.turnTags);
     const visibleUserIds = [...visible.keys()];
 
     const directEffectiveIds = new Set<string>();

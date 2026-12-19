@@ -2165,6 +2165,33 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(drops([...details.blocks, ...restore.prepared.blocks])).toBe(false);
   });
 
+  test("projected request selected by the open ledger survives only in the matching dialogue", async () => {
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    const sm = SessionManager.inMemory("/tmp");
+    const user = (content: string) => sm.appendMessage({ role: "user", content, timestamp: Date.now() });
+    const ask = user("draft");
+    const root = sm.appendCompaction("Checkpoint", user("keep"), 5000);
+    const graft = (to: string, ref: string, payload: Parameters<typeof prepareGraft>[4]) => {
+      const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+      const prep = prepareGraft(index, sm.getBranch(), ref, "carry", payload);
+      if (!prep.ok) throw Error(prep.message);
+      return sm.branchWithSummary(to, "carry", { kind: "acm_graft", blocks: prep.prepared.blocks });
+    };
+    const inner = graft(root, "L4", [{ ref: "L2" }]);
+    sm.appendContextEdit(ask, { content: "placeholder" });
+    user("source");
+    const old = graft(root, "L4", [{ range: ["L5", "L7"], view: "dialogue" }]);
+    sm.branch(inner);
+    sm.appendContextEdit(ask, { content: "defer inventory" });
+    user("revised source");
+    graft(old, "L8", [{ range: ["L5", "L10"], view: "dialogue" }]);
+    user("x".repeat(120_000));
+    const anchors = computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 100_000,
+      { priorSlot2EntryId: old, openItems: [{ entryId: ask, ref: "L2", line: 2, kind: "deferred", preview: "defer inventory" }] }).anchors;
+    expect(anchors.find(a => a.slot === "clean_phase_boundary")?.entryId).not.toBe(old);
+    for (const anchor of anchors.filter(a => a.entryId === old)) expect(anchor.dropsOpenRefs).toContain("L2");
+  });
+
   for (const mode of ["redacted", "original", "both"]) {
     test(`source-edited dialogue sends only projected handoff text to classifiers (${mode})`, async () => {
       const activeOriginal = mode !== "redacted";

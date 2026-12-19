@@ -1472,7 +1472,7 @@ function selectSafeAnchorsFromMetrics(
     ambient?.currentPromptUserId !== undefined
       ? (ambient.currentPromptUserId ?? undefined)
       : findLatestVisibleUserEntry(m.index, effectiveActive)?.entry.id;
-  const activeUsers = visibleUserText(m.index, effectiveActive);
+  const activeUsers = visibleUserText(m.index, effectiveActive, new Map(openItems.map(item => [item.entryId, item])));
   const anchors: SafeAnchorRecommendation[] = [];
   const usedEntryIds = new Set<string>();
 

@@ -977,11 +977,26 @@ export function visitVisibleUsers(index: SessionIndex, effective: readonly Sessi
 
 // A user can be quoted through multiple source views. Prefer the branch's own version
 // only when it really appears; never reconstruct a missing version from its ID.
-export function visibleUserText(index: SessionIndex, effective: readonly SessionEntry[]): Map<string, string> {
+export function visibleUserText(
+  index: SessionIndex,
+  effective: readonly SessionEntry[],
+  tagged?: ReadonlyMap<string, { preview: string }>,
+): Map<string, string> {
   const users = new Map<string, string>();
   visitVisibleUsers(index, effective, (entry, view) => {
     const text = extractNodeText(entry, view.replacements);
-    if (!users.has(entry.id) || view.replacements.get(entry.id) === index.replacements.get(entry.id)) users.set(entry.id, text);
+    // A turn tag can disambiguate two live quotes, but never supplies the text itself.
+    const prior = users.get(entry.id);
+    const tag = tagged?.get(entry.id);
+    if (prior !== undefined && tag) {
+      const preview = previewText(tag.preview, 72);
+      const matches = previewText(text, 72) === preview;
+      if (matches !== (previewText(prior, 72) === preview)) {
+        if (matches) users.set(entry.id, text);
+        return;
+      }
+    }
+    if (prior === undefined || view.replacements.get(entry.id) === index.replacements.get(entry.id)) users.set(entry.id, text);
   });
   return users;
 }
