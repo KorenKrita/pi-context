@@ -1376,7 +1376,9 @@ function evaluateTargetAnchorProjection(
   if (prefixCached) {
     const prefix = m.visibleItems[targetVisibleEntries.length - 1]?.prefix ?? { images: 0, bytes: 0, tool: 0 };
     const retained = { ...prefix, tool: Math.round(prefix.tool * m.segScale) };
-    const segTok = cumTokensByEndEntryId.get(targetEntryId);
+    // Compaction projects its summary before the kept entries, so the raw target may not end the prefix.
+    const prefixEnd = targetVisibleEntries.at(-1);
+    const segTok = prefixEnd && cumTokensByEndEntryId.get(prefixEnd.id);
     if (segTok !== undefined) {
       return { targetTokens: segTok, prefixCached: true, retainedUserIds, retained };
     }

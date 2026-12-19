@@ -8196,6 +8196,33 @@ ${shortClosing}`;
     expect(rootU.id).toBeTruthy();
   });
 
+  test("Telemetry compaction anchor counts only the projected retained prefix, including graft images", async () => {
+    const { makeDurableRef } = await import("../src/coords.js");
+    const { computeEligibleSafeAnchors } = await import("../src/telemetry.js");
+    for (const keepGraft of [true, false]) {
+      const sm = createFakeSession("sess-compaction-anchor");
+      const source = sm.append({ type: "message", message: { role: "user", content: Array.from({ length: 3 }, () => ({ type: "image", mimeType: "image/png", data: "YQ==" })) } } as any);
+      const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+      sm.leafId = null;
+      const graft = sm.append({
+        type: "branch_summary", fromId: source.id, summary: "Prior graft",
+        details: { kind: "acm_graft", headline: "Prior graft", target: "root", blocks: [{ kind: "verbatim", ref: makeDurableRef(index, source.id)! }] },
+      } as any);
+      const tail = sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } } as any);
+      const comp = sm.append({ type: "compaction", summary: "Checkpoint", firstKeptEntryId: keepGraft ? graft.id : tail.id, tokensBefore: 6000 } as any);
+      const target = computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000);
+      sm.append({ type: "message", message: { role: "user", content: "continue" } } as any);
+      sm.append({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "x".repeat(160_000) }] } } as any);
+      const current = computeEligibleSafeAnchors(sm.getBranch(), sm.getEntries(), sm.getSessionId(), 200_000);
+      expect(current.anchors.find((a) => a.entryId === comp.id)).toMatchObject({
+        prefixCached: true,
+        retained: { images: keepGraft ? 3 : 0 },
+        targetTokens: target.totalTokens,
+        shedTokens: current.totalTokens - target.totalTokens,
+      });
+    }
+  });
+
   test("68. Telemetry Slot 3 preserves prior milestone when Slot 2 is deeper, caps crossed milestones, filters synthetic user turns, and compacts >6 user refs", async () => {
     const sm = createFakeSession("sess-slot3-milestones");
     const bigTool = "x".repeat(160_000); // ~40k tokens per toolResult
