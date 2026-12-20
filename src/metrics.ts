@@ -131,6 +131,7 @@ export type AcmMetricEvent =
         | "skipped_non_user"
         | "skipped_synthetic_user"
         | "skipped_empty_prompt"
+        | "skipped_no_recall_cue"
         | "no_classifier"
         | "timeout"
         | "error"

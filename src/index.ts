@@ -74,6 +74,7 @@ import {
   evaluateArchiveHintsWithDiagnostics,
   isSyntheticUserPrompt,
   normalizePromptKey,
+  shouldCheckArchive,
   resolveArchiveHintsShadowConfig,
   type ArchiveHint,
   type ArchiveHintsConfig,
@@ -1864,12 +1865,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       }
 
       const normalizedPrompt = normalizePromptKey(rawPrompt);
-      if (!normalizedPrompt) {
+      const contextualRecall = process.env.PI_ACM_CONTEXTUAL_RECALL === "1";
+      if (!normalizedPrompt || (contextualRecall && !shouldCheckArchive(rawPrompt))) {
         bumpArchiveEpoch(smKey);
         archiveHintCache.delete(smKey);
         emitMetric(ctx, sm, {
           event: "archive_hints_eval",
-          outcome: "skipped_empty_prompt",
+          outcome: normalizedPrompt ? "skipped_no_recall_cue" : "skipped_empty_prompt",
           elapsedMs: 0,
           leafIdBeforeUser,
           promptChars: rawPrompt.length,
@@ -1901,7 +1903,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const preBranch = sm.getBranch();
       const preIndex = buildSessionIndex(preEntries, sm.getSessionId(), preBranch);
       const departedBranchMeta = ambientJev.getDepartedBranchMetaMap(smKey, sm.getSessionId(), persisted, preIndex);
-      const contextualRecall = process.env.PI_ACM_CONTEXTUAL_RECALL === "1";
       const extensionUserIds = contextualRecall ? dialogueExtensionIds(smKey, preIndex) : undefined;
       const { hints, diagnostics } = await evaluateArchiveHintsWithDiagnostics({
         allEntries: preEntries,

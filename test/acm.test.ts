@@ -8975,6 +8975,38 @@ ${shortClosing}`;
     expect(extractArchiveQueryTerms("<assistant_citations>literal_markup</assistant_citations>")).toContain("literal_markup");
   });
 
+  test("Contextual recall skips self-contained chatter before classification, not follow-ups", async () => {
+    const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
+    const sm = createFakeSession();
+    sm.append({ type: "message", message: { role: "user", content: "Retry notes" } } as any);
+    sm.branchWithSummary(null, "Folded");
+    let calls = 0;
+    const h = createHarness({ ambientJev: { enabled: false } });
+    const ctx = { sessionManager: sm, modelRegistry: {
+      findOfType: () => ({}),
+      classify: async () => { calls++; throw new Error("stop at classifier"); },
+    } };
+    const ask = (prompt: string) => h.emit("before_agent_start", { messageType: "user", prompt, systemPrompt: "base", systemPromptOptions: { sections: {} } }, ctx);
+    try {
+      process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
+      await ask("今天下班吃火锅，真开心\n<day_pulse_tick>上次测试结果？</day_pulse_tick>");
+      await ask("Thanks, I love the new colors!");
+      expect(calls).toBe(0);
+      for (const prompt of ["继续", "那上限是多少", "不是跑过了么", "票改交小林", "按原定的来", "试一下", "行", "Thanks, use the last version", "What was it?", "Retry the build", "[assistant-quote-1] 看这里\n\n<assistant_citations>..."]) {
+        const before = calls;
+        await ask(prompt);
+        expect(calls).toBe(before + 1);
+      }
+      delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+      const before = calls;
+      await ask("Thanks!");
+      expect(calls).toBe(before + 1);
+    } finally {
+      if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+      else process.env.PI_ACM_CONTEXTUAL_RECALL = previous;
+    }
+  });
+
   test("Factual archive hints guard field values once, without changing evidence or other routes", async () => {
     const prompt = "What storage unit should I enter for S's battery temperature alarm threshold?";
     const reading = "S stores battery temperature readings in 0.1°C.";
