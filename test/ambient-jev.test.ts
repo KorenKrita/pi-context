@@ -285,6 +285,221 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     expect(midRes.result!.text).toContain("before_current_turn");
   });
 
+  async function resolutionFixture(stopReason: "stop" | "length" = "stop", withMetadata = false, resolves = true, tools?: "ok" | "missing" | "mismatch" | "failed") {
+    const sm = createFakeSession();
+    const coord = new AmbientJevCoordinator({ cacheDir: null });
+    const index = () => buildSessionIndex(sm.entries, sm.getSessionId(), sm.getBranch());
+    const open = () => coord.computeActiveOpenItems(sm, sm.getSessionId(), false, index(), sm.getBranch()).map(i => i.kind).sort();
+    const message = (role: string, content: unknown) => sm.append({ type: "message", message: { role, content } } as any);
+    const reply = (text: string) => message("assistant", [{ type: "text", text }]);
+    const tag = async (first: boolean) => {
+      const ctx: any = { sessionManager: sm, modelRegistry: {
+        findOfType: () => ({}),
+        classify: async () => ({ stopReason: "stop", answers: {
+          defers_future_topic: { type: "bool", probability: 0.98 },
+          sets_standing_constraint: { type: "bool", probability: first ? 0.98 : 0 },
+          leaves_unaddressed_ask: { type: "bool", probability: first ? 0.98 : 0 },
+          resolve_L2_constraint: { type: "bool", probability: withMetadata ? 0 : 0.98 },
+          resolve_L2_deferred: { type: "bool", probability: resolves ? 0.98 : 0 },
+        } }),
+      } };
+      coord.scheduleTurnTagging({ smKey: sm, sm, ctx, sessionId: sm.getSessionId(), persisted: false,
+        allEntries: sm.entries, activeBranch: sm.getBranch() });
+      await coord.waitForIdle(sm);
+    };
+    message("user", "Confirm the port later. Keep the server read-only."); // L2
+    const anchor = reply("I'll wait."); // L3
+    await tag(true);
+    expect(open()).toEqual(["constraint", "deferred", "unaddressed"]);
+    const answer = message("user", [{ type: "text", text: "Port 9001, confirmed. Discuss the theme later." },
+      ...["YQ==", "Yg==", "Yw==", "ZA=="].map(data => ({ type: "image", mimeType: "image/png", data }))]); // L4
+    if (withMetadata) sm.append({ type: "custom_message", customType: "hint", content: "metadata", display: false } as any);
+    if (tools) {
+      sm.append({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [
+        { type: "text", text: "Checking the port now." }, { type: "toolCall", id: "lookup", name: "read", arguments: {} },
+      ] } } as any);
+      if (tools !== "missing") sm.append({ type: "message", message: {
+        role: "toolResult", toolCallId: tools === "mismatch" ? "other" : "lookup", toolName: "read",
+        isError: tools === "failed", content: [{ type: "text", text: "port check" }],
+      } } as any);
+    }
+    const done = sm.append({ type: "message", message: { role: "assistant", stopReason,
+      content: [{ type: "thinking", thinking: "private reasoning" }, { type: "text", text: "Port 9001 recorded." }] } } as any);
+    if (withMetadata) sm.append({ type: "custom", customType: "counter", data: { count: 1 } } as any);
+    await tag(false);
+    const old = sm.entries[0]!.id;
+    expect(coord.computeActiveOpenItems(sm, sm.getSessionId(), false, index(), sm.getBranch()).map(i => i.entryId))
+      .toEqual(withMetadata || !resolves ? [old, old, answer.id] : [old, answer.id]);
+    const quoted = [{ ref: "L4", images: [2] }, { refs: [`L${index().lineById.get(done.id)}`], view: "dialogue" as const }];
+    const carry = (payload: Parameters<typeof prepareGraft>[4]) => {
+      const res = prepareGraft(index(), sm.getBranch(), "L3", "handoff", payload);
+      if (!res.ok) throw Error(res.message);
+      return sm.branchWithSummary(anchor.id, "handoff", { kind: "acm_graft", blocks: res.prepared.blocks });
+    };
+    return { sm, coord, index, answer, anchor, done, message, reply, open, carry, quoted };
+  }
+
+  test("carried resolution: a complete tool batch may be omitted, never substitute progress for the final answer", async () => {
+    const { sm, done, carry, open, quoted, index, coord, answer } = await resolutionFixture("stop", false, true, "ok");
+    const tags = coord.getViewportAmbientContext(sm, sm.getSessionId(), false, index(), sm.getBranch(), "root").turnTags;
+    const record = tags?.get(answer.id) as import("../src/ambient-jev.js").TurnTagRecord;
+    expect(record.sourceEntryIds).toEqual(sm.entries.slice(2).map(e => e.id));
+    const original = JSON.stringify(record);
+    carry([{ ref: "L4" }, { refs: ["L5"], view: "dialogue" }]);
+    expect(open()).toContain("deferred");
+    sm.leafId = done.id;
+    carry(quoted);
+    expect(open()).toEqual(["constraint", "unaddressed"]);
+    expect(JSON.stringify(record)).toBe(original);
+    expect(coord.getViewportAmbientContext(sm, sm.getSessionId(), false, index(), sm.getBranch(), "root").turnTags?.has(answer.id)).toBe(false);
+    for (const id of record.sourceEntryIds!.slice(1, -1)) {
+      sm.leafId = done.id;
+      sm.append({ type: "context_edit", targetId: id, replacement: null } as any);
+      carry(quoted);
+      expect(open()).toContain("deferred");
+    }
+  });
+
+  test("carried resolution: missing, unrelated or failed tool results do not prove completion", async () => {
+    for (const tools of ["missing", "mismatch", "failed"] as const) {
+      const { carry, quoted, open } = await resolutionFixture("stop", false, true, tools);
+      carry(quoted);
+      expect(open()).toContain("deferred");
+    }
+  });
+
+  test("carried resolution: four source nodes, no outcome, one selected image and a dialogue reply", async () => {
+    const { sm, index, answer, open, carry, quoted, coord } = await resolutionFixture("stop", true);
+    const tags = coord.getViewportAmbientContext(sm, sm.getSessionId(), false, index(), sm.getBranch(), "root").turnTags;
+    const record = tags?.get(answer.id) as import("../src/ambient-jev.js").TurnTagRecord;
+    expect(record.sourceEntryIds).toEqual(sm.entries.slice(2).map(e => e.id));
+    expect(record.resolvedItemKeys).toEqual([`${sm.entries[0]!.id}:deferred`]);
+    expect(record.outcome).toBeUndefined();
+    expect(record.defersFutureTopic).toBe(true);
+    expect(sm.entries.slice(2).map(e => e.type)).toEqual(["message", "custom_message", "message", "custom"]);
+    carry(quoted);
+    const { buildProjectedContent } = await import("../src/graft.js");
+    const projection = buildProjectedContent((sm.getBranch().at(-1) as any).details, index());
+    expect(projection.filter(p => p.type === "image").map(p => p.data)).toEqual(["Yg=="]);
+    const rendered = JSON.stringify(projection);
+    expect(rendered).toContain("Port 9001, confirmed");
+    expect(rendered).toContain("historical dialogue · L6 · assistant");
+    expect(rendered).toContain("Port 9001 recorded.");
+    expect(rendered).not.toContain("private reasoning");
+    expect(open()).toEqual(["constraint", "unaddressed"]);
+    expect(coord.getViewportAmbientContext(sm, sm.getSessionId(), false, index(), sm.getBranch(), "root").turnTags?.has(answer.id)).toBe(false);
+  });
+
+  test("carried resolution: selected user images and dialogue reply preserve only the settled task", async () => {
+    const { sm, index, answer, anchor, done, message, reply, open, carry, quoted } = await resolutionFixture();
+    const pending = ["constraint", "deferred", "unaddressed"];
+    const settled = ["constraint", "unaddressed"];
+    for (const part of [quoted.slice(0, 1), quoted.slice(1), [{ text: "done", refs: ["L4", "L5"] }]]) {
+      sm.leafId = done.id;
+      carry(part);
+      expect(open()).toEqual(pending);
+    }
+    sm.leafId = anchor.id;
+    message("user", "Unrelated branch");
+    const other = reply("Unrelated reply.");
+    carry(quoted); // A sibling can quote both nodes without inheriting the resolution.
+    expect(open()).toEqual(pending);
+    sm.leafId = done.id;
+    const first = carry(quoted);
+    const { buildProjectedContent } = await import("../src/graft.js");
+    const details = (sm.getBranch().at(-1) as any).details;
+    const projected = JSON.stringify(buildProjectedContent(details, index()));
+    expect(projected).toContain("Yg==");
+    expect(projected).not.toContain("YQ==");
+    expect(projected).toContain("historical dialogue · L5 · assistant");
+    expect(open()).toEqual(settled);
+    const nested = carry([{ ref: `L${index().lineById.get(first)}` }]);
+    expect(open()).toEqual(settled);
+    sm.leafId = other.id;
+    carry([{ ref: `L${index().lineById.get(first)}` }]);
+    expect(open()).toEqual(pending);
+    for (const targetId of [answer.id, done.id, first]) {
+      for (const replacement of [null, { content: "different" }]) {
+        sm.leafId = nested;
+        sm.append({ type: "context_edit", targetId, replacement } as any);
+        expect(open()).toEqual(pending);
+      }
+    }
+  });
+
+  test("carried resolution: a partial lineage, foreign reply, or truncated response never settles a task", async () => {
+    const { sm, anchor, answer, done, reply, open, carry, quoted } = await resolutionFixture();
+    sm.leafId = answer.id;
+    expect(open()).toContain("deferred");
+    reply("Another branch's answer");
+    carry(quoted);
+    expect(open()).toContain("deferred");
+    sm.leafId = done.id;
+    carry([{ ref: "L4" }, { refs: ["L6"], view: "dialogue" }]);
+    expect(open()).toContain("deferred");
+    sm.leafId = done.id;
+    sm.branchWithSummary(anchor.id, "foreign", { kind: "acm_graft", blocks: [
+      { kind: "verbatim", ref: { sessionId: sm.getSessionId(), entryId: answer.id, line: 4 } },
+      { kind: "verbatim", ref: { sessionId: "another", entryId: done.id, line: 5 } },
+    ] });
+    expect(open()).toContain("deferred");
+    const unresolved = await resolutionFixture("stop", false, false);
+    unresolved.carry(unresolved.quoted);
+    expect(unresolved.open()).toContain("deferred");
+    const partial = await resolutionFixture("length");
+    partial.carry(partial.quoted);
+    expect(partial.open()).toContain("deferred");
+  });
+
+  test("carried resolution: changed source obligation, split summaries and missing evidence do not clear an item", async () => {
+    const { sm, coord, index, answer, done, anchor, open, carry, quoted } = await resolutionFixture();
+    const one = carry(quoted.slice(0, 1));
+    sm.leafId = done.id;
+    const two = carry(quoted.slice(1));
+    carry([one, two].map(id => ({ ref: `L${index().lineById.get(id)}` })));
+    expect(open()).toContain("deferred");
+    sm.leafId = done.id;
+    sm.append({ type: "context_edit", targetId: sm.entries[0]!.id, replacement: { content: "a different obligation" } } as any);
+    carry(quoted);
+    expect(open()).toContain("deferred");
+    sm.leafId = done.id;
+    carry(quoted);
+    const pruned = sm.entries.filter(e => e.id !== done.id);
+    const partialIndex = buildSessionIndex(pruned, sm.getSessionId(), sm.getBranch());
+    expect(partialIndex.byId.has(answer.id)).toBe(true);
+    expect(partialIndex.byId.has(anchor.id)).toBe(true);
+    expect(coord.computeActiveOpenItems(sm, sm.getSessionId(), false, partialIndex, sm.getBranch()).map(i => i.kind)).toContain("deferred");
+  });
+
+  test("carried resolution: a superseded answer is not proof even when the old quote is complete", async () => {
+    const { reply, carry, open, quoted } = await resolutionFixture();
+    reply("Correction: port is still unknown.");
+    carry(quoted);
+    expect(open()).toContain("deferred");
+  });
+
+  test("carried resolution: competing terminal replies conflict, a later user turn does not", async () => {
+    const { sm, answer, done, message, reply, carry, open, quoted } = await resolutionFixture();
+    sm.leafId = answer.id;
+    reply("Port is still unknown."); // L6: sibling reply to the same user
+    sm.leafId = done.id;
+    message("user", "Move this discussion to the next handoff.");
+    const tip = reply("Sure.");
+    carry([...quoted, { refs: ["L6"], view: "dialogue" }]);
+    expect(open()).toContain("deferred");
+    sm.leafId = tip.id;
+    carry([...quoted, { refs: ["L8"], view: "dialogue" }]);
+    expect(open()).not.toContain("deferred");
+  });
+
+  test("carried resolution: editing the opening task on an intermediate handoff invalidates proof", async () => {
+    const { sm, carry, quoted, index, open } = await resolutionFixture();
+    const nested = carry(quoted);
+    sm.append({ type: "context_edit", targetId: sm.entries[0]!.id, replacement: { content: "New port request" } } as any);
+    carry([{ ref: `L${index().lineById.get(nested)}` }]);
+    expect(open()).toContain("deferred");
+  });
+
   test("3. Call Site A: ambient turn tagging creates & resolves openLedger, skips aborted/synthetic turns, and invalidates on context_edit(null)", async () => {
     const sm = createFakeSession("sess-site-a");
     sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);

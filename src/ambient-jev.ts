@@ -13,6 +13,8 @@ import {
   visitVisibleUsers,
   createBranchIndexView,
   dialogueSourceView,
+  dialogueText,
+  extractNodeContentBlocks,
   entryRole,
   extractNodeEffects,
   extractNodeText,
@@ -30,6 +32,7 @@ import {
   collectCarriedUserIdsInGraft,
   collectDroppedUserEntries,
   isGraftStagedToolResult,
+  type AcmGraftDetails,
   type PreparedGraft,
 } from "./graft.js";
 import {
@@ -1083,6 +1086,159 @@ function extractLatestSettledHumanTurn(
   };
 }
 
+// Only the tagged user's final answer can prove a resolution. Omitted tool traffic
+// must still form complete, successful batches in the original turn.
+function resolutionReply(rec: TurnTagRecord, index: SessionIndex): SessionEntry | undefined {
+  const ids = rec.sourceEntryIds;
+  if (!Array.isArray(ids) || ids[0] !== rec.entryId || rec.editFingerprint !== "clean") return;
+  const user = index.byId.get(rec.entryId);
+  if (user?.type !== "message" || user.message.role !== "user" ||
+      !extractNodeContentBlocks(user, index.replacements, false).some(p => p.type === "text")) return;
+  const pending = new Map<string, string>();
+  let reply: SessionEntry | undefined;
+  for (const id of ids.slice(1)) {
+    const entry = index.byId.get(id);
+    if (!entry || entry.type === "branch_summary" || entry.type === "compaction") return;
+    if (entry.type !== "message") continue;
+    if (reply) return;
+    const msg = entry.message;
+    if (msg.role === "toolResult") {
+      if (msg.isError !== false || pending.get(msg.toolCallId) !== msg.toolName || !pending.delete(msg.toolCallId)) return;
+      continue;
+    }
+    if (msg.role !== "assistant" || pending.size || !Array.isArray(msg.content)) return;
+    const calls = msg.content.filter(p => p.type === "toolCall");
+    if (msg.stopReason === "toolUse") {
+      if (!calls.length) return;
+      for (const call of calls) {
+        if (!call.id || !call.name || pending.has(call.id)) return;
+        pending.set(call.id, call.name);
+      }
+    } else {
+      if (calls.length || msg.stopReason !== "stop" || !extractAssistantText(entry, index.replacements).trim()) return;
+      reply = entry;
+    }
+  }
+  return reply;
+}
+
+// A quote can prove an existing resolution, never import the resolving turn's tasks or permissions.
+function collectQuotedResolutions(
+  index: SessionIndex,
+  effective: readonly SessionEntry[],
+  candidates: ReadonlyMap<string, TurnTagRecord>,
+  validTags: ReadonlyMap<string, TurnTagRecord>,
+  directIds: ReadonlySet<string>,
+  resolvedKeys: Set<string>,
+): void {
+  const replies = new Map<string, string>();
+  for (const [uid, rec] of candidates) {
+    const reply = resolutionReply(rec, index);
+    if (reply && isTurnTagValidForIndex(rec, index)) replies.set(uid, reply.id);
+  }
+  if (!replies.size) return;
+  const conflicts = new Set<string>();
+  const proven = new Map<string, string[]>();
+  const visiting = new Set<string>();
+  const edits = new Set<string>();
+  const changed = (rec: TurnTagRecord) => rec.sourceEntryIds!.some(id => edits.has(id));
+  const inspect = (summary: SessionEntry, view: SessionIndex, dialogue: boolean, lineage: boolean) => {
+    if (summary.type !== "branch_summary" || visiting.has(summary.id) || view.hiddenIds.has(summary.id) || view.replacements.has(summary.id)) return;
+    const d = summary.details as Partial<AcmGraftDetails> | undefined;
+    if (d?.kind !== "acm_graft" || !Array.isArray(d.blocks)) return;
+    const quoted = new Set<string>();
+    const users = new Set<string>();
+    let origin: { source: SessionIndex; branch: SessionEntry[]; positions: Map<string, number> } | undefined;
+    const getOrigin = () => {
+      if (!origin) {
+        const path = getPathToEntry(index.byId, summary.fromId);
+        const branch = sliceEffectiveBranch(path);
+        origin = { source: createBranchIndexView(index, path), branch, positions: new Map(branch.map((e, i) => [e.id, i])) };
+      }
+      return origin;
+    };
+    visiting.add(summary.id);
+    for (const block of d.blocks) {
+      if (!block || (block.kind !== "verbatim" && block.kind !== "verbatim_range")) continue;
+      const range = block.kind === "verbatim_range";
+      if (range && !Array.isArray(block.refs)) continue;
+      const local = range ? dialogueSourceView(view, block.source) : view;
+      const inDialogue = dialogue || (range && block.view === "dialogue");
+      for (const ref of range ? block.refs : [block.ref]) {
+        if (!resolveDurableRefLine(ref, local)) continue;
+        const entry = local.byId.get(ref.entryId)!;
+        if (entry.type === "branch_summary") {
+          // Follow only the intervening source suffix, not every shared prefix at every hop.
+          let cursor = index.byId.get(summary.fromId);
+          const added: string[] = [];
+          let crossedCompaction = false;
+          while (cursor && cursor !== entry) {
+            if (cursor.type === "compaction") crossedCompaction = true;
+            if (cursor.type === "context_edit" && !edits.has(cursor.targetId)) {
+              edits.add(cursor.targetId);
+              added.push(cursor.targetId);
+            }
+            if (!cursor.parentId || index.lineById.get(cursor.parentId)! >= index.lineById.get(cursor.id)!) break;
+            cursor = index.byId.get(cursor.parentId);
+          }
+          const inherited = cursor === entry && (!crossedCompaction || getOrigin().positions.has(entry.id));
+          inspect(entry, local, inDialogue, lineage && inherited && !edits.has(entry.id));
+          for (const id of added) edits.delete(id);
+          continue;
+        }
+        if (inDialogue && dialogueText(entry, local)?.role !== entryRole(entry)) continue;
+        if (replies.has(entry.id)) {
+          if (local.replacements.has(entry.id)) conflicts.add(entry.id);
+          users.add(entry.id);
+        }
+        if (isAssistantRunEnding(entry)) {
+          let parent = entry.parentId ? index.byId.get(entry.parentId) : undefined;
+          while (parent && parent.type !== "branch_summary" && entryRole(parent) !== "user") {
+            const next = parent.parentId ? index.byId.get(parent.parentId) : undefined;
+            if (!next || index.lineById.get(next.id)! >= index.lineById.get(parent.id)!) break;
+            parent = next;
+          }
+          if (parent && replies.has(parent.id) && (replies.get(parent.id) !== entry.id || local.replacements.has(entry.id))) conflicts.add(parent.id);
+        }
+        if (!local.replacements.has(entry.id)) quoted.add(entry.id);
+      }
+    }
+    visiting.delete(summary.id);
+    // Do not stitch together fragments from sibling quotes or an unrelated /tree branch.
+    if (!lineage) return;
+    for (const uid of users) {
+      if (!quoted.has(uid) || !quoted.has(replies.get(uid)!)) continue;
+      const rec = candidates.get(uid)!;
+      const ids = rec.sourceEntryIds!;
+      if (changed(rec)) continue;
+      const { source, branch, positions } = getOrigin();
+      const start = positions.get(uid);
+      if (start === undefined || !ids.every((id, i) => branch[start + i]?.id === id) || !isTurnTagValidForIndex(rec, source)) continue;
+      for (let i = start + ids.length; i < branch.length; i++) {
+        const entry = branch[i]!;
+        if (entryRole(entry) === "user" || entry.type === "branch_summary" ||
+            (entry.type === "custom_message" && !isInTurnAcmCustomMessage(entry))) break;
+        if (isAssistantRunEnding(entry)) conflicts.add(uid);
+      }
+      for (const key of rec.resolvedItemKeys ?? []) {
+        if (typeof key !== "string" || resolvedKeys.has(key)) continue;
+        const split = key.lastIndexOf(":");
+        const kind = key.slice(split + 1);
+        if (kind !== "deferred" && kind !== "unaddressed") continue;
+        const opened = validTags.get(key.slice(0, split));
+        if (!opened || !directIds.has(opened.entryId) || opened.editFingerprint !== "clean" ||
+            changed(opened) || !isTurnTagValidForIndex(opened, source)) continue;
+        if (!opened.sourceEntryIds!.every(id => (positions.get(id) ?? Infinity) < start)) continue;
+        const keys = proven.get(uid) ?? [];
+        keys.push(key);
+        proven.set(uid, keys);
+      }
+    }
+  };
+  for (const e of effective) if (e.type === "branch_summary") inspect(e, index, false, true);
+  for (const [uid, keys] of proven) if (!conflicts.has(uid)) for (const key of keys) resolvedKeys.add(key);
+}
+
 function openItemKey(entryId: string, kind: OpenLedgerItem["kind"]): string {
   return `${entryId}:${kind}`;
 }
@@ -1333,11 +1489,21 @@ export class AmbientJevCoordinator {
     // Collect valid tags and resolved keys only from turns whose full source slice is live on effectiveBranch
     const resolvedKeys = new Set<string>();
     const validTagByUserId = new Map<string, TurnTagRecord>();
+    const candidates = new Map<string, TurnTagRecord>();
     for (const uid of visibleUserIds) {
       const rec = st.turnTags.get(uid);
-      if (!rec || !isTurnTagValidForIndex(rec, index, directEffectiveIds, true)) continue;
+      if (!rec) continue;
+      if (!isTurnTagValidForIndex(rec, index, directEffectiveIds, true)) {
+        if (!directEffectiveIds.has(uid) && !st.extensionUserIds.has(uid) &&
+            Array.isArray(rec.resolvedItemKeys) && rec.resolvedItemKeys.length) candidates.set(uid, rec);
+        continue;
+      }
       validTagByUserId.set(uid, rec);
       for (const k of rec.resolvedItemKeys ?? []) resolvedKeys.add(k);
+    }
+
+    if (candidates.size && validTagByUserId.size) {
+      collectQuotedResolutions(index, effective, candidates, validTagByUserId, directEffectiveIds, resolvedKeys);
     }
 
     const items: OpenLedgerItem[] = [];
