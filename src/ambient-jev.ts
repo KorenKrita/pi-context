@@ -1131,6 +1131,7 @@ function collectQuotedResolutions(
   validTags: ReadonlyMap<string, TurnTagRecord>,
   directIds: ReadonlySet<string>,
   resolvedKeys: Set<string>,
+  proofOnly?: Set<string>,
 ): void {
   const replies = new Map<string, string>();
   for (const [uid, rec] of candidates) {
@@ -1246,7 +1247,11 @@ function collectQuotedResolutions(
     }
   };
   for (const e of effective) if (e.type === "branch_summary") inspect(e, false, true);
-  for (const [uid, keys] of proven) if (!conflicts.has(uid)) for (const key of keys) resolvedKeys.add(key);
+  for (const [uid, keys] of proven) {
+    if (conflicts.has(uid)) continue;
+    if (!directIds.has(uid)) proofOnly?.add(uid);
+    for (const key of keys) resolvedKeys.add(key);
+  }
 }
 
 function openItemKey(entryId: string, kind: OpenLedgerItem["kind"]): string {
@@ -1483,6 +1488,7 @@ export class AmbientJevCoordinator {
     persisted: boolean,
     index: SessionIndex,
     activeBranch: readonly SessionEntry[],
+    proofOnly?: Set<string>,
   ): OpenLedgerItem[] {
     const st = this.getState(smKey, sessionId, persisted);
     if (st.turnTags.size === 0) return [];
@@ -1513,7 +1519,7 @@ export class AmbientJevCoordinator {
     }
 
     if (candidates.size && validTagByUserId.size) {
-      collectQuotedResolutions(index, effective, candidates, validTagByUserId, directEffectiveIds, resolvedKeys);
+      collectQuotedResolutions(index, effective, candidates, validTagByUserId, directEffectiveIds, resolvedKeys, proofOnly);
     }
 
     const items: OpenLedgerItem[] = [];
@@ -1936,6 +1942,7 @@ export class AmbientJevCoordinator {
       return txt.trim().length > 0 && !isSyntheticUserPrompt(txt);
     });
 
+    const proofOnly = new Set<string>();
     const activeOpenIds = new Set(
       this.computeActiveOpenItems(
         params.smKey,
@@ -1943,6 +1950,7 @@ export class AmbientJevCoordinator {
         params.persisted,
         params.index,
         params.activeBranch,
+        proofOnly,
       ).map((i) => i.entryId),
     );
 
@@ -1958,6 +1966,7 @@ export class AmbientJevCoordinator {
     // settlement evidence actually lies on the carrying summary's fromId source lineage.
     const candidateDropped = humanDropped.filter((d) => {
       if (activeOpenIds.has(d.entryId)) return true;
+      if (proofOnly.has(d.entryId)) return false;
       const tag = st.turnTags.get(d.entryId);
       if (!tag) return true;
       if (directEffectiveIds.has(d.entryId)) {

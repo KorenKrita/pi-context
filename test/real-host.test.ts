@@ -1151,7 +1151,7 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
-  for (const scenario of ["tool anchor", "carried opener", "independent reminder"]) {
+  for (const scenario of ["tool anchor", "carried opener", "independent reminder", "proof only"]) {
     test(`Quoted closure: ${scenario}`, async () => {
       const queue: ScriptedReply[] = [];
       const usage = { prompt_tokens: 55_000, completion_tokens: 24, total_tokens: 55_024 };
@@ -1211,6 +1211,13 @@ describe("pi-context real Pi host integration regressions", () => {
         const wire = JSON.stringify(host.llm.requests[n]).match(/L\d+ \[(?:constraint|deferred)\]/g) ?? [];
         expect(wire).toContain(`${opened} [constraint]`);
         expect(wire).not.toContain(`${opened} [deferred]`);
+        if (scenario !== "proof only") return;
+        const before = host.llm.systemOneRequests.length;
+        await ask("Archive", "Archived.", graft("archive", anchor, [{ text: "Remain read-only." }]));
+        const gate = host.llm.systemOneRequests.slice(before).find((r: any) => r.questions.dropped_has_open_obligation);
+        const dropped = (gate?.state as any)?.dropped_user_turns;
+        expect(sm.getBranch().some(e => e.type === "branch_summary" && (e.details as any)?.headline === "archive")).toBe(true);
+        expect(dropped?.[user]).toBeUndefined();
       } finally { await host.dispose(); }
     });
   }
