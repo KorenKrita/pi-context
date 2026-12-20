@@ -1042,7 +1042,7 @@ export function shouldCheckArchive(raw: string): boolean {
     return !/^(?:hi|hello|thanks|thank you|good (?:morning|night)|haha|lol)\b/iu.test(text) ||
       /\b(?:remember|earlier|previous|before|last|again|still|same|resume|continue|return|try|retry|run|use|change|instead|what|when|where|who|which|why|how|check|review|verify|confirm|update)\b/iu.test(text.replace(/\bfor (?:the |your )?update\b/giu, ""));
   }
-  const past = /之前|以前|先前|当时|刚才|上[次回轮周个]|[昨前]天|历史|记得|记忆|回忆|[说做问跑试提讲]过|约定|原[先定来文]|前面|那时|那天|还剩|提到|最初|后来|曾经/u;
+  const past = /之前|以前|先前|当时|刚才|上[次回轮周个版]|(?:沿用|照搬|复用)(?:旧版|老版|前版)|[昨前]天|历史|记得|记忆|回忆|[说做问跑试提讲]过|约定|原[先定来文]|前面|那时|那天|还剩|提到|最初|后来|曾经/u;
   const followUp = /继续|接着|回到|接上|恢复|重[来试跑启]|再[来试看做跑用]|试[试一下]|重新|再[弄搞]|重做|重放|后续|接下来|下一|照旧|按|待办|未完|推进|开始|执行|放行|汇报|跟进|补上|[做跑修]完|再启|[先都]做|开工|开干|跑吧|做[吧下个一\d]|改|换|取消|撤|别再|不要|不是|错了/u;
   const evidence = /总结|复盘|回[顾看]|查|记录|进度|结果|结论|还原|翻[翻下看一]|数据|方案|证据|那[个份套条版俩]|确定|[前上]一|上限|阈值|单位|那.{0,16}(?:多少|什么|怎么|呢|吗|谁|哪|何时)|上述|刚刚|数值|进展|还要|还有/u;
   // A short topic or elliptical follow-up can depend entirely on earlier turns.
