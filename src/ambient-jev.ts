@@ -1716,15 +1716,15 @@ export class AmbientJevCoordinator {
             completed: "Concrete requested answer, analysis, or code change was delivered without unresolved failure",
             partial_ongoing: "Partial progress made, follow-up pending, or waiting on user confirmation",
             dead_end: "Attempted approach failed, errored out, or was disproven/abandoned without resolving the ask",
-            chat_or_ack: "Brief acknowledgement, greeting, or casual chat with no substantive task deliverable",
+            chat_or_ack: "Acknowledgement, greeting, or banter with no genuine task or question",
           },
         },
         defers_future_topic: {
           type: "bool",
           instructions: "Does `turn_user_ask` explicitly defer a topic or task to be handled or discussed later?",
           criteria: {
-            true: "User explicitly sets aside a topic/task for later discussion or follow-up (e.g., 'discuss later', 'handle afterwards', '后面单独讨论')",
-            false: "User does not explicitly defer any separate topic or task for later",
+            true: "User genuinely requests later work or discussion, even in a playful tone (e.g., 后面单独讨论)",
+            false: "No actual follow-up is intended; fictional banter (e.g. a CPU opening its own PR) is not a plan",
           },
         },
         leaves_unaddressed_ask: {
@@ -1732,8 +1732,8 @@ export class AmbientJevCoordinator {
           instructions:
             "Does `turn_user_ask` contain a concrete request or question that was not yet answered or completed in `turn_assistant_reply`?",
           criteria: {
-            true: "A concrete sub-request or question in `turn_user_ask` remains unanswered or unexecuted after `turn_assistant_reply`",
-            false: "Every immediate request in `turn_user_ask` was addressed in `turn_assistant_reply`, or `turn_user_ask` is only a short confirmation",
+            true: "A genuine request or question remains open, even with humor, technical jokes around a real task, or a request for creative work",
+            false: "All actual requests were addressed, or this is just acknowledgement, fictional banter or a rhetorical joke without a request",
           },
         },
         sets_standing_constraint: {

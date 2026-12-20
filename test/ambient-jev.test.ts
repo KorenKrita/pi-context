@@ -500,6 +500,39 @@ describe("ambient Jev, safe anchors, graft preflight & departed-branch indexing"
     expect(open()).toContain("deferred");
   });
 
+  test("playful intent: tag questions distinguish fictional banter from genuine requests in a joke", async () => {
+    const sm = createFakeSession();
+    const coord = new AmbientJevCoordinator({ cacheDir: null });
+    const calls: any[] = [];
+    const ctx: any = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any) => {
+      calls.push(req);
+      return { stopReason: "stop", answers: {
+        defers_future_topic: { type: "bool", probability: [prompts[1], prompts[3]].includes(req.state.turn_user_ask) ? 0.98 : 0.01 },
+      } };
+    } } };
+    const prompts = ["等月亮下班了让它帮服务器请个假，哈哈。", "哈哈，玩笑归玩笑，晚点请帮我检查服务器超时。",
+      "哈哈，等 CPU 学会摸鱼了，让它明天自己开个 PR 给风扇放假吧。",
+      "哈哈，风扇又要起飞了，明天请帮我核对 CPU 温度和风扇转速。"];
+    for (const content of prompts) {
+      sm.append({ type: "message", message: { role: "user", content } } as any);
+      sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "明白。" }] } } as any);
+      coord.scheduleTurnTagging({ smKey: sm, sm, ctx, sessionId: sm.getSessionId(), persisted: false,
+        allEntries: sm.entries, activeBranch: sm.getBranch() });
+      await coord.waitForIdle(sm);
+    }
+    expect(calls.map(c => c.state.turn_user_ask)).toEqual(prompts);
+    const index = buildSessionIndex(sm.entries, sm.getSessionId(), sm.getBranch());
+    const items = coord.computeActiveOpenItems(sm, sm.getSessionId(), false, index, sm.getBranch());
+    expect(items.map(i => i.preview)).toEqual([prompts[1], prompts[3]]);
+    for (const { questions } of calls) {
+      expect(questions.defers_future_topic.criteria.false).toContain("CPU");
+      for (const key of ["defers_future_topic", "leaves_unaddressed_ask"]) {
+        expect(questions[key].criteria.false).toMatch(/banter|fictional/i);
+        expect(questions[key].criteria.true).toMatch(/playful|humor/i);
+      }
+    }
+  });
+
   test("3. Call Site A: ambient turn tagging creates & resolves openLedger, skips aborted/synthetic turns, and invalidates on context_edit(null)", async () => {
     const sm = createFakeSession("sess-site-a");
     sm.append({ type: "model_change", provider: "p", modelId: "m" } as any);
