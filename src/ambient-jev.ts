@@ -1502,7 +1502,7 @@ export class AmbientJevCoordinator {
       const rec = st.turnTags.get(uid);
       if (!rec) continue;
       if (!isTurnTagValidForIndex(rec, index, directEffectiveIds, true)) {
-        if (!directEffectiveIds.has(uid) && !st.extensionUserIds.has(uid) &&
+        if (!st.extensionUserIds.has(uid) &&
             Array.isArray(rec.resolvedItemKeys) && rec.resolvedItemKeys.length) candidates.set(uid, rec);
         continue;
       }

@@ -1151,6 +1151,64 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
+  for (const scenario of ["tool anchor"]) {
+    test(`Quoted closure: ${scenario}`, async () => {
+      const queue: ScriptedReply[] = [];
+      const usage = { prompt_tokens: 55_000, completion_tokens: 24, total_tokens: 55_024 };
+      const host = await createRealPiHost({
+        queue, ambientJev: { enabled: true, cacheDir: null },
+        onSystemOne({ state, questions }: any) {
+          return Object.fromEntries(Object.entries(questions).map(([key, q]: any) => {
+            if (q.type === "choice") {
+              const keys = Object.keys(q.criteria);
+              return [key, { type: "choice", choice: keys[0], confidence: 1,
+                probabilities: Object.fromEntries(keys.map((k, i) => [k, i === 0 ? 1 : 0])) }];
+            }
+            const ask = state.turn_user_ask;
+            const yes = key === "defers_future_topic" && (ask === "Defer port check; stay read-only." || ask === "Check port; defer theme.") ||
+              key === "sets_standing_constraint" && ask === "Defer port check; stay read-only." ||
+              key.endsWith("_deferred") && key.startsWith("resolve_") && ask === "Check port; defer theme." ||
+              key === "payload_covers_dropped";
+            return [key, { type: "noul", noul: yes ? 0.99 : 0.01 }];
+          }));
+        },
+      });
+      const { sm, session } = host;
+      const ref = (id: string) => `L${sm.getEntries().findIndex(e => e.id === id) + 2}`;
+      const lastUser = () => ref(sm.getBranch().findLast(e => e.type === "message" && e.message.role === "user")!.id);
+      const ask = async (prompt: string, text: string, tool?: ScriptedReply) => {
+        const tags = () => host.metrics.filter(m => m.event === "ambient_jev_eval" && m.outcome === "tagged").length;
+        const n = tags();
+        queue.push(...(tool ? [tool] : []), { text, usage });
+        await session.prompt(prompt);
+        const end = Date.now() + 1500;
+        while (tags() === n && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
+        expect(tags()).toBeGreaterThan(n);
+        return ref(sm.getLeafId()!);
+      };
+      const graft = (id: string, to: string, payload: unknown[]): ScriptedReply => ({
+        tool: "acm_graft", id, args: { to, headline: id, payload: [...payload, { ref: "current_user" }] },
+      });
+      try {
+        await ask("Setup", "Ready.", { tool: "acm_tree", id: "setup", args: {} });
+        await ask("Defer port check; stay read-only.", "Pending.");
+        const opened = ref(sm.getEntries().find(e => e.type === "message" && e.message.role === "user" &&
+          JSON.stringify(e.message.content).includes("Defer port check"))!.id);
+        const done = await ask("Check port; defer theme.", "Port confirmed.", { tool: "acm_tree", id: "check", args: {}, preamble: "Checking." });
+        const user = lastUser();
+        const batch = ref(sm.getBranch().findLast(e => e.type === "message" && e.message.role === "toolResult")!.id);
+        const pair = [{ ref: user }, { ref: done }];
+        await ask("Fold", "Folded.", graft("fold", batch, pair));
+        expect(sm.getBranch().some(e => e.type === "branch_summary" && (e.details as any)?.headline === "fold")).toBe(true);
+        const n = host.llm.requests.length;
+        await ask("Probe", "OK.");
+        const wire = JSON.stringify(host.llm.requests[n]).match(/L\d+ \[(?:constraint|deferred)\]/g) ?? [];
+        expect(wire).toContain(`${opened} [constraint]`);
+        expect(wire).not.toContain(`${opened} [deferred]`);
+      } finally { await host.dispose(); }
+    });
+  }
+
   test("A4/A5/A6/INC4/INC7 (real host): real stopReason=stop & sidecar, per-kind obligation resolution, mixed-sample anchor recommendation, live host redline bypass, and target-hidden user entry", async () => {
     const waitForMetric = async (pred: () => boolean, ms = 1500) => {
       const end = Date.now() + ms;
