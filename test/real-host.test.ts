@@ -620,6 +620,42 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
+  test("Contextual recall: self-contained questions skip both checks after an archive hit", async () => {
+    const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
+    process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
+    const queue: ScriptedReply[] = [];
+    const host = await createRealPiHost({
+      queue, ambientJev: { enabled: false }, archiveHints: { enabled: true, shadow: { enabled: true } },
+      onSystemOne({ state, questions }: any) {
+        const choice = Object.keys(state.archived_branches ?? {})[0];
+        return Object.fromEntries(Object.keys(questions).map(k => [k, k === "which_archived_branch"
+          ? { type: "choice", choice, probabilities: { [choice!]: 1 }, confidence: 1 }
+          : { type: "noul", noul: k === "resumes_archived" ? 0.98 : 0.01 }]));
+      },
+    });
+    try {
+      queue.push({ text: "Ready." }, { text: "Limit 6." }, { text: "Noted." });
+      await host.session.prompt("开始");
+      const fork = host.sm.getLeafId()!;
+      await host.session.prompt("记录上限");
+      await host.session.navigateTree(fork, { summarize: false });
+      await host.session.prompt("继续");
+      expect(JSON.stringify(host.llm.requests.at(-1)).includes("archived branches:")).toBe(true);
+      for (const ask of ["第一题：2 + 2 = ?", "第一次做这道题：2 加 2 是多少？"]) {
+        const calls = host.llm.systemOneRequests.length;
+        queue.push({ text: "4" });
+        await host.session.prompt(ask);
+        expect(host.llm.systemOneRequests).toHaveLength(calls);
+        expect(host.metrics.findLast(m => m.event === "archive_hints_eval")?.outcome).toBe("skipped_no_recall_cue");
+        expect(JSON.stringify(host.llm.requests.at(-1))).not.toContain("archived branches:");
+      }
+    } finally {
+      if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
+      else process.env.PI_ACM_CONTEXTUAL_RECALL = previous;
+      await host.dispose();
+    }
+  });
+
   test("Contextual recall: explicit short topics outrank earlier sliding fragments", async () => {
     const previous = process.env.PI_ACM_CONTEXTUAL_RECALL;
     process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
