@@ -1200,7 +1200,7 @@ function collectQuotedResolutions(
         if (isAssistantRunEnding(entry)) {
           let parent = entry.parentId ? index.byId.get(entry.parentId) : undefined;
           while (parent && parent.type !== "branch_summary" && entryRole(parent) !== "user") {
-            if (parent.type === "custom_message" && !isInTurnAcmCustomMessage(parent)) break;
+            if (parent.type === "custom" && parent.customType === ACM_CUSTOM_RUN_START_ENTRY_TYPE) break;
             const next = parent.parentId ? index.byId.get(parent.parentId) : undefined;
             if (!next || index.lineById.get(next.id)! >= index.lineById.get(parent.id)!) break;
             parent = next;

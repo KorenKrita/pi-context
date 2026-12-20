@@ -1151,7 +1151,7 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
-  for (const scenario of ["tool anchor", "carried opener"]) {
+  for (const scenario of ["tool anchor", "carried opener", "independent reminder"]) {
     test(`Quoted closure: ${scenario}`, async () => {
       const queue: ScriptedReply[] = [];
       const usage = { prompt_tokens: 55_000, completion_tokens: 24, total_tokens: 55_024 };
@@ -1199,6 +1199,11 @@ describe("pi-context real Pi host integration regressions", () => {
         const user = lastUser();
         const batch = ref(sm.getBranch().findLast(e => e.type === "message" && e.message.role === "toolResult")!.id);
         const pair = [{ ref: user }, { ref: done }];
+        if (scenario === "independent reminder") {
+          queue.push({ text: "Reminder received.", usage });
+          await session.sendCustomMessage({ customType: "daily_reminder", content: "Acknowledge.", display: false }, { triggerTurn: true });
+          pair.push({ ref: ref(sm.getLeafId()!) });
+        }
         await ask("Fold", "Folded.", graft("fold", scenario === "tool anchor" ? batch : anchor, pair));
         expect(sm.getBranch().some(e => e.type === "branch_summary" && (e.details as any)?.headline === "fold")).toBe(true);
         const n = host.llm.requests.length;
