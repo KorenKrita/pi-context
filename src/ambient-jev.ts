@@ -1488,7 +1488,7 @@ export class AmbientJevCoordinator {
     persisted: boolean,
     index: SessionIndex,
     activeBranch: readonly SessionEntry[],
-    proofOnly?: Set<string>,
+    preflight?: { proofOnly: Set<string>; resolvedKeys: Set<string> },
   ): OpenLedgerItem[] {
     const st = this.getState(smKey, sessionId, persisted);
     if (st.turnTags.size === 0) return [];
@@ -1503,7 +1503,7 @@ export class AmbientJevCoordinator {
     }
 
     // Collect valid tags and resolved keys only from turns whose full source slice is live on effectiveBranch
-    const resolvedKeys = new Set<string>();
+    const resolvedKeys = preflight?.resolvedKeys ?? new Set<string>();
     const validTagByUserId = new Map<string, TurnTagRecord>();
     const candidates = new Map<string, TurnTagRecord>();
     for (const uid of visibleUserIds) {
@@ -1519,7 +1519,7 @@ export class AmbientJevCoordinator {
     }
 
     if (candidates.size && validTagByUserId.size) {
-      collectQuotedResolutions(index, effective, candidates, validTagByUserId, directEffectiveIds, resolvedKeys, proofOnly);
+      collectQuotedResolutions(index, effective, candidates, validTagByUserId, directEffectiveIds, resolvedKeys, preflight?.proofOnly);
     }
 
     const items: OpenLedgerItem[] = [];
@@ -1943,16 +1943,11 @@ export class AmbientJevCoordinator {
     });
 
     const proofOnly = new Set<string>();
-    const activeOpenIds = new Set(
-      this.computeActiveOpenItems(
-        params.smKey,
-        params.sessionId,
-        params.persisted,
-        params.index,
-        params.activeBranch,
-        proofOnly,
-      ).map((i) => i.entryId),
+    const resolvedKeys = new Set<string>();
+    const activeItems = this.computeActiveOpenItems(
+      params.smKey, params.sessionId, params.persisted, params.index, params.activeBranch, { proofOnly, resolvedKeys },
     );
+    const activeOpenIds = new Set(activeItems.map(i => i.entryId));
 
     const effectiveBranchForTrust = sliceEffectiveBranch(params.activeBranch);
     const directEffectiveIds = new Set<string>();
@@ -2096,7 +2091,12 @@ export class AmbientJevCoordinator {
       const droppedMap: JsonObject = {};
       for (const d of tierDroppedSample) {
         const data = getDroppedData(d);
+        const open = activeItems.filter(i => i.entryId === d.entryId).map(i => i.kind);
+        const resolved = open.length ? extractOpenKinds(st.turnTags.get(d.entryId)!)
+          .filter(kind => resolvedKeys.has(openItemKey(d.entryId, kind))) : [];
         droppedMap[d.ref] = {
+          ...(open.length ? { open_kinds: open } : {}),
+          ...(resolved.length ? { resolved_kinds: resolved } : {}),
           user: clipFlex(data.userText, tier.dropUser),
           assistant_reply_end: data.replyText ? clipFlex(data.replyText, tier.dropReply) : "(no assistant reply yet)",
           ...(data.nextUser ? { next_user_turn: `${data.nextUser.ref}: ${clipText(data.nextUser.text, tier.dropNext)}` } : {}),
@@ -2122,10 +2122,13 @@ export class AmbientJevCoordinator {
 
       const tierQuestions: Record<string, ClassifierQuestion> = {};
       if (tierDroppedSample.length > 0) {
+        const ledgerRule = tierDroppedSample.some(d => activeOpenIds.has(d.entryId))
+          ? " Preserve open_kinds; resolved_kinds are closed and need not be carried, even if the earlier reply says pending."
+          : "";
         tierQuestions.dropped_has_open_obligation = {
           type: "bool",
           instructions:
-            "Does `dropped_user_turns` contain an unfinished request, deferred topic, or active standing rule that still applies?",
+            "Does `dropped_user_turns` contain an unfinished request, deferred topic, or active standing rule that still applies?" + ledgerRule,
           criteria: {
             true: "At least one entry in `dropped_user_turns` asks for unfinished work, explicitly defers a topic for later, or states an active rule",
             false: "Every entry in `dropped_user_turns` is already completed, superseded, or purely conversational acknowledgement",
@@ -2134,7 +2137,7 @@ export class AmbientJevCoordinator {
         tierQuestions.payload_covers_dropped = {
           type: "bool",
           instructions:
-            "Do `graft_synthesis` and `carried_verbatim_refs` preserve (or explicitly mark resolved/closed) every open obligation from `dropped_user_turns`?",
+            "Do `graft_synthesis` and `carried_verbatim_refs` preserve (or explicitly mark resolved/closed) every open obligation from `dropped_user_turns`?" + ledgerRule,
           criteria: {
             true: "Every open ask, deferred topic, and active rule in `dropped_user_turns` is explicitly stated in `graft_synthesis`, quoted in `carried_verbatim_refs`, or explicitly noted as completed/closed",
             false: "At least one open ask, deferred topic, or active rule in `dropped_user_turns` is omitted from `graft_synthesis` and `carried_verbatim_refs`",
@@ -2144,7 +2147,7 @@ export class AmbientJevCoordinator {
           for (const d of tierDroppedSample) {
             tierQuestions[`missed_${d.ref}`] = {
               type: "bool",
-              instructions: `Does \`dropped_user_turns.${d.ref}\` contain an active open request, deferred topic, or standing rule that is omitted from \`graft_synthesis\` and \`carried_verbatim_refs\`?`,
+              instructions: `Does \`dropped_user_turns.${d.ref}\` contain an active open request, deferred topic, or standing rule that is omitted from \`graft_synthesis\` and \`carried_verbatim_refs\`?` + ledgerRule,
               criteria: {
                 true: `\`dropped_user_turns.${d.ref}\` has an open request, deferred topic, or active rule that is NOT preserved or closed in \`graft_synthesis\` or \`carried_verbatim_refs\``,
                 false: `\`dropped_user_turns.${d.ref}\` has no active open obligation, OR its obligation is explicitly preserved or marked closed in \`graft_synthesis\` or \`carried_verbatim_refs\``,
