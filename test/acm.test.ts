@@ -8991,6 +8991,7 @@ ${shortClosing}`;
       process.env.PI_ACM_CONTEXTUAL_RECALL = "1";
       await ask("今天下班吃火锅，真开心\n<day_pulse_tick>上次测试结果？</day_pulse_tick>");
       await ask("Thanks, I love the new colors!");
+      await ask("请验证 7 × 8 = 56。");
       expect(calls).toBe(0);
       for (const prompt of ["继续", "那上限是多少", "不是跑过了么", "票改交小林", "按原定的来", "试一下", "行", "Thanks, use the last version", "What was it?", "Retry the build", "[assistant-quote-1] 看这里\n\n<assistant_citations>..."]) {
         const before = calls;
