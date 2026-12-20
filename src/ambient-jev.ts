@@ -7,6 +7,7 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import {
   buildSessionIndex,
   cleanText,
+  collectBranchEdits,
   collectCarriedUserIdsInBlocks,
   matchingUserIds,
   visibleUserText,
@@ -1142,8 +1143,12 @@ function collectQuotedResolutions(
   const visiting = new Set<string>();
   const edits = new Set<string>();
   const changed = (rec: TurnTagRecord) => rec.sourceEntryIds!.some(id => edits.has(id));
-  const inspect = (summary: SessionEntry, view: SessionIndex, dialogue: boolean, lineage: boolean) => {
-    if (summary.type !== "branch_summary" || visiting.has(summary.id) || view.hiddenIds.has(summary.id) || view.replacements.has(summary.id)) return;
+  // Proof only accepts unchanged text. Check each quote's local edits without copying
+  // unrelated archived edits into a new SessionIndex at every dialogue hop.
+  const layers: ReturnType<typeof collectBranchEdits>[] = [];
+  const replaced = (id: string) => index.replacements.has(id) || layers.some(layer => layer.replacements.has(id));
+  const inspect = (summary: SessionEntry, dialogue: boolean, lineage: boolean) => {
+    if (summary.type !== "branch_summary" || visiting.has(summary.id) || index.hiddenIds.has(summary.id) || replaced(summary.id)) return;
     const d = summary.details as Partial<AcmGraftDetails> | undefined;
     if (d?.kind !== "acm_graft" || !Array.isArray(d.blocks)) return;
     const quoted = new Set<string>();
@@ -1162,11 +1167,12 @@ function collectQuotedResolutions(
       if (!block || (block.kind !== "verbatim" && block.kind !== "verbatim_range")) continue;
       const range = block.kind === "verbatim_range";
       if (range && !Array.isArray(block.refs)) continue;
-      const local = range ? dialogueSourceView(view, block.source) : view;
+      const sourceId = range && block.source?.sessionId === index.sessionId ? block.source.entryId : undefined;
+      if (sourceId) layers.push(collectBranchEdits(getPathToEntry(index.byId, sourceId)));
       const inDialogue = dialogue || (range && block.view === "dialogue");
       for (const ref of range ? block.refs : [block.ref]) {
-        if (!resolveDurableRefLine(ref, local)) continue;
-        const entry = local.byId.get(ref.entryId)!;
+        if (!resolveDurableRefLine(ref, index) || layers.some(layer => layer.hiddenIds.has(ref.entryId))) continue;
+        const entry = index.byId.get(ref.entryId)!;
         if (entry.type === "branch_summary") {
           // Follow only the intervening source suffix, not every shared prefix at every hop.
           let cursor = index.byId.get(summary.fromId);
@@ -1182,26 +1188,28 @@ function collectQuotedResolutions(
             cursor = index.byId.get(cursor.parentId);
           }
           const inherited = cursor === entry && (!crossedCompaction || getOrigin().positions.has(entry.id));
-          inspect(entry, local, inDialogue, lineage && inherited && !edits.has(entry.id));
+          inspect(entry, inDialogue, lineage && inherited && !edits.has(entry.id));
           for (const id of added) edits.delete(id);
           continue;
         }
-        if (inDialogue && dialogueText(entry, local)?.role !== entryRole(entry)) continue;
+        if (inDialogue && dialogueText(entry, index)?.role !== entryRole(entry)) continue;
         if (replies.has(entry.id)) {
-          if (local.replacements.has(entry.id)) conflicts.add(entry.id);
+          if (replaced(entry.id)) conflicts.add(entry.id);
           users.add(entry.id);
         }
         if (isAssistantRunEnding(entry)) {
           let parent = entry.parentId ? index.byId.get(entry.parentId) : undefined;
           while (parent && parent.type !== "branch_summary" && entryRole(parent) !== "user") {
+            if (parent.type === "custom_message" && !isInTurnAcmCustomMessage(parent)) break;
             const next = parent.parentId ? index.byId.get(parent.parentId) : undefined;
             if (!next || index.lineById.get(next.id)! >= index.lineById.get(parent.id)!) break;
             parent = next;
           }
-          if (parent && replies.has(parent.id) && (replies.get(parent.id) !== entry.id || local.replacements.has(entry.id))) conflicts.add(parent.id);
+          if (parent && replies.has(parent.id) && (replies.get(parent.id) !== entry.id || replaced(entry.id))) conflicts.add(parent.id);
         }
-        if (!local.replacements.has(entry.id)) quoted.add(entry.id);
+        if (!replaced(entry.id)) quoted.add(entry.id);
       }
+      if (sourceId) layers.pop();
     }
     visiting.delete(summary.id);
     // Do not stitch together fragments from sibling quotes or an unrelated /tree branch.
@@ -1235,7 +1243,7 @@ function collectQuotedResolutions(
       }
     }
   };
-  for (const e of effective) if (e.type === "branch_summary") inspect(e, index, false, true);
+  for (const e of effective) if (e.type === "branch_summary") inspect(e, false, true);
   for (const [uid, keys] of proven) if (!conflicts.has(uid)) for (const key of keys) resolvedKeys.add(key);
 }
 
