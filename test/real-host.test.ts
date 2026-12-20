@@ -1151,7 +1151,7 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
-  for (const scenario of ["tool anchor"]) {
+  for (const scenario of ["tool anchor", "carried opener"]) {
     test(`Quoted closure: ${scenario}`, async () => {
       const queue: ScriptedReply[] = [];
       const usage = { prompt_tokens: 55_000, completion_tokens: 24, total_tokens: 55_024 };
@@ -1190,15 +1190,16 @@ describe("pi-context real Pi host integration regressions", () => {
         tool: "acm_graft", id, args: { to, headline: id, payload: [...payload, { ref: "current_user" }] },
       });
       try {
-        await ask("Setup", "Ready.", { tool: "acm_tree", id: "setup", args: {} });
-        await ask("Defer port check; stay read-only.", "Pending.");
+        const base = await ask("Setup", "Ready.", { tool: "acm_tree", id: "setup", args: {} });
+        const anchor = await ask("Defer port check; stay read-only.", "Pending.",
+          scenario === "carried opener" ? graft("open", base, []) : undefined);
         const opened = ref(sm.getEntries().find(e => e.type === "message" && e.message.role === "user" &&
           JSON.stringify(e.message.content).includes("Defer port check"))!.id);
         const done = await ask("Check port; defer theme.", "Port confirmed.", { tool: "acm_tree", id: "check", args: {}, preamble: "Checking." });
         const user = lastUser();
         const batch = ref(sm.getBranch().findLast(e => e.type === "message" && e.message.role === "toolResult")!.id);
         const pair = [{ ref: user }, { ref: done }];
-        await ask("Fold", "Folded.", graft("fold", batch, pair));
+        await ask("Fold", "Folded.", graft("fold", scenario === "tool anchor" ? batch : anchor, pair));
         expect(sm.getBranch().some(e => e.type === "branch_summary" && (e.details as any)?.headline === "fold")).toBe(true);
         const n = host.llm.requests.length;
         await ask("Probe", "OK.");

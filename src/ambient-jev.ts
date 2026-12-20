@@ -1234,9 +1234,11 @@ function collectQuotedResolutions(
         const kind = key.slice(split + 1);
         if (kind !== "deferred" && kind !== "unaddressed") continue;
         const opened = validTags.get(key.slice(0, split));
-        if (!opened || !directIds.has(opened.entryId) || opened.editFingerprint !== "clean" ||
+        if (!opened || opened.editFingerprint !== "clean" ||
             changed(opened) || !isTurnTagValidForIndex(opened, source)) continue;
-        if (!opened.sourceEntryIds!.every(id => (positions.get(id) ?? Infinity) < start)) continue;
+        // A current_user graft owns the turn via its summary and reply, not the archived user node.
+        const sources = opened.sourceEntryIds!.filter(id => id !== opened.entryId || directIds.has(id));
+        if (!sources.every(id => (positions.get(id) ?? Infinity) < start)) continue;
         const keys = proven.get(uid) ?? [];
         keys.push(key);
         proven.set(uid, keys);
