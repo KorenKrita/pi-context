@@ -9017,7 +9017,10 @@ ${shortClosing}`;
       const sm = createFakeSession();
       sm.append({ type: "message", message: { role: "user", content: source } } as any);
       sm.branchWithSummary(null, "Field notes");
-      const h = createHarness({ ambientJev: { enabled: false } });
+      const reasons: Array<string | undefined> = [];
+      const h = createHarness({ ambientJev: { enabled: false }, metrics: { enabled: true, sink: event => {
+        if (event.event === "archive_hints_eval") reasons.push(event.belowReason);
+      } } });
       const bool = (probability: number) => ({ type: "bool", probability });
       const ctx = { sessionManager: sm, model: { contextWindow: 128_000 }, modelRegistry: {
         findOfType: () => ({}),
@@ -9036,6 +9039,8 @@ ${shortClosing}`;
       const out = await h.emit("context_with_system", { messages }, ctx);
       const read = await h.tools.get("acm_read")!.execute("r", { ref: "L2" }, undefined, undefined, ctx);
       expect(read.structuredContent.text).toBe(source);
+      await h.emit("session_shutdown", {}, ctx);
+      expect(reasons).toEqual([recall === 0.1 ? "intent" : undefined]);
       expect(messages[0]!.content).toBe(prompt);
       return out?.messages[0].content ?? prompt;
     };
@@ -9166,24 +9171,27 @@ ${shortClosing}`;
     const hidden = user("silverpine");
     sm.append({ type: "context_edit", targetId: hidden.id, replacement: null } as any);
     const calls: any[] = [];
-    let p = 0.81, match = 0.69, abstain = false, resume = false;
+    let intent = 0.93, p = 0.81, match = 0.69, abstain = false, resume = false;
     const ctx = { modelRegistry: { findOfType: () => ({}), classify: async (_: unknown, req: any, opts: any) => {
       calls.push({ req, opts });
       const key = Object.keys(req.state.archived_branches ?? {}).find(k => req.state.archived_branches[k].excerpt?.includes("happy arc"))!;
       const yes = (probability: number) => ({ type: "bool", probability });
       return { stopReason: "stop", answers: req.questions.same ? { same: yes(match), needed: yes(0.91) } : {
-        recalls_archived: yes(0.93), resumes_archived: yes(resume ? 0.99 : 0),
+        recalls_archived: yes(intent), resumes_archived: yes(resume ? 0.99 : 0),
         which_archived_branch: { type: "choice", choice: abstain ? "current_only" : key,
           probabilities: { [key]: abstain ? 0.01 : p, current_only: abstain ? 0.99 : 1 - p } },
       } };
     } } } as any;
-    const run = async () => {
+    const run = async (reason?: string) => {
       calls.length = 0;
-      return (await evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
+      const { hints, diagnostics } = await evaluateArchiveHintsWithDiagnostics({ ctx, allEntries: sm.getEntries(), activeBranch: sm.getBranch(),
         activeLeafId: sm.leafId, sessionId: sm.getSessionId(), config: DEFAULT_ARCHIVE_HINTS_CONFIG,
-        contextualRecall: true, userPrompt: "What did it say?" })).hints;
+        contextualRecall: true, userPrompt: "What did it say?" });
+      expect(diagnostics.belowReason).toBe(reason);
+      expect(diagnostics.outcome).toBe(reason ? "below_threshold" : "hit");
+      return hints;
     };
-    expect(await run()).toEqual([]);
+    expect(await run("evidence")).toEqual([]);
     expect(calls).toHaveLength(2);
     expect(calls[0].req.questions.which_archived_branch.criteria.current_only).toBeDefined();
     expect(calls[1].req.state.evidence.passage).toContain("happy arc");
@@ -9198,18 +9206,25 @@ ${shortClosing}`;
     expect(viewport.text).toContain("(dialogue L3, L4)");
     expect(viewport.text).not.toContain("happy arc");
     abstain = true;
-    expect(await run()).toEqual([]);
+    expect(await run("current_only")).toEqual([]);
     expect(calls).toHaveLength(1);
     abstain = false;
     p = 0.99;
     expect(await run()).toEqual(hints);
     expect(calls).toHaveLength(1);
+    intent = 0.64999;
+    expect(await run("intent")).toEqual([]);
+    expect(calls).toHaveLength(1);
+    intent = 0.93;
+    p = 0.69999;
+    expect(await run("branch_score")).toEqual([]);
+    expect(calls).toHaveLength(1);
     p = 0.6;
-    expect(await run()).toEqual([]);
+    expect(await run("branch_score")).toEqual([]);
     expect(calls).toHaveLength(1);
     resume = true;
     abstain = true;
-    expect(await run()).toEqual([]);
+    expect(await run("current_only")).toEqual([]);
     expect(calls).toHaveLength(1);
     abstain = false;
     const resumed = await run();

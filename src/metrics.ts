@@ -121,6 +121,7 @@ export type AcmMetricEvent =
     }
   | {
       event: "archive_hints_eval";
+      belowReason?: import("./archive-hints.js").EvaluateArchiveHintsDiagnostics["belowReason"];
       outcome:
         | "hit"
         | "below_threshold"

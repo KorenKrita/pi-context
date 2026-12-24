@@ -866,6 +866,10 @@ describe("scripts/telemetry-stats", () => {
     expect(summary.ambientJev).toMatchObject({ total: 1, byOutcome: [["tagged", 1]], elapsedMs: { count: 1, sum: 300 } });
     const report = formatAcmTelemetryReport(summary);
     expect(report).toContain("Candidate classifier waits: 3/6");
+    expect(report).toContain("Below threshold: unknown=1");
+    const rejected = { ...hint("below_threshold", 100, 2), belowReason: "evidence" as const };
+    const grouped = summarizeAcmTelemetry([...records, rejected, rejected], { days: null, dir: null, parseErrors: 0 });
+    expect(grouped.archiveHints.belowReasons).toEqual([["evidence", 2], ["unknown", 1]]);
     expect(report).toContain("waited eval elapsed (n=2)");
     expect(report).toContain("forceRoot=1/3 | same-thread requested=2/3, scored=1/3");
     expect(report).toContain("Ambient Jev (background): turn_tag=1 | outcomes: tagged=1 | background elapsed (n=1)");

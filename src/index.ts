@@ -1950,6 +1950,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         threshold: diagnostics.threshold,
         ...(diagnostics.boolProbs !== undefined ? { boolProbs: diagnostics.boolProbs } : {}),
         ...(diagnostics.gateScore !== undefined ? { gateScore: diagnostics.gateScore } : {}),
+        ...(diagnostics.belowReason ? { belowReason: diagnostics.belowReason } : {}),
         ...(diagnostics.choiceTopK !== undefined ? { choiceTopK: diagnostics.choiceTopK } : {}),
         selectedHints: hints.map((h) => ({
           tip: h.tip,

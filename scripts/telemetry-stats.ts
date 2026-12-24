@@ -280,6 +280,7 @@ export interface AcmTelemetrySummary {
   };
   archiveHints: {
     evalTotal: number;
+    belowReasons: Array<[string, number]>;
     byOutcome: Array<[string, number]>;
     candidatesPresentCount: number;
     hitCount: number;
@@ -1248,6 +1249,7 @@ export function summarizeAcmTelemetry(
     },
     archiveHints: {
       evalTotal: hintEvals.length,
+      belowReasons: topCounts(hintEvals.filter(e => e.outcome === "below_threshold").map(e => e.belowReason ?? "unknown"), Infinity),
       byOutcome: topCounts(hintEvals.map((e) => e.outcome), Infinity),
       candidatesPresentCount: evalsWithCandidates.length,
       hitCount: evalHits,
@@ -1556,6 +1558,7 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
   out.push(`\n[5] Archive Hints: ${ah.evalTotal} evals | ${ah.deliveryTotal} deliveries`);
   if (ah.evalTotal > 0) {
     out.push(`    Eval outcomes: ${fmtPairs(ah.byOutcome)} | classifier auth missing=${ah.classifierAuthMissingCount}`);
+    if (ah.belowReasons.length) out.push(`    Below threshold: ${fmtPairs(ah.belowReasons)}`);
     const parts: string[] = [];
     if (ah.hitRateWhenCandidates !== null) {
       parts.push(`hitRate(with candidates)=${ah.hitWithCandidatesCount}/${ah.candidatesPresentCount} (${fmtPct(ah.hitRateWhenCandidates)})`);

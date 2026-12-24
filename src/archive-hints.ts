@@ -1806,6 +1806,7 @@ function readBoolProb(answers: Record<string, ClassifierAnswer | undefined>, key
  * (emitting a 2nd branch only on a clear dual-peak split).
  */
 interface SelectArchiveHintsResult {
+  belowReason?: EvaluateArchiveHintsDiagnostics["belowReason"];
   hints: ArchiveHint[];
   boolProbs: {
     resumes_archived: number;
@@ -1855,7 +1856,7 @@ function selectArchiveHintsDetailed(
       : undefined;
 
   if (candidates.length === 0 || maxHints <= 0 || gateScore < threshold) {
-    return { hints: [], boolProbs, gateScore, ...(choiceTopK ? { choiceTopK } : {}) };
+    return { hints: [], boolProbs, gateScore, belowReason: "intent", ...(choiceTopK ? { choiceTopK } : {}) };
   }
 
   if (candidates.length === 1) {
@@ -1876,7 +1877,8 @@ function selectArchiveHintsDetailed(
   }
 
   if (ranked.length === 0) {
-    return { hints: [], boolProbs, gateScore };
+    const belowReason = choiceAns?.type === "choice" && choiceAns.choice === "current_only" ? "current_only" : "no_ranked_branch";
+    return { hints: [], boolProbs, gateScore, belowReason };
   }
 
   const picked: ArchiveHint[] = [];
@@ -2165,6 +2167,7 @@ export interface EvaluateArchiveHintsInput {
 }
 
 export interface EvaluateArchiveHintsDiagnostics {
+  belowReason?: "intent" | "no_ranked_branch" | "missing_choice" | "current_only" | "branch_score" | "evidence";
   outcome:
     | "hit"
     | "below_threshold"
@@ -2353,6 +2356,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     const options = questions.which_archived_branch;
     if (options?.type !== "choice" || !options.criteria.current_only || !selected.hints.length) return scored();
     if (choice?.type !== "choice" || choice.choice === "current_only") {
+      selected.belowReason = choice?.type === "choice" ? "current_only" : "missing_choice";
       selected.hints = [];
       return scored();
     }
@@ -2368,6 +2372,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     selected.hints = selected.hints.slice(0, 1);
     const p = choice.probabilities?.[candidate.semanticKey] ?? 0;
     if (p < 0.70) {
+      selected.belowReason = "branch_score";
       selected.hints = [];
       return scored();
     }
@@ -2385,6 +2390,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     }, { signal: ac.signal, timeoutMs: remaining });
     if (check.stopReason !== "stop" || !check.answers) return { kind: "bad_response" };
     if (Math.min(readBoolProb(check.answers, "same"), readBoolProb(check.answers, "needed")) < 0.70) {
+      selected.belowReason = "evidence";
       selected.hints = [];
     }
     return scored();
@@ -2424,6 +2430,7 @@ export async function evaluateArchiveHintsWithDiagnostics(
     }
     return finish(hints, {
       outcome: hints.length > 0 ? "hit" : "below_threshold",
+      ...(raced.selected.belowReason ? { belowReason: raced.selected.belowReason } : {}),
       ...packDiag,
       stopReason: raced.stopReason,
       boolProbs,
