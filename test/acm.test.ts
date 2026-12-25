@@ -6040,19 +6040,80 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(() =>
       validateToolArguments(searchTool as any, {
         type: "toolCall",
-        id: "tc-inc1-limit",
+        id: "tc-inc1-limit-neg",
         name: "acm_search",
-        arguments: { pattern: "bronze", limit: 10 },
+        arguments: { pattern: "bronze", limit: -1 },
       }),
-    ).toThrow(/limit|additional/i);
+    ).toThrow(/limit|>= 0|minimum/i);
+    expect(
+      validateToolArguments(searchTool as any, {
+        type: "toolCall",
+        id: "tc-inc1-limit-zero",
+        name: "acm_search",
+        arguments: { pattern: "bronze", limit: 0 },
+      }),
+    ).toEqual({ pattern: "bronze", limit: 0 });
     expect(
       validateToolArguments(searchTool as any, {
         type: "toolCall",
         id: "tc-inc1-ok",
         name: "acm_search",
-        arguments: { pattern: "bronze", scope: "all" },
+        arguments: { pattern: "bronze", scope: "all", limit: 10 },
       }),
-    ).toEqual({ pattern: "bronze", scope: "all" });
+    ).toEqual({ pattern: "bronze", scope: "all", limit: 10 });
+  });
+
+  test("acm_search honors limit (omit or 0 = unlimited, >0 caps with exact lookahead truncated) and rejects negative limit", async () => {
+    const h = createHarness();
+    const sm = createFakeSession("sess-search-limit");
+    sm.append({ type: "message", message: { role: "user", content: "LIMIT_NEEDLE_FIRST" } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "LIMIT_NEEDLE_SECOND" } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "LIMIT_NEEDLE_THIRD" } } as any);
+    const ctx = { sessionManager: sm };
+    const searchTool = h.tools.get("acm_search")!;
+
+    const limOmit = (await searchTool.execute("lim-omit", { pattern: "LIMIT_NEEDLE" }, undefined, undefined, ctx)).structuredContent as {
+      count: number;
+      truncated: boolean;
+      matches: Array<{ snippet: string }>;
+    };
+    expect(limOmit.count).toBe(3);
+    expect(limOmit.truncated).toBe(false);
+
+    const lim0 = (await searchTool.execute("lim-0", { pattern: "LIMIT_NEEDLE", limit: 0 }, undefined, undefined, ctx)).structuredContent as {
+      count: number;
+      truncated: boolean;
+      matches: Array<{ snippet: string }>;
+    };
+    expect(lim0.count).toBe(3);
+    expect(lim0.truncated).toBe(false);
+
+    const lim2 = (await searchTool.execute("lim-2", { pattern: "LIMIT_NEEDLE", limit: 2 }, undefined, undefined, ctx)).structuredContent as {
+      count: number;
+      truncated: boolean;
+      matches: Array<{ snippet: string }>;
+    };
+    expect(lim2.count).toBe(2);
+    expect(lim2.truncated).toBe(true);
+    expect(lim2.matches.map((m) => m.snippet)).toEqual(["LIMIT_NEEDLE_THIRD", "LIMIT_NEEDLE_SECOND"]);
+
+    const lim3 = (await searchTool.execute("lim-3", { pattern: "LIMIT_NEEDLE", limit: 3 }, undefined, undefined, ctx)).structuredContent as {
+      count: number;
+      truncated: boolean;
+      matches: Array<{ snippet: string }>;
+    };
+    expect(lim3.count).toBe(3);
+    expect(lim3.truncated).toBe(false);
+
+    const lim5 = (await searchTool.execute("lim-5", { pattern: "LIMIT_NEEDLE", limit: 5 }, undefined, undefined, ctx)).structuredContent as {
+      count: number;
+      truncated: boolean;
+    };
+    expect(lim5.count).toBe(3);
+    expect(lim5.truncated).toBe(false);
+
+    const invalid = await searchTool.execute("lim-neg", { pattern: "LIMIT_NEEDLE", limit: -1 }, undefined, undefined, ctx);
+    expect((invalid as any).isError).toBe(true);
   });
 
   test("46. Jev billing optimization: CJK+CamelCase token budget caps state+questions <= 27k, flattens paths/errors, strips shared path_base, and omits redundant files from choice criteria", async () => {

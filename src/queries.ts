@@ -100,6 +100,7 @@ export const SearchParams = Type.Object({
   literal: Type.Optional(Type.Boolean({ description: "Treat pattern as literal substring (default true; inverse of regex)." })),
   ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default true)." })),
   caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive search (default false; inverse of ignoreCase)." })),
+  limit: Type.Optional(Type.Integer({ minimum: 0, description: "Max number of matches to return (omit or 0 for unlimited within the physical payload ceiling)." })),
 }, { additionalProperties: false });
 
 export const TreeOutputSchema = Type.Object({
@@ -1291,6 +1292,10 @@ export function buildSearchPayload(
   if (params.ignoreCase !== undefined && params.caseSensitive !== undefined && Boolean(params.ignoreCase) === Boolean(params.caseSensitive)) {
     return { error: `Conflicting options: ignoreCase=${Boolean(params.ignoreCase)} and caseSensitive=${Boolean(params.caseSensitive)}.` };
   }
+  if (params.limit !== undefined && (!Number.isInteger(params.limit) || params.limit < 0)) {
+    return { error: `Invalid limit: ${String(params.limit)} (must be a non-negative integer; omit or 0 for unlimited).` };
+  }
+  const maxMatches = params.limit && params.limit > 0 ? params.limit : Infinity;
   const scope = params.scope ?? "all";
   const useRegex = params.regex !== undefined ? Boolean(params.regex) : (params.literal !== undefined ? !Boolean(params.literal) : false);
   const ignoreCase = params.ignoreCase !== undefined ? Boolean(params.ignoreCase) : (params.caseSensitive !== undefined ? !Boolean(params.caseSensitive) : true);
@@ -1365,6 +1370,10 @@ export function buildSearchPayload(
     const idx = matcher(text);
     if (idx < 0) continue;
 
+    if (matches.length >= maxMatches) {
+      truncated = true;
+      break;
+    }
     if (pendingMatch) {
       matches.push(pendingMatch);
       pendingMatch = null;

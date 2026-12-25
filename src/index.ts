@@ -1308,7 +1308,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_search",
       label: "ACM Search",
       description:
-        'Search active and archived branches including toolCall code/args -> { pattern, count, truncated, matches: [{ ref, role, onActivePath, snippet }] }. Default: literal, case-insensitive; supports regex/literal, ignoreCase/caseSensitive, scope, role.',
+        'Search active and archived branches including toolCall code/args -> { pattern, count, truncated, matches: [{ ref, role, onActivePath, snippet }] }. Default: literal, case-insensitive; supports regex/literal, ignoreCase/caseSensitive, scope, role, limit.',
       promptSnippet: "Search branches incl. toolCall code/args -> { pattern, count, truncated, matches: [{ ref, snippet }] }",
       parameters: SearchParams,
       outputSchema: SearchOutputSchema,

@@ -3489,7 +3489,7 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
-  test("R1 SC1 (real host): rejected legacy limit arg on acm_search logs code and field name to JSONL without echoing private pattern", async () => {
+  test("R1 SC1 (real host): rejected invalid limit arg on acm_search logs code and field name to JSONL without echoing private pattern", async () => {
     const q: ScriptedReply[] = [];
     const secretUuid = "73fea24d-3a2d-4c7d-b4ed-1a1a42139b37";
     const host = await createRealPiHost({
@@ -3499,7 +3499,7 @@ describe("pi-context real Pi host integration regressions", () => {
     });
     try {
       q.push(
-        { tool: "acm_search", id: "sc1-bad", args: { pattern: secretUuid, literal: true, limit: 30 } },
+        { tool: "acm_search", id: "sc1-bad", args: { pattern: secretUuid, literal: true, limit: -1 } },
         { text: "Rejected as expected." },
       );
       await host.session.prompt("Run legacy search");
@@ -3527,7 +3527,7 @@ describe("pi-context real Pi host integration regressions", () => {
     });
     try {
       q.push(
-        { tool: "acm_search", id: "r2-a5-1", args: { pattern: "Report (DRAFT_2026)", literal: true, limit: 30 } },
+        { tool: "acm_search", id: "r2-a5-1", args: { pattern: "Report (DRAFT_2026)", literal: true, limit: -1 } },
         { tool: "acm_search", id: "r2-a5-2", args: { pattern: "Report (DRAFT_2026)", literal: true, secretPrivateKey: 1 } },
         { text: "Both rejected." },
       );
