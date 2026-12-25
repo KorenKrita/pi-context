@@ -3518,6 +3518,54 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
+  test("A6 (real host): fractional limit values are rejected before host coercion while limit=0 succeeds", async () => {
+    const q: ScriptedReply[] = [];
+    const secretUuid = "91a8f204-8b2d-4c1d-9a4e-5e2b7788c112";
+    const host = await createRealPiHost({
+      queue: q,
+      archiveHints: { enabled: false } as any,
+      ambientJev: { enabled: false },
+    });
+    try {
+      q.push({ text: `Seed note with ${secretUuid}` });
+      await host.session.prompt(`Remember ${secretUuid}`);
+
+      q.push(
+        { tool: "acm_search", id: "a6-frac", args: { pattern: secretUuid, literal: true, limit: 1.5 } },
+        { tool: "acm_search", id: "a6-negfrac", args: { pattern: secretUuid, literal: true, limit: -0.5 } },
+        { tool: "acm_search", id: "a6-small", args: { pattern: secretUuid, literal: true, limit: 0.5 } },
+        { tool: "acm_search", id: "a6-zero", args: { pattern: secretUuid, literal: true, limit: 0 } },
+        { text: "Done." },
+      );
+      await host.session.prompt("Check fractional vs zero limit");
+
+      for (const id of ["a6-frac", "a6-negfrac", "a6-small"]) {
+        const res = host.sm.getEntries().find(
+          (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id,
+        ) as any;
+        expect(res?.message?.isError).toBe(true);
+      }
+      const zeroRes = host.sm.getEntries().find(
+        (e: any) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "a6-zero",
+      ) as any;
+      expect(zeroRes?.message?.isError).toBe(false);
+      expect(JSON.parse(zeroRes.message.content[0].text).count).toBeGreaterThanOrEqual(1);
+
+      const failEvs = host.metrics.filter(
+        (m) => m.event === "acm_query" && m.tool === "acm_search" && m.ok === false,
+      ) as any[];
+      expect(failEvs.length).toBe(3);
+      for (const ev of failEvs) {
+        expect(ev.errorCode).toBe("ARG_VALIDATION_ERROR");
+        expect(ev.errorMessage).toBe("ARG_VALIDATION_ERROR: limit");
+        expect(JSON.stringify(ev)).not.toContain(secretUuid);
+        expect(JSON.stringify(ev)).not.toContain("Received arguments");
+      }
+    } finally {
+      await host.dispose();
+    }
+  });
+
   test("R2 A5 (real host): query rejection telemetry uses fixed ARG_VALIDATION_ERROR and drops bracketed values & unknown private keys", async () => {
     const q: ScriptedReply[] = [];
     const host = await createRealPiHost({

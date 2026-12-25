@@ -1312,6 +1312,17 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       promptSnippet: "Search branches incl. toolCall code/args -> { pattern, count, truncated, matches: [{ ref, snippet }] }",
       parameters: SearchParams,
       outputSchema: SearchOutputSchema,
+      prepareArguments(args: unknown) {
+        if (args && typeof args === "object" && !Array.isArray(args)) {
+          const val = (args as Record<string, unknown>).limit;
+          if (val !== undefined && (typeof val !== "number" || !Number.isInteger(val))) {
+            throw new Error(
+              `Validation failed for tool "acm_search":\n  - limit: expected integer, got ${val === null ? "null" : typeof val}`,
+            );
+          }
+        }
+        return args as Static<typeof SearchParams>;
+      },
       async execute(toolCallId, params: Static<typeof SearchParams>, _sig, _upd, ctx) {
         const startedAt = performance.now();
         const sm = ctx.sessionManager as unknown as HostSessionManager;
