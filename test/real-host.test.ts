@@ -3933,4 +3933,124 @@ describe("pi-context real Pi host integration regressions", () => {
       await host.dispose();
     }
   });
+
+  test("R2 A8: forked session excludes legacy sessionId-less snapshots consistently across replay, path, tree, and graft budgets", async () => {
+    const queue: ScriptedReply[] = [
+      { tool: "acm_tree", args: {} },
+      { text: "Done", usage: { prompt_tokens: 81_000, completion_tokens: 10, total_tokens: 81_010 } },
+      { text: "Parent reply" },
+    ];
+    const host = await createRealPiHost({ queue, ambientJev: { enabled: false } });
+    try {
+      await host.session.prompt("Initial work");
+      const parentUser = host.sm.getBranch().find((e) => e.type === "message" && e.message.role === "user")!;
+      // Append a legacy snapshot (no sessionId, no sourceEntryIds) on the parent session branch.
+      const legacyView = "<acm_view>\nbranch: ~81k tokens\ncurrent ask: L5 \"Initial work\"\n</acm_view>";
+      host.sm.appendCustomEntry("acm:view_snapshot", {
+        targetEntryId: parentUser.id,
+        targetRole: "user",
+        viewText: legacyView,
+      });
+      await host.session.prompt("Second turn");
+
+      // Fork session -> creates a persisted child session file with header.parentSession set.
+      const childFile = host.sm.createBranchedSession(host.sm.getLeafId()!);
+      expect(childFile).toBeTruthy();
+
+      const childSm = SessionManager.open(childFile!);
+      const childEntries = childSm.getEntries();
+      const childBranch = childSm.getBranch();
+      const isBranched = Boolean(childSm.getHeader()?.parentSession);
+      expect(isBranched).toBe(true);
+
+      const childIndex = buildSessionIndex(childEntries, childSm.getSessionId(), childBranch, {
+        isBranchedSession: true,
+      });
+      const baseTokens = childBranch
+        .filter((e) => !childIndex.hiddenIds.has(e.id) && isContentBearingEntry(e))
+        .reduce((sum, e) => sum + estimateEntryTokens(e, childIndex), 0);
+
+      // Legacy parent snapshot must contribute 0 tokens in path and tree on the forked session.
+      const childTurns = buildPathPayload(childIndex, childBranch, { view: "turns" }) as { totalTokens: number };
+      const childTree = buildTreePayload(childIndex, childBranch, childSm.getLeafId()) as {
+        branches: Array<{ active: boolean; tokens: number }>;
+      };
+      expect(childTurns.totalTokens).toBe(baseTokens);
+      expect(childTree.branches.find((b) => b.active)!.tokens).toBe(baseTokens);
+
+      // Sibling: reopening the non-forked parent session still counts the legacy snapshot.
+      const parentFile = host.sm.getSessionFile();
+      expect(parentFile).toBeTruthy();
+      const reopenedParent = SessionManager.open(parentFile!);
+      const pEntries = reopenedParent.getEntries();
+      const pBranch = reopenedParent.getBranch();
+      const pIndex = buildSessionIndex(pEntries, reopenedParent.getSessionId(), pBranch);
+      const pBase = pBranch
+        .filter((e) => !pIndex.hiddenIds.has(e.id) && isContentBearingEntry(e))
+        .reduce((sum, e) => sum + estimateEntryTokens(e, pIndex), 0);
+      const pTurns = buildPathPayload(pIndex, pBranch, { view: "turns" }) as { totalTokens: number };
+      expect(pTurns.totalTokens).toBeGreaterThanOrEqual(pBase + estimateTextTokens(legacyView));
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R2 A6: mid-turn toolResult snapshot only tracks expanded steps so editing a folded step arg preserves the valid snapshot", async () => {
+    const queue: ScriptedReply[] = [
+      // 7 sequential tool calls in one turn so early middle steps get folded into "(N steps)"
+      { tool: "read", id: "r1", args: { path: "note.txt" }, usage: { prompt_tokens: 1000, completion_tokens: 10, total_tokens: 1010 } },
+      { tool: "read", id: "r2", args: { path: "note.txt" }, usage: { prompt_tokens: 2000, completion_tokens: 10, total_tokens: 2010 } },
+      { tool: "read", id: "r3", args: { path: "note.txt" }, usage: { prompt_tokens: 3000, completion_tokens: 10, total_tokens: 3010 } },
+      { tool: "read", id: "r4", args: { path: "note.txt" }, usage: { prompt_tokens: 4000, completion_tokens: 10, total_tokens: 4010 } },
+      { tool: "read", id: "r5", args: { path: "note.txt" }, usage: { prompt_tokens: 5000, completion_tokens: 10, total_tokens: 5010 } },
+      { tool: "read", id: "r6", args: { path: "note.txt" }, usage: { prompt_tokens: 6000, completion_tokens: 10, total_tokens: 6010 } },
+      { tool: "read", id: "r7", args: { path: "note.txt" }, usage: { prompt_tokens: 96_000, completion_tokens: 10, total_tokens: 96_010 } },
+      { text: "All read" },
+      { text: "After folded edit" },
+      { text: "After expanded edit" },
+    ];
+    const host = await createRealPiHost({ queue, ambientJev: { enabled: false } });
+    try {
+      await host.session.prompt("Inspect note repeatedly");
+      const branch = host.sm.getBranch();
+      const toolSnap = branch
+        .filter((e) => e.type === "custom" && (e as { customType?: string }).customType === "acm:view_snapshot")
+        .map((e) => e as unknown as { data: { targetRole: string; viewText: string; sourceEntryIds?: string[] } })
+        .find((e) => e.data.targetRole === "toolResult");
+      expect(toolSnap).toBeDefined();
+      expect(toolSnap!.data.viewText).toMatch(/\(\d+ steps\)/);
+
+      // Find an assistant entry belonging to the folded run (not in sourceEntryIds) vs an expanded step (in sourceEntryIds).
+      const asstSteps = branch.filter(
+        (e) => e.type === "message" && e.message.role === "assistant" && Array.isArray(e.message.content),
+      );
+      const tracked = new Set(toolSnap!.data.sourceEntryIds ?? []);
+      const foldedAsst = asstSteps.find((e) => !tracked.has(e.id));
+      const expandedAsst = asstSteps.find((e) => tracked.has(e.id));
+      expect(foldedAsst).toBeDefined();
+      expect(expandedAsst).toBeDefined();
+
+      // Editing a folded (unrendered) step must preserve replay of the mid-turn toolResult snapshot.
+      const editFolded = host.sm.appendContextEdit(foldedAsst!.id, {
+        content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "other.txt" } }],
+      });
+      await host.session.navigateTree(editFolded, { summarize: false });
+      const reqAfterFolded = host.llm.requests.length;
+      await host.session.prompt("Check after folded edit");
+      expect(JSON.stringify(host.llm.requests[reqAfterFolded]!.messages)).toContain(toolSnap!.data.viewText.split("\n")[1]!);
+
+      // Sibling: editing an actually expanded step MUST exclude the stale mid-turn snapshot.
+      const editExpanded = host.sm.appendContextEdit(expandedAsst!.id, {
+        content: [{ type: "toolCall", id: "r7", name: "read", arguments: { path: "redacted.txt" } }],
+      });
+      await host.session.navigateTree(editExpanded, { summarize: false });
+      const reqAfterExpanded = host.llm.requests.length;
+      await host.session.prompt("Check after expanded edit");
+      const expandedMsgs = host.llm.requests[reqAfterExpanded]!.messages as Array<{ role?: string; content?: unknown }>;
+      const toolMsgs = expandedMsgs.filter((m) => m.role === "tool");
+      expect(JSON.stringify(toolMsgs)).not.toContain("<acm_view>");
+    } finally {
+      await host.dispose();
+    }
+  });
 });

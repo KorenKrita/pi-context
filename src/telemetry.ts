@@ -238,6 +238,7 @@ export interface ViewportAmbientContext {
   openItems?: readonly OpenLedgerItem[];
   priorSlot2EntryId?: string | null;
   currentPromptUserId?: string | null;
+  isBranchedSession?: boolean;
 }
 
 export interface CrossedMilestoneInfo {
@@ -713,8 +714,12 @@ function formatFoldedStepsLine(steps: readonly ScaledTurnStep[]): string {
  * Selects the union of the heaviest 3 steps and the most recent 3 steps in chronological order,
  * collapsing unselected runs of >=2 steps into compact summary rows while keeping singletons expanded.
  */
-function formatMidTurnStepLines(steps: readonly ScaledTurnStep[], heaviestCount = 3, recentCount = 3): string[] {
-  if (steps.length === 0) return [];
+function formatMidTurnStepLines(
+  steps: readonly ScaledTurnStep[],
+  heaviestCount = 3,
+  recentCount = 3,
+): { lines: string[]; expandedSteps: ScaledTurnStep[] } {
+  if (steps.length === 0) return { lines: [], expandedSteps: [] };
   const selected = new Set<number>();
   for (let i = Math.max(0, steps.length - recentCount); i < steps.length; i++) {
     selected.add(i);
@@ -727,12 +732,15 @@ function formatMidTurnStepLines(steps: readonly ScaledTurnStep[], heaviestCount 
   }
 
   const lines: string[] = [];
+  const expandedSteps: ScaledTurnStep[] = [];
   let runStart = -1;
   const flushRun = (endExclusive: number) => {
     if (runStart < 0) return;
     const len = endExclusive - runStart;
     if (len === 1) {
-      lines.push(formatStepLine(steps[runStart]!));
+      const step = steps[runStart]!;
+      lines.push(formatStepLine(step));
+      expandedSteps.push(step);
     } else if (len > 1) {
       lines.push(formatFoldedStepsLine(steps.slice(runStart, endExclusive)));
     }
@@ -742,13 +750,15 @@ function formatMidTurnStepLines(steps: readonly ScaledTurnStep[], heaviestCount 
   for (let i = 0; i < steps.length; i++) {
     if (selected.has(i)) {
       flushRun(i);
-      lines.push(formatStepLine(steps[i]!));
+      const step = steps[i]!;
+      lines.push(formatStepLine(step));
+      expandedSteps.push(step);
     } else if (runStart < 0) {
       runStart = i;
     }
   }
   flushRun(steps.length);
-  return lines;
+  return { lines, expandedSteps };
 }
 
 function extractAssistantReplyText(entry: SessionEntry, replacements: ReadonlyMap<string, unknown>): string {
@@ -898,8 +908,9 @@ function collectBranchMetrics(
   allEntries: readonly SessionEntry[],
   sessionId: string,
   systemProjection?: EffectiveSystemProjection,
+  isBranchedSession?: boolean,
 ): BranchMetrics {
-  const index = buildSessionIndex(allEntries, sessionId, branch);
+  const index = buildSessionIndex(allEntries, sessionId, branch, isBranchedSession ? { isBranchedSession: true } : undefined);
   const active = sliceEffectiveBranch(branch);
   const { rawPos, boundaryRawIdx } = scanBranchBoundaries(branch);
 
@@ -1726,7 +1737,7 @@ export function computeEligibleSafeAnchors(
   if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
     return { anchors: [], totalTokens: 0, overheadTokens: 0, pastRedline: false };
   }
-  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection);
+  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection, ambient?.isBranchedSession);
   const redlineThreshold = Math.floor(contextWindow * DEFAULT_TELEMETRY_CONFIG.redlineRatio);
   const { anchors } = selectSafeAnchorsFromMetrics(m, branch, contextWindow, ambient, isMidTurn);
   return {
@@ -1873,7 +1884,7 @@ export function buildTurnViewportWithDiagnostics(
     };
   }
 
-  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection);
+  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection, ambient?.isBranchedSession);
   const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
   const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
   const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
@@ -2137,7 +2148,7 @@ export function evaluateMidTurnViewportWithDiagnostics(
     };
   }
 
-  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection);
+  const m = collectBranchMetrics(branch, allEntries, sessionId, systemProjection, ambient?.isBranchedSession);
   const stepTokens = Math.min(cfg.maxStepTokens, Math.max(20_000, Math.floor(contextWindow * cfg.stepRatio)));
   const fogThreshold = Math.floor(contextWindow * cfg.fogRatio);
   const redlineThreshold = Math.floor(contextWindow * cfg.redlineRatio);
@@ -2281,8 +2292,9 @@ export function evaluateMidTurnViewportWithDiagnostics(
     lines.push(...shownPrior.map((s) => formatSegmentLine(s)));
   }
 
+  const formattedSteps = formatMidTurnStepLines(m.currentTurnSteps, 3, 3);
   lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);
-  lines.push(...formatMidTurnStepLines(m.currentTurnSteps, 3, 3));
+  lines.push(...formattedSteps.lines);
   lines.push(...openLines);
   lines.push(...anchorLines);
   if (pastRedline) {
@@ -2298,7 +2310,7 @@ export function evaluateMidTurnViewportWithDiagnostics(
 
   const sourceEntryIds = collectViewportSourceEntryIds(m.index, {
     segments: [...shownPrior, lastSeg],
-    steps: m.currentTurnSteps,
+    steps: formattedSteps.expandedSteps,
     openItems: ambient?.openItems,
     anchors,
     milestoneIds: m.segments

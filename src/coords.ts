@@ -25,6 +25,8 @@ export interface SessionIndex {
   replacements: Map<string, unknown>;
   /** Session-wide context_edit table shared across lightweight branch views. */
   globalEdits?: ReadonlyMap<string, unknown>;
+  /** True when the host session header carries parentSession (forked via createBranchedSession). */
+  isBranchedSession?: boolean | undefined;
 }
 
 export function formatLine(line: number): string {
@@ -80,6 +82,7 @@ export function buildSessionIndex(
   entries: readonly SessionEntry[],
   sessionId: string,
   activeBranch?: readonly SessionEntry[],
+  opts?: { isBranchedSession?: boolean },
 ): SessionIndex {
   const byId = new Map<string, SessionEntry>();
   const lineById = new Map<string, number>();
@@ -126,7 +129,18 @@ export function buildSessionIndex(
     }
   }
 
-  return { sessionId, entries, byId, lineById, idByLine, childrenByParent, hiddenIds, replacements, globalEdits };
+  return {
+    sessionId,
+    entries,
+    byId,
+    lineById,
+    idByLine,
+    childrenByParent,
+    hiddenIds,
+    replacements,
+    globalEdits,
+    ...(opts?.isBranchedSession ? { isBranchedSession: true } : {}),
+  };
 }
 
 /**
@@ -175,6 +189,7 @@ export function createBranchIndexView(
     hiddenIds,
     replacements,
     globalEdits,
+    ...(base.isBranchedSession ? { isBranchedSession: true } : {}),
   };
 }
 
@@ -819,7 +834,7 @@ export function collectEffectiveViewSnapshots(
     const snapSessionId = typeof raw.sessionId === "string" && raw.sessionId.length > 0 ? raw.sessionId : undefined;
     if (snapSessionId !== undefined) {
       if (snapSessionId !== index.sessionId) continue;
-    } else if (opts?.isBranchedSession) {
+    } else if (opts?.isBranchedSession ?? index.isBranchedSession) {
       continue;
     }
 

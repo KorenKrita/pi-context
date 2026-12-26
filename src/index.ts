@@ -357,6 +357,20 @@ const GraftParams = Type.Object({
 
 const ACM_VIEW_INJECTED = "__acmViewInjected";
 
+function isBranchedHostSession(sm: HostSessionManager): boolean {
+  const header = typeof sm.getHeader === "function" ? sm.getHeader() : null;
+  return Boolean(header && typeof header.parentSession === "string" && header.parentSession.length > 0);
+}
+
+function buildHostSessionIndex(
+  sm: HostSessionManager,
+  entries: readonly SessionEntry[],
+  activeBranch?: readonly SessionEntry[],
+): SessionIndex {
+  const branched = isBranchedHostSession(sm);
+  return buildSessionIndex(entries, sm.getSessionId(), activeBranch, branched ? { isBranchedSession: true } : undefined);
+}
+
 function isAcmInjectedMessage(message: unknown): boolean {
   return Boolean(message && typeof message === "object" && (message as Record<string, unknown>)[ACM_VIEW_INJECTED] === true);
 }
@@ -1252,7 +1266,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const entries = sm.getEntries();
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
-        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+        const index = buildHostSessionIndex(sm, entries, activeBranch);
         const departedMeta = ambientJev.getDepartedBranchMetaMap(
           sm as object,
           sm.getSessionId(),
@@ -1318,7 +1332,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const entries = sm.getEntries();
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
-        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+        const index = buildHostSessionIndex(sm, entries, activeBranch);
         index.extensionUserIds = dialogueExtensionIds(sm as object, index);
         const res = buildPathPayload(index, activeBranch, params);
         const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
@@ -1414,7 +1428,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const entries = sm.getEntries();
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
-        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+        const index = buildHostSessionIndex(sm, entries, activeBranch);
         const res = buildReadPayload(index, params, activeBranch);
         const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
         const envOpts = {
@@ -1521,7 +1535,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const entries = sm.getEntries();
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
-        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+        const index = buildHostSessionIndex(sm, entries, activeBranch);
         const res = buildSearchPayload(index, activeBranch, params, batch?.entryId);
         const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
         const isRegex =
@@ -1666,7 +1680,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             details: { code: "NO_ACTIVE_BATCH" },
           };
         }
-        const index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+        const index = buildHostSessionIndex(sm, entries, activeBranch);
         index.extensionUserIds = dialogueExtensionIds(sm as object, index);
         const winInfo = resolveContextWindowInfo(ctx);
         const prep = prepareGraft(
@@ -1756,6 +1770,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             boundaryId,
           ),
           ...(state.runPromptUserId !== null ? { currentPromptUserId: state.runPromptUserId } : {}),
+          ...(isBranchedHostSession(sm) ? { isBranchedSession: true } : {}),
         };
         const liveSystemProjection = buildLiveSystemProjection(ctx, state);
         const anchorEval =
@@ -2100,7 +2115,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const runEpoch = bumpArchiveEpoch(smKey);
       const preEntries = sm.getEntries();
       const preBranch = sm.getBranch();
-      const preIndex = buildSessionIndex(preEntries, sm.getSessionId(), preBranch);
+      const preIndex = buildHostSessionIndex(sm, preEntries, preBranch);
       const departedBranchMeta = ambientJev.getDepartedBranchMetaMap(smKey, sm.getSessionId(), persisted, preIndex);
       const extensionUserIds = contextualRecall ? dialogueExtensionIds(smKey, preIndex) : undefined;
       const { hints, diagnostics } = await evaluateArchiveHintsWithDiagnostics({
@@ -2340,12 +2355,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       // Replay persisted <acm_view> snapshots onto their original branch messages so prior turns
       // remain byte-for-byte identical across requests (preserving trailing prompt-cache checkpoints).
       const activeBranchWindow = resolveActiveBranchWindow(branch);
-      const header = typeof sm.getHeader === "function" ? sm.getHeader() : null;
-      const isBranchedSession = Boolean(header && typeof header.parentSession === "string" && header.parentSession.length > 0);
-      const replayIndex = buildSessionIndex(allEntries, sessionId, branch);
+      const isBranchedSession = isBranchedHostSession(sm);
+      const replayIndex = buildSessionIndex(allEntries, sessionId, branch, isBranchedSession ? { isBranchedSession: true } : undefined);
       const persistedSnapshots = collectEffectiveViewSnapshots(activeBranchWindow, replayIndex, {
         fullBranch: branch,
-        isBranchedSession,
       });
       const msgIdxToEntryId = alignBranchMessageIds(baseMessages, activeBranchWindow);
       const replayed = replayPersistedAcmViews(baseMessages, persistedSnapshots, msgIdxToEntryId);
@@ -2508,7 +2521,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         }
         const liveSystemProjection = buildLiveSystemProjection(ctx, state);
         const persisted = isSessionPersisted(sm);
-        const viewIndex = buildSessionIndex(allEntries, sessionId, branch);
+        const viewIndex = replayIndex;
         const viewBoundaryId = resolveCurrentBoundaryId(branch);
         const ambientCtx = {
           ...ambientJev.getViewportAmbientContext(
@@ -2520,6 +2533,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             viewBoundaryId,
           ),
           ...(state.runPromptUserId !== null ? { currentPromptUserId: state.runPromptUserId } : {}),
+          ...(isBranchedSession ? { isBranchedSession: true } : {}),
         };
         const { text: viewText, diagnostics } = buildTurnViewportWithDiagnostics(
           branch,
@@ -2667,7 +2681,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const sessionBaselines = midTurnBaselines.get(sm as object);
       const liveSystemProjection = buildLiveSystemProjection(ctx, state);
       const persisted = isSessionPersisted(sm);
-      const midIndex = buildSessionIndex(allEntries, sessionId, branch);
+      const midIndex = replayIndex;
       const midBoundaryId = resolveCurrentBoundaryId(branch);
       const midAmbientCtx = {
         ...ambientJev.getViewportAmbientContext(
@@ -2679,6 +2693,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           midBoundaryId,
         ),
         ...(state.runPromptUserId !== null ? { currentPromptUserId: state.runPromptUserId } : {}),
+        ...(isBranchedSession ? { isBranchedSession: true } : {}),
       };
       const { result: midView, diagnostics } = evaluateMidTurnViewportWithDiagnostics(
         branch,
@@ -2904,7 +2919,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           const commitStartedAt = performance.now();
           let entries = sm.getEntries();
           let activeBranch = sm.getBranch();
-          let index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+          let index = buildHostSessionIndex(sm, entries, activeBranch);
           let boundaryBlocksGraft = false;
           if (boundaryDrafts.length > 0) {
             index.extensionUserIds = ambientJev.extensionUserIds(sm as object, index.sessionId);
@@ -2935,7 +2950,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               consumedBoundaryDrafts = true;
               entries = sm.getEntries();
               activeBranch = sm.getBranch();
-              index = buildSessionIndex(entries, sm.getSessionId(), activeBranch);
+              index = buildHostSessionIndex(sm, entries, activeBranch);
             }
           }
           if (boundaryBlocksGraft) {
@@ -3296,7 +3311,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const ev = event as { oldLeafId?: string | null; newLeafId?: string | null; fromExtension?: boolean };
       const persisted = isSessionPersisted(sm);
       const entries = sm.getEntries();
-      const idx = buildSessionIndex(entries, sm.getSessionId());
+      const idx = buildHostSessionIndex(sm, entries);
       const newPathIds = ev.newLeafId ? new Set(getPathToEntry(idx.byId, ev.newLeafId).map((e) => e.id)) : new Set<string>();
       const departedOldLeaf = Boolean(ev.oldLeafId && ev.oldLeafId !== ev.newLeafId && !newPathIds.has(ev.oldLeafId));
       if (departedOldLeaf) {
