@@ -751,6 +751,106 @@ const CJK_RUNS = /[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]+/g;
  * CJK-aware token heuristic (~0.7 tokens per CJK/full-width char, ~0.25 per ASCII/code char).
  * Pure ASCII remains identical to `Math.ceil(text.length / 4)`.
  */
+export const ACM_VIEW_SNAPSHOT_ENTRY_TYPE = "acm:view_snapshot";
+
+export interface AcmViewSnapshotData {
+  targetEntryId: string;
+  targetRole: "user" | "toolResult";
+  viewText: string;
+  sessionId?: string;
+  sourceEntryIds?: string[];
+}
+
+export interface EffectiveViewSnapshot extends AcmViewSnapshotData {
+  snapshotEntryId: string;
+  tokens: number;
+}
+
+/**
+ * Collects the first valid persisted `<acm_view>` snapshot per visible target message in `windowEntries`.
+ * Enforces session coordinate isolation (SC2) and `context_edit` redaction boundaries (SC1).
+ */
+export function collectEffectiveViewSnapshots(
+  windowEntries: readonly SessionEntry[],
+  index: SessionIndex,
+  opts?: { fullBranch?: readonly SessionEntry[]; isBranchedSession?: boolean },
+): Map<string, EffectiveViewSnapshot> {
+  const visibleTargets = new Map<string, "user" | "toolResult">();
+  for (const e of windowEntries) {
+    if (index.hiddenIds.has(e.id) || e.type !== "message") continue;
+    const role = (e.message as { role?: unknown }).role;
+    if (role === "user" || role === "toolResult") visibleTargets.set(e.id, role);
+  }
+  if (visibleTargets.size === 0) return new Map();
+
+  const editBranch = opts?.fullBranch ?? windowEntries;
+  const branchPosById = new Map<string, number>();
+  const lastEditPosByTarget = new Map<string, number>();
+  let lastAnyEditPos = -1;
+  for (let i = 0; i < editBranch.length; i++) {
+    const e = editBranch[i]!;
+    branchPosById.set(e.id, i);
+    const raw = e as unknown as { type?: string; targetId?: string };
+    if (raw.type === "context_edit" && typeof raw.targetId === "string") {
+      lastEditPosByTarget.set(raw.targetId, i);
+      lastAnyEditPos = i;
+    }
+  }
+
+  const seenTargets = new Set<string>();
+  const snapshots = new Map<string, EffectiveViewSnapshot>();
+  for (const entry of windowEntries) {
+    if (entry.type !== "custom" || entry.customType !== ACM_VIEW_SNAPSHOT_ENTRY_TYPE) continue;
+    const raw = entry.data as Partial<AcmViewSnapshotData> | undefined;
+    if (
+      !raw ||
+      typeof raw.targetEntryId !== "string" ||
+      !raw.targetEntryId ||
+      (raw.targetRole !== "user" && raw.targetRole !== "toolResult") ||
+      typeof raw.viewText !== "string" ||
+      !raw.viewText
+    ) {
+      continue;
+    }
+    if (visibleTargets.get(raw.targetEntryId) !== raw.targetRole) continue;
+    if (seenTargets.has(raw.targetEntryId)) continue;
+    seenTargets.add(raw.targetEntryId);
+
+    const snapSessionId = typeof raw.sessionId === "string" && raw.sessionId.length > 0 ? raw.sessionId : undefined;
+    if (snapSessionId !== undefined) {
+      if (snapSessionId !== index.sessionId) continue;
+    } else if (opts?.isBranchedSession) {
+      continue;
+    }
+
+    const snapPos = branchPosById.get(entry.id) ?? -1;
+    if (Array.isArray(raw.sourceEntryIds)) {
+      let tainted = false;
+      for (const srcId of raw.sourceEntryIds) {
+        if (typeof srcId !== "string" || !srcId) continue;
+        if (index.hiddenIds.has(srcId) || (lastEditPosByTarget.get(srcId) ?? -1) > snapPos) {
+          tainted = true;
+          break;
+        }
+      }
+      if (tainted) continue;
+    } else if (index.hiddenIds.size > 0 || lastAnyEditPos > snapPos) {
+      continue;
+    }
+
+    snapshots.set(raw.targetEntryId, {
+      snapshotEntryId: entry.id,
+      targetEntryId: raw.targetEntryId,
+      targetRole: raw.targetRole,
+      viewText: raw.viewText,
+      ...(snapSessionId !== undefined ? { sessionId: snapSessionId } : {}),
+      ...(Array.isArray(raw.sourceEntryIds) ? { sourceEntryIds: raw.sourceEntryIds } : {}),
+      tokens: estimateTextTokens(raw.viewText),
+    });
+  }
+  return snapshots;
+}
+
 export function estimateTextTokens(text: string): number {
   if (!text) return 0;
   // Native matching skips long ASCII tails and avoids one match per CJK code unit.

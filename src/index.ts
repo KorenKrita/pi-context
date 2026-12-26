@@ -4,8 +4,11 @@ import type { JsonValue } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import {
+  ACM_VIEW_SNAPSHOT_ENTRY_TYPE,
   buildSessionIndex,
   collectCarriedUserIdsInBlocks,
+  collectEffectiveViewSnapshots,
+  type AcmViewSnapshotData,
   createBranchIndexView,
   dialogueSourceView,
   dialogueText,
@@ -353,13 +356,6 @@ const GraftParams = Type.Object({
 });
 
 const ACM_VIEW_INJECTED = "__acmViewInjected";
-const ACM_VIEW_SNAPSHOT_ENTRY_TYPE = "acm:view_snapshot";
-
-interface AcmViewSnapshotData {
-  targetEntryId: string;
-  targetRole: "user" | "toolResult";
-  viewText: string;
-}
 
 function isAcmInjectedMessage(message: unknown): boolean {
   return Boolean(message && typeof message === "object" && (message as Record<string, unknown>)[ACM_VIEW_INJECTED] === true);
@@ -397,31 +393,6 @@ function resolveActiveBranchWindow(branch: readonly SessionEntry[]): readonly Se
   return branch.slice(lastCompIdx + 1);
 }
 
-function collectPersistedViewSnapshots(activeSlice: readonly SessionEntry[]): Map<string, AcmViewSnapshotData> {
-  const snapshots = new Map<string, AcmViewSnapshotData>();
-  for (const entry of activeSlice) {
-    if (entry.type !== "custom" || entry.customType !== ACM_VIEW_SNAPSHOT_ENTRY_TYPE) continue;
-    const raw = entry.data as Partial<AcmViewSnapshotData> | undefined;
-    if (
-      !raw ||
-      typeof raw.targetEntryId !== "string" ||
-      !raw.targetEntryId ||
-      (raw.targetRole !== "user" && raw.targetRole !== "toolResult") ||
-      typeof raw.viewText !== "string" ||
-      !raw.viewText
-    ) {
-      continue;
-    }
-    if (!snapshots.has(raw.targetEntryId)) {
-      snapshots.set(raw.targetEntryId, {
-        targetEntryId: raw.targetEntryId,
-        targetRole: raw.targetRole,
-        viewText: raw.viewText,
-      });
-    }
-  }
-  return snapshots;
-}
 
 function extractMessageTextKey(content: unknown): string {
   if (typeof content === "string") return content;
@@ -1018,6 +989,12 @@ function summarizeDepartedBranch(
     if (entry.type === "message" && entry.message.role === "user") departedUserTurns++;
     if (!index.hiddenIds.has(entry.id) && isContentBearingEntry(entry)) {
       departedTokens += estimateEntryTokens(entry, index);
+    }
+  }
+  const activeViewSnaps = collectEffectiveViewSnapshots(activeBranch, index, { fullBranch: activeBranch });
+  for (const snap of activeViewSnaps.values()) {
+    if (!targetPathIds.has(snap.targetEntryId) || !targetPathIds.has(snap.snapshotEntryId)) {
+      departedTokens += snap.tokens;
     }
   }
   return { departedEntryCount, departedUserTurns, departedTokens, departedEntryIds };
@@ -2363,7 +2340,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       // Replay persisted <acm_view> snapshots onto their original branch messages so prior turns
       // remain byte-for-byte identical across requests (preserving trailing prompt-cache checkpoints).
       const activeBranchWindow = resolveActiveBranchWindow(branch);
-      const persistedSnapshots = collectPersistedViewSnapshots(activeBranchWindow);
+      const header = typeof sm.getHeader === "function" ? sm.getHeader() : null;
+      const isBranchedSession = Boolean(header && typeof header.parentSession === "string" && header.parentSession.length > 0);
+      const replayIndex = buildSessionIndex(allEntries, sessionId, branch);
+      const persistedSnapshots = collectEffectiveViewSnapshots(activeBranchWindow, replayIndex, {
+        fullBranch: branch,
+        isBranchedSession,
+      });
       const msgIdxToEntryId = alignBranchMessageIds(baseMessages, activeBranchWindow);
       const replayed = replayPersistedAcmViews(baseMessages, persistedSnapshots, msgIdxToEntryId);
       const messages = replayed.messages;
@@ -2584,6 +2567,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               targetEntryId,
               targetRole: "user",
               viewText,
+              sessionId,
+              sourceEntryIds: diagnostics.sourceEntryIds ?? [],
             } satisfies AcmViewSnapshotData);
           }
         }
@@ -2800,6 +2785,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           targetEntryId: targetToolEntryId,
           targetRole: "toolResult",
           viewText: toolView,
+          sessionId,
+          sourceEntryIds: midView?.sourceEntryIds ?? [],
         } satisfies AcmViewSnapshotData);
       }
       if (midView) stagedMidViews.set(sm as object, { staged: midView.staged, leafId: sm.getLeafId() });

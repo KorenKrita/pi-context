@@ -6,6 +6,7 @@ import {
   buildSessionIndex,
   cleanText,
   collectCarriedUserIdsInBlocks,
+  collectEffectiveViewSnapshots,
   matchingUserIds,
   visibleUserText,
   visitVisibleUsers,
@@ -840,6 +841,7 @@ export function prepareGraft(
 
   // Budget pre-check: ensure system/tools overhead + calibrated target ancestry + expanded graft payload fits safe input budget
   const targetAncestry = sliceEffectiveBranch(targetPath);
+  const targetViewSnaps = collectEffectiveViewSnapshots(targetAncestry, targetIndex, { fullBranch: targetPath });
   let targetRawTokens = 0;
   for (const e of targetAncestry) {
     if (targetIndex.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
@@ -851,7 +853,7 @@ export function prepareGraft(
         continue;
       }
     }
-    targetRawTokens += estimateEntryTokens(e, targetIndex);
+    targetRawTokens += estimateEntryTokens(e, targetIndex) + (targetViewSnaps.get(e.id)?.tokens ?? 0);
   }
   const projectedPayload = buildProjectedContent(
     {

@@ -7,6 +7,7 @@ import {
   matchingUserIds,
   visibleUserText,
   collectCarriedUserIdsInGraft,
+  collectEffectiveViewSnapshots,
   createBranchIndexView,
   entryRole,
   estimateEntryTokens,
@@ -22,11 +23,13 @@ import {
   isContentBearingEntry,
   isSafeGraftTarget,
   isSyntheticUserPrompt,
+  parseLineRef,
   previewText,
   sliceText,
   resolveBeforeCurrentTurnTarget,
   sliceEffectiveBranch,
   type AssistantUsageTokens,
+  type EffectiveViewSnapshot,
   type SessionIndex,
 } from "./coords.js";
 
@@ -147,6 +150,7 @@ export function computeBranchCalibration(
 ): BranchCalibration {
   if (branch.length === 0) return { liveScale: 1, overheadTokens: 0, hasUsage: false };
   const active = sliceEffectiveBranch(branch);
+  const activeViewSnaps = collectEffectiveViewSnapshots(active, index, { fullBranch: branch });
   const { rawPos, boundaryRawIdx } = scanBranchBoundaries(branch);
 
   let firstSegUsageIdx = -1;
@@ -162,7 +166,7 @@ export function computeBranchCalibration(
     if (isExcludedBashExecution(e) || isUnreplayedAssistant(e)) continue;
 
     const pos = rawPos.get(e.id) ?? -1;
-    const tok = estimateEntryTokens(e, index);
+    const tok = estimateEntryTokens(e, index) + (activeViewSnaps.get(e.id)?.tokens ?? 0);
     const itemIdx = items.length;
     items.push(tok);
 
@@ -300,6 +304,7 @@ export interface MidTurnViewportResult {
   text: string;
   reason: "redline" | "fog" | "tokens" | "steps";
   staged: StagedMidTurnView;
+  sourceEntryIds: string[];
 }
 
 interface BranchSegment {
@@ -317,6 +322,8 @@ interface BranchSegment {
   rawHeadline?: string;
   preview: string;
   replyPreview: string;
+  replySourceEntryId?: string;
+  extraSourceEntryIds?: string[];
   turnCount: number;
   userLines: number[];
   isUserTurn: boolean;
@@ -338,6 +345,7 @@ interface RawTurnStep {
   commits: number;
   hasError: boolean;
   label: string;
+  sourceEntryId?: string;
   toolCallIds?: Set<string>;
 }
 
@@ -409,6 +417,7 @@ interface BranchMetrics {
   currentTurnFirstUsageInput: number | null;
   currentTurnPreUsageTokensScaled: number;
   currentTurnNonUserTokensScaled: number;
+  effectiveSnapshots: Map<string, EffectiveViewSnapshot>;
   visibleItems: Array<{ id: string; pos: number; tok: number; prefix: Footprint }>;
   lastVisibleEntryId: string | null;
 }
@@ -590,12 +599,20 @@ function compactSegments(
     a.commits += b.commits;
     a.turnCount += b.turnCount;
     a.userLines = [...a.userLines, ...b.userLines];
+    const mergedSources = new Set<string>([
+      ...(a.extraSourceEntryIds ?? []),
+      a.baseEntryId,
+      b.baseEntryId,
+      ...(b.extraSourceEntryIds ?? []),
+    ]);
     if ((!a.isUserTurn || a.isSyntheticUser) && b.isUserTurn && !b.isSyntheticUser && b.basePreview) {
       a.basePreview = b.basePreview;
       a.isUserTurn = true;
       a.isSyntheticUser = false;
     }
+    a.extraSourceEntryIds = [...mergedSources];
     a.replyPreview = "";
+    delete a.replySourceEntryId;
     a.preview = `${sliceText(a.basePreview, 0, 26)} (+${a.turnCount - 1} turns)`;
     head.splice(bestIdx + 1, 1);
   }
@@ -920,6 +937,7 @@ function collectBranchMetrics(
   let curTurnNonUserTokens = 0;
   const outOfScopeToolCallIds = new Set<string>();
 
+  const effectiveSnapshots = collectEffectiveViewSnapshots(active, index, { fullBranch: branch });
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
     if (index.hiddenIds.has(e.id)) continue;
@@ -941,7 +959,7 @@ function collectBranchMetrics(
     if (e.type === "compaction" && i > 0) continue;
 
     const pos = rawPos.get(e.id) ?? -1;
-    const tok = estimateEntryTokens(e, index, undefined, false, true);
+    const tok = estimateEntryTokens(e, index, undefined, false, true) + (effectiveSnapshots.get(e.id)?.tokens ?? 0);
     const line = index.lineById.get(e.id) ?? 0;
     const itemIdx = items.length;
     addFootprint(footprint, e, index, tok);
@@ -1059,6 +1077,7 @@ function collectBranchMetrics(
         const replyText = cleanText(extractAssistantReplyText(e, index.replacements));
         if (replyText.length > 0) {
           curSeg.replyPreview = previewText(replyText, 56);
+          curSeg.replySourceEntryId = e.id;
         }
       }
     }
@@ -1097,6 +1116,7 @@ function collectBranchMetrics(
             commits: commitsCount,
             hasError: false,
             label: formatAssistantStepLabel(e, index.replacements),
+            sourceEntryId: e.id,
             ...(callIds.size > 0 ? { toolCallIds: callIds } : {}),
           };
           openStep = nextStep;
@@ -1136,6 +1156,7 @@ function collectBranchMetrics(
               commits: commitsCount,
               hasError: isErr,
               label: toolName,
+              sourceEntryId: e.id,
             });
           }
         }
@@ -1153,6 +1174,7 @@ function collectBranchMetrics(
           commits: commitsCount,
           hasError: false,
           label: `$ ${cmd}`,
+          sourceEntryId: e.id,
         });
       }
     }
@@ -1287,6 +1309,7 @@ function collectBranchMetrics(
     currentTurnFirstUsageInput: curTurnFirstUsageInput,
     currentTurnPreUsageTokensScaled: Math.round(curTurnPreUsageTokens * segScale),
     currentTurnNonUserTokensScaled: Math.round(curTurnNonUserTokens * segScale),
+    effectiveSnapshots,
     visibleItems: items,
     lastVisibleEntryId: items.at(-1)?.id ?? null,
   };
@@ -1336,6 +1359,7 @@ function evaluateTargetAnchorProjection(
   const targetRawPath = getPathToEntry(m.index.byId, targetEntryId);
   const targetIndex = createBranchIndexView(m.index, targetRawPath);
   const targetEffective = sliceEffectiveBranch(targetRawPath);
+  const targetSnapshots = collectEffectiveViewSnapshots(targetEffective, targetIndex, { fullBranch: targetRawPath });
   // An uncalibrated compaction replays the snapshot, not later system additions.
   const snapshotTokens = m.compactionSnapshot && targetEffective[0]?.id === m.compactionSnapshot.id
     ? m.compactionSnapshot.tokens : 0;
@@ -1361,6 +1385,10 @@ function evaluateTargetAnchorProjection(
         break;
       }
       if (targetIndex.replacements.get(e.id) !== m.index.replacements.get(e.id)) {
+        prefixCached = false;
+        break;
+      }
+      if (targetSnapshots.get(e.id)?.viewText !== m.effectiveSnapshots.get(e.id)?.viewText) {
         prefixCached = false;
         break;
       }
@@ -1404,7 +1432,7 @@ function evaluateTargetAnchorProjection(
   const retained = { images: 0, bytes: 0, tool: 0 };
   let targetRawTokens = 0;
   for (const e of targetVisibleEntries) {
-    const tok = estimateEntryTokens(e, targetIndex, undefined, false, true);
+    const tok = estimateEntryTokens(e, targetIndex, undefined, false, true) + (targetSnapshots.get(e.id)?.tokens ?? 0);
     targetRawTokens += tok;
     addFootprint(retained, e, targetIndex, tok);
   }
@@ -1782,6 +1810,45 @@ export interface TurnViewportDiagnostics {
   openItemCount?: number;
   viewChars?: number;
   viewTokens?: number;
+  sourceEntryIds?: string[];
+}
+
+function collectViewportSourceEntryIds(
+  index: SessionIndex,
+  parts: {
+    segments?: readonly ScaledSegment[] | undefined;
+    steps?: readonly ScaledTurnStep[] | undefined;
+    openItems?: readonly OpenLedgerItem[] | undefined;
+    anchors?: readonly SafeAnchorRecommendation[] | undefined;
+    milestoneIds?: readonly string[] | undefined;
+    archiveHints?: readonly ArchiveHint[] | undefined;
+  },
+): string[] {
+  const ids = new Set<string>();
+  const addId = (id?: string) => {
+    if (typeof id === "string" && id.length > 0) ids.add(id);
+  };
+  const addRef = (ref?: string) => {
+    if (typeof ref !== "string") return;
+    const line = parseLineRef(ref);
+    if (line !== null) addId(index.idByLine.get(line));
+  };
+  for (const seg of parts.segments ?? []) {
+    addId(seg.baseEntryId);
+    addId(seg.endEntryId);
+    addId(seg.replySourceEntryId);
+    for (const extra of seg.extraSourceEntryIds ?? []) addId(extra);
+  }
+  for (const step of parts.steps ?? []) addId(step.sourceEntryId);
+  for (const item of (parts.openItems ?? []).slice(-6)) addId(item.entryId);
+  for (const a of parts.anchors ?? []) addId(a.entryId);
+  for (const mid of parts.milestoneIds ?? []) addId(mid);
+  for (const h of parts.archiveHints ?? []) {
+    addRef(h.tip);
+    addRef(h.forkTip);
+    for (const r of h.refs ?? []) addRef(r);
+  }
+  return [...ids];
 }
 
 export function buildTurnViewportWithDiagnostics(
@@ -1886,6 +1953,7 @@ export function buildTurnViewportWithDiagnostics(
         priorSegmentCount: priorSegments.length,
         viewChars: text.length,
         viewTokens: estimateTextTokens(text),
+        sourceEntryIds: collectViewportSourceEntryIds(m.index, { archiveHints }),
       },
     };
   }
@@ -1912,6 +1980,7 @@ export function buildTurnViewportWithDiagnostics(
         priorSegmentCount: priorSegments.length,
         viewChars: text.length,
         viewTokens: estimateTextTokens(text),
+        sourceEntryIds: collectViewportSourceEntryIds(m.index, { archiveHints }),
       },
     };
   }
@@ -1975,6 +2044,15 @@ export function buildTurnViewportWithDiagnostics(
       openItemCount: ambient?.openItems?.length ?? 0,
       viewChars: text.length,
       viewTokens: estimateTextTokens(text),
+      sourceEntryIds: collectViewportSourceEntryIds(m.index, {
+        segments: [...shownPrior, lastSeg],
+        openItems: ambient?.openItems,
+        anchors,
+        milestoneIds: m.segments
+          .filter((s) => s.isBoundary && m.index.byId.get(s.endEntryId)?.type === "branch_summary")
+          .map((s) => s.endEntryId),
+        archiveHints,
+      }),
     },
   };
 }
@@ -2218,10 +2296,20 @@ export function evaluateMidTurnViewportWithDiagnostics(
   const text = lines.join("\n");
   const viewTokens = estimateTextTokens(text);
 
+  const sourceEntryIds = collectViewportSourceEntryIds(m.index, {
+    segments: [...shownPrior, lastSeg],
+    steps: m.currentTurnSteps,
+    openItems: ambient?.openItems,
+    anchors,
+    milestoneIds: m.segments
+      .filter((s) => s.isBoundary && m.index.byId.get(s.endEntryId)?.type === "branch_summary")
+      .map((s) => s.endEntryId),
+  });
   return {
     result: {
       text,
       reason,
+      sourceEntryIds,
       staged: {
         scopeKey,
         lastViewStepCount: stepCount,

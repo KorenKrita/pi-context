@@ -2,6 +2,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import {
   cleanText,
+  collectEffectiveViewSnapshots,
   createBranchIndexView,
   dialogueText,
   estimateTextTokens,
@@ -277,6 +278,7 @@ export function buildTreePayload(
         }
       }
     }
+    const viewSnaps = collectEffectiveViewSnapshots(effective, branchIndex, { fullBranch: path });
     for (const e of effective) {
       if (branchIndex.hiddenIds.has(e.id)) continue;
       if (!isContentBearingEntry(e)) continue;
@@ -287,7 +289,7 @@ export function buildTreePayload(
           count = estimateEntryTokens(e, branchIndex);
           if (estimates && e.type === "message" && !index.globalEdits!.has(e.id)) estimates.set(e, count);
         }
-        tokens += count;
+        tokens += count + (viewSnaps.get(e.id)?.tokens ?? 0);
       }
       if (e.type === "message" && e.message.role === "user") {
         directUserIds.add(e.id);
@@ -475,6 +477,7 @@ export function buildPathPayload(
 
   const roleFilter = params.role ?? "all";
   const allItems: Array<Record<string, unknown>> = [];
+  const viewSnaps = params.view === "dialogue" ? null : collectEffectiveViewSnapshots(targetPath, pathIndex, { fullBranch: targetPath });
 
   for (const entry of targetPath) {
     if (pathIndex.hiddenIds.has(entry.id)) continue;
@@ -514,7 +517,7 @@ export function buildPathPayload(
     const item: Record<string, unknown> = {
       ref: formatLine(line),
       role,
-      tokens: isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, pathIndex),
+      tokens: isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, pathIndex) + (viewSnaps?.get(entry.id)?.tokens ?? 0),
       ...(includeText ? { text: rawText } : { preview: previewText(rawText, 180) }),
       ...(images.length > 0 ? { images: images.length } : {}),
       ...(effects ? { effects } : {}),
@@ -653,6 +656,7 @@ export function buildTurnsPathPayload(
   let totalEntries = 0;
   let totalTokens = 0;
 
+  const viewSnaps = collectEffectiveViewSnapshots(targetPath, index, { fullBranch: targetPath });
   for (const entry of targetPath) {
     if (index.hiddenIds.has(entry.id)) continue;
     if (!isContentBearingEntry(entry)) continue;
@@ -660,7 +664,7 @@ export function buildTurnsPathPayload(
     const line = index.lineById.get(entry.id)!;
     const ref = formatLine(line);
     const role = entryRole(entry);
-    const tok = isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index);
+    const tok = isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index) + (viewSnaps.get(entry.id)?.tokens ?? 0);
     totalEntries++;
     totalTokens += tok;
 

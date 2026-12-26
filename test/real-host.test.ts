@@ -13,6 +13,8 @@ import {
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import { buildSessionIndex, createAcmExtension } from "../src/index.js";
+import { estimateEntryTokens, estimateTextTokens, isContentBearingEntry, sliceEffectiveBranch } from "../src/coords.js";
+import { buildPathPayload, buildTreePayload } from "../src/queries.js";
 import type { AcmMetricRecord } from "../src/metrics.js";
 
 type ScriptedReply =
@@ -3735,6 +3737,198 @@ describe("pi-context real Pi host integration regressions", () => {
       const turn5Msgs = host.llm.requests[reqIdxTurn5]!.messages as unknown[];
       expect(JSON.stringify(turn5Msgs)).not.toContain("Second user turn");
       expect(JSON.stringify(turn5Msgs)).not.toContain("Third user turn");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R1 A9: persisted view snapshots are counted once in path, tree, compaction window, and graft budgets without inflating dialogue", async () => {
+    const queue: ScriptedReply[] = [
+      { tool: "acm_tree", args: {} },
+      { text: "Done", usage: { prompt_tokens: 1000, completion_tokens: 10, total_tokens: 1010 } },
+      { text: "Reply 2" },
+      { text: "Reply 3" },
+      { tool: "acm_graft", id: "g-a9", args: { to: "L7", headline: "Compact back", payload: "Carry essentials." } },
+      { text: "Post-graft reply" },
+    ];
+    const graftReply = queue[4] as { args: Record<string, unknown> };
+    const host = await createRealPiHost({ queue, ambientJev: { enabled: false } });
+    try {
+      await host.session.prompt("Run tree first");
+      const anchorId = host.sm.getLeafId()!;
+      const anchorLine = host.sm.getEntries().length + 1;
+      graftReply.args.to = `L${anchorLine}`;
+
+      await host.session.prompt("Second ask with snapshot");
+      await host.session.prompt("Third ask with snapshot");
+
+      const entries = host.sm.getEntries();
+      const branch = host.sm.getBranch();
+      const index = buildSessionIndex(entries, host.sm.getSessionId(), branch);
+      const snaps = branch.filter(
+        (e) => e.type === "custom" && (e as { customType?: string }).customType === "acm:view_snapshot",
+      );
+      expect(snaps.length).toBeGreaterThanOrEqual(2);
+
+      const rawContentTokens = branch
+        .filter((e) => !index.hiddenIds.has(e.id) && isContentBearingEntry(e))
+        .reduce((sum, e) => sum + estimateEntryTokens(e, index), 0);
+      const snapTokens = snaps.reduce(
+        (sum, e) => sum + estimateTextTokens((e as { data: { viewText: string } }).data.viewText),
+        0,
+      );
+      expect(snapTokens).toBeGreaterThan(0);
+
+      // acm_path turns & nodes include effective snapshot text cost once; dialogue excludes snapshot overhead.
+      const turnsPayload = buildPathPayload(index, branch, { view: "turns" }) as { totalTokens: number; totalEntries: number };
+      expect(turnsPayload.totalTokens).toBe(rawContentTokens + snapTokens);
+      const nodesPayload = buildPathPayload(index, branch, { view: "nodes" }) as unknown as { nodes: Array<{ tokens: number }> };
+      const nodesSum = nodesPayload.nodes.reduce((sum, n) => sum + n.tokens, 0);
+      expect(nodesSum).toBe(rawContentTokens + snapTokens);
+      expect(nodesPayload.nodes.length).toBe(turnsPayload.totalEntries);
+      const dialoguePayload = buildPathPayload(index, branch, { view: "dialogue" }) as unknown as { nodes: Array<{ tokens: number }> };
+      const dialogueSum = dialoguePayload.nodes.reduce((sum, n) => sum + n.tokens, 0);
+      expect(dialogueSum).toBeLessThan(rawContentTokens + snapTokens);
+
+      // acm_tree active branch includes snapshots in effective window.
+      const treePayload = buildTreePayload(index, branch, host.sm.getLeafId()) as { branches: Array<{ active: boolean; tokens: number }> };
+      const activeTree = treePayload.branches.find((b) => b.active)!;
+      expect(activeTree.tokens).toBe(rawContentTokens + snapTokens);
+
+      // Compaction window: drop earlier snapshot target while keeping only the latest user target.
+      const userEntries = branch.filter((e) => e.type === "message" && e.message.role === "user");
+      const lastUser = userEntries.at(-1)!;
+      const compId = host.sm.appendCompaction("Compacted summary", lastUser.id, 100);
+      const postCompEntries = host.sm.getEntries();
+      const postCompBranch = host.sm.getBranch();
+      const postCompIndex = buildSessionIndex(postCompEntries, host.sm.getSessionId(), postCompBranch);
+      const effectivePostComp = sliceEffectiveBranch(postCompBranch);
+      const postCompBaseTokens = effectivePostComp
+        .filter((e) => !postCompIndex.hiddenIds.has(e.id) && isContentBearingEntry(e))
+        .reduce((sum, e) => sum + estimateEntryTokens(e, postCompIndex), 0);
+      const lastSnap = snaps.find(
+        (e) => (e as { data: { targetEntryId: string } }).data.targetEntryId === lastUser.id,
+      )!;
+      const lastSnapTok = estimateTextTokens((lastSnap as { data: { viewText: string } }).data.viewText);
+      const postCompTree = buildTreePayload(postCompIndex, postCompBranch, host.sm.getLeafId()) as {
+        branches: Array<{ active: boolean; tokens: number }>;
+      };
+      expect(postCompTree.branches.find((b) => b.active)!.tokens).toBe(postCompBaseTokens + lastSnapTok);
+
+      // Navigate back to pre-compaction leaf, then graft to Turn 1 anchor and verify departedTokens includes departed snapshots.
+      await host.session.navigateTree(branch.at(-1)!.id, { summarize: false });
+      expect(compId).toBeTruthy();
+      await host.session.prompt("Graft back now");
+
+      const graftAttempt = host.metrics.find((m) => m.event === "acm_graft_attempt") as { targetTokens?: number } | undefined;
+      const graftOutcome = host.metrics.find((m) => m.event === "acm_graft_outcome") as { departedTokens?: number } | undefined;
+      expect(graftAttempt).toBeDefined();
+      expect(graftOutcome).toBeDefined();
+      // Departed branch contains turns 2, 3, and 4 plus their persisted snapshots.
+      const preGraftLeaf = host.sm.getEntries().find((e) => e.id === anchorId);
+      expect(preGraftLeaf).toBeDefined();
+      expect(graftOutcome!.departedTokens!).toBeGreaterThanOrEqual(snapTokens);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R1 SC1: persisted view snapshot containing a hidden or subsequently edited source preview is excluded from replay", async () => {
+    const queue: ScriptedReply[] = [
+      { tool: "acm_tree", args: {} },
+      { text: "Done", usage: { prompt_tokens: 81_000, completion_tokens: 10, total_tokens: 81_010 } },
+      { text: "OK" },
+      { text: "OK after hide" },
+      { text: "OK after replace" },
+    ];
+    const host = await createRealPiHost({ queue, ambientJev: { enabled: false } });
+    try {
+      await host.session.prompt("Check project Orchid982");
+      await host.session.prompt("Continue");
+
+      const snap = host.sm
+        .getBranch()
+        .find((e) => e.type === "custom" && (e as { customType?: string }).customType === "acm:view_snapshot") as
+        | { data: { viewText: string; sourceEntryIds?: string[]; sessionId?: string } }
+        | undefined;
+      expect(snap).toBeDefined();
+      expect(snap!.data.viewText).toContain("Orchid982");
+      expect(Array.isArray(snap!.data.sourceEntryIds)).toBe(true);
+      expect(snap!.data.sessionId).toBe(host.sm.getSessionId());
+
+      // Redact Turn 1 user prompt via context_edit(null) and verify snapshot preview does not re-leak Orchid982.
+      const firstUser = host.sm.getBranch().find((e) => e.type === "message" && e.message.role === "user")!;
+      const hideEditId = host.sm.appendContextEdit(firstUser.id, null);
+      await host.session.navigateTree(hideEditId, { summarize: false });
+      expect(JSON.stringify(host.sm.buildSessionContext().messages)).not.toContain("Orchid982");
+
+      const reqAfterHide = host.llm.requests.length;
+      await host.session.prompt("Next after hide");
+      const wireAfterHide = JSON.stringify(host.llm.requests[reqAfterHide]!.messages);
+      expect(wireAfterHide).not.toContain("Orchid982");
+
+      // Sibling: replace Turn 2 user prompt via context_edit({ content }) after its snapshot was recorded;
+      // the snapshot built before the replacement must also be excluded, while Turn 3's fresh snapshot still replays.
+      const thirdUser = host.sm
+        .getBranch()
+        .filter((e) => e.type === "message" && e.message.role === "user")
+        .at(-1)!;
+      const replaceEditId = host.sm.appendContextEdit(thirdUser.id, { content: "Sanitized ask" });
+      await host.session.navigateTree(replaceEditId, { summarize: false });
+      const reqAfterReplace = host.llm.requests.length;
+      await host.session.prompt("Final check");
+      const wireAfterReplace = JSON.stringify(host.llm.requests[reqAfterReplace]!.messages);
+      expect(wireAfterReplace).not.toContain("Next after hide");
+      expect(wireAfterReplace).toContain("Sanitized ask");
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test("R1 SC2: createBranchedSession isolates old-session snapshots with renumbered L<n> coordinates while replaying new-session snapshots", async () => {
+    const queue: ScriptedReply[] = [
+      { tool: "acm_tree", args: {} },
+      { text: "Done", usage: { prompt_tokens: 81_000, completion_tokens: 10, total_tokens: 81_010 } },
+      { text: "Sibling reply" },
+      { text: "Continue reply" },
+      { text: "Forked reply 1" },
+      { text: "Forked reply 2" },
+    ];
+    const host = await createRealPiHost({ queue, ambientJev: { enabled: false } });
+    try {
+      await host.session.prompt("Check project Orchid982");
+      const branchPoint = host.sm.getLeafId()!;
+      await host.session.prompt("Discard sibling branch");
+      await host.session.navigateTree(branchPoint, { summarize: false });
+      await host.session.prompt("Continue");
+
+      const oldSessionId = host.sm.getSessionId();
+      const oldSnap = host.sm
+        .getBranch()
+        .find((e) => e.type === "custom" && (e as { customType?: string }).customType === "acm:view_snapshot") as
+        | { data: { viewText: string; sessionId?: string } }
+        | undefined;
+      expect(oldSnap).toBeDefined();
+      expect(oldSnap!.data.sessionId).toBe(oldSessionId);
+      expect(oldSnap!.data.viewText).toContain('current ask: L12 "Continue"');
+
+      // Fork session: Pi strips the departed sibling branch, creates a new sessionId, and renumbers JSONL lines.
+      host.sm.createBranchedSession(host.sm.getLeafId()!);
+      expect(host.sm.getSessionId()).not.toBe(oldSessionId);
+
+      const reqFork1 = host.llm.requests.length;
+      await host.session.prompt("Next");
+      const wireFork1 = JSON.stringify(host.llm.requests[reqFork1]!.messages);
+      // Old-session snapshot with stale L12 "Continue" must NOT be replayed into the forked session.
+      expect(wireFork1).not.toContain('current ask: L12 \\"Continue\\"');
+      expect(wireFork1).toContain('current ask: L12 \\"Next\\"');
+
+      // Sibling: the newly persisted snapshot in the forked session MUST replay stably on the next turn.
+      const reqFork2 = host.llm.requests.length;
+      await host.session.prompt("After fork");
+      const fork1Msgs = host.llm.requests[reqFork1]!.messages as unknown[];
+      const fork2Msgs = host.llm.requests[reqFork2]!.messages as unknown[];
+      expect(JSON.stringify(fork2Msgs.slice(0, fork1Msgs.length))).toBe(JSON.stringify(fork1Msgs));
     } finally {
       await host.dispose();
     }
