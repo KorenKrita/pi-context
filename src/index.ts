@@ -353,9 +353,220 @@ const GraftParams = Type.Object({
 });
 
 const ACM_VIEW_INJECTED = "__acmViewInjected";
+const ACM_VIEW_SNAPSHOT_ENTRY_TYPE = "acm:view_snapshot";
+
+interface AcmViewSnapshotData {
+  targetEntryId: string;
+  targetRole: "user" | "toolResult";
+  viewText: string;
+}
 
 function isAcmInjectedMessage(message: unknown): boolean {
   return Boolean(message && typeof message === "object" && (message as Record<string, unknown>)[ACM_VIEW_INJECTED] === true);
+}
+
+function appendAcmViewToMessage<T extends { content?: unknown }>(target: T, viewText: string): T {
+  if (typeof target.content === "string") {
+    return { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true };
+  }
+  if (Array.isArray(target.content)) {
+    return {
+      ...target,
+      content: [...target.content, { type: "text" as const, text: `\n\n${viewText}` }],
+      [ACM_VIEW_INJECTED]: true,
+    };
+  }
+  return target;
+}
+
+function resolveActiveBranchWindow(branch: readonly SessionEntry[]): readonly SessionEntry[] {
+  let lastCompIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    if (branch[i]!.type === "compaction") {
+      lastCompIdx = i;
+      break;
+    }
+  }
+  if (lastCompIdx < 0) return branch;
+  const firstKeptId = (branch[lastCompIdx] as { firstKeptEntryId?: unknown }).firstKeptEntryId;
+  if (typeof firstKeptId === "string" && firstKeptId) {
+    for (let i = 0; i < lastCompIdx; i++) {
+      if (branch[i]!.id === firstKeptId) return branch.slice(i);
+    }
+  }
+  return branch.slice(lastCompIdx + 1);
+}
+
+function collectPersistedViewSnapshots(activeSlice: readonly SessionEntry[]): Map<string, AcmViewSnapshotData> {
+  const snapshots = new Map<string, AcmViewSnapshotData>();
+  for (const entry of activeSlice) {
+    if (entry.type !== "custom" || entry.customType !== ACM_VIEW_SNAPSHOT_ENTRY_TYPE) continue;
+    const raw = entry.data as Partial<AcmViewSnapshotData> | undefined;
+    if (
+      !raw ||
+      typeof raw.targetEntryId !== "string" ||
+      !raw.targetEntryId ||
+      (raw.targetRole !== "user" && raw.targetRole !== "toolResult") ||
+      typeof raw.viewText !== "string" ||
+      !raw.viewText
+    ) {
+      continue;
+    }
+    if (!snapshots.has(raw.targetEntryId)) {
+      snapshots.set(raw.targetEntryId, {
+        targetEntryId: raw.targetEntryId,
+        targetRole: raw.targetRole,
+        viewText: raw.viewText,
+      });
+    }
+  }
+  return snapshots;
+}
+
+function extractMessageTextKey(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
+      const t = (block as { text?: unknown }).text;
+      if (typeof t === "string") parts.push(t);
+    }
+  }
+  return parts.join("\n");
+}
+
+function extractFiniteTimestamp(msg: unknown): number | null {
+  const ts = msg && typeof msg === "object" ? (msg as { timestamp?: unknown }).timestamp : undefined;
+  return typeof ts === "number" && Number.isFinite(ts) ? ts : null;
+}
+
+function alignBranchMessageIds(
+  messages: readonly AgentMessage[],
+  activeSlice: readonly SessionEntry[],
+): Map<number, string> {
+  const replacedIds = new Set<string>();
+  const branchUsers: Array<{ id: string; ts: number | null; text: string }> = [];
+  const branchToolResults: Array<{ id: string; toolCallId: string | null; ts: number | null; text: string }> = [];
+  const toolByCallId = new Map<string, string[]>();
+
+  for (const entry of activeSlice) {
+    if (entry.type === "context_edit") {
+      const tid = (entry as { targetId?: unknown }).targetId;
+      if (typeof tid === "string" && tid) replacedIds.add(tid);
+      continue;
+    }
+    if (entry.type !== "message") continue;
+    const role = entry.message.role;
+    if (role === "user") {
+      branchUsers.push({
+        id: entry.id,
+        ts: extractFiniteTimestamp(entry.message),
+        text: extractMessageTextKey(entry.message.content),
+      });
+    } else if (role === "toolResult") {
+      const rawCallId = (entry.message as { toolCallId?: unknown }).toolCallId;
+      const toolCallId = typeof rawCallId === "string" && rawCallId ? rawCallId : null;
+      branchToolResults.push({
+        id: entry.id,
+        toolCallId,
+        ts: extractFiniteTimestamp(entry.message),
+        text: extractMessageTextKey(entry.message.content),
+      });
+      if (toolCallId) {
+        const list = toolByCallId.get(toolCallId);
+        if (list) list.push(entry.id);
+        else toolByCallId.set(toolCallId, [entry.id]);
+      }
+    }
+  }
+
+  const out = new Map<number, string>();
+  let userCursor = 0;
+  let toolCursor = 0;
+  const matchedToolIds = new Set<string>();
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== "object") continue;
+    const role = (msg as { role?: unknown }).role;
+    if (role === "user") {
+      const msgTs = extractFiniteTimestamp(msg);
+      const msgText = extractMessageTextKey((msg as { content?: unknown }).content);
+      const alreadyInjected = isAcmInjectedMessage(msg);
+      for (let k = userCursor; k < branchUsers.length; k++) {
+        const cand = branchUsers[k]!;
+        if (msgTs !== null && cand.ts !== null && msgTs !== cand.ts) continue;
+        const textMatches =
+          msgText === cand.text ||
+          (alreadyInjected && msgText.startsWith(cand.text)) ||
+          (replacedIds.has(cand.id) && msgTs !== null && cand.ts !== null && msgTs === cand.ts);
+        if (textMatches) {
+          out.set(i, cand.id);
+          userCursor = k + 1;
+          break;
+        }
+      }
+    } else if (role === "toolResult") {
+      const rawCallId = (msg as { toolCallId?: unknown }).toolCallId;
+      const callId = typeof rawCallId === "string" && rawCallId ? rawCallId : null;
+      if (callId) {
+        const queue = toolByCallId.get(callId);
+        if (queue && queue.length > 0) {
+          const id = queue.shift()!;
+          matchedToolIds.add(id);
+          out.set(i, id);
+          continue;
+        }
+      }
+      const msgTs = extractFiniteTimestamp(msg);
+      const msgText = extractMessageTextKey((msg as { content?: unknown }).content);
+      const alreadyInjected = isAcmInjectedMessage(msg);
+      for (let k = toolCursor; k < branchToolResults.length; k++) {
+        const cand = branchToolResults[k]!;
+        if (matchedToolIds.has(cand.id)) continue;
+        if (msgTs !== null && cand.ts !== null && msgTs !== cand.ts) continue;
+        const textMatches =
+          msgText === cand.text ||
+          (alreadyInjected && msgText.startsWith(cand.text)) ||
+          (replacedIds.has(cand.id) && msgTs !== null && cand.ts !== null && msgTs === cand.ts);
+        if (textMatches) {
+          matchedToolIds.add(cand.id);
+          out.set(i, cand.id);
+          toolCursor = k + 1;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function replayPersistedAcmViews(
+  messages: AgentMessage[],
+  snapshots: ReadonlyMap<string, AcmViewSnapshotData>,
+  msgIdxToEntryId: ReadonlyMap<number, string>,
+): { messages: AgentMessage[]; replayedCount: number } {
+  if (snapshots.size === 0 || msgIdxToEntryId.size === 0) {
+    return { messages, replayedCount: 0 };
+  }
+  let projected: AgentMessage[] | undefined;
+  let replayedCount = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const entryId = msgIdxToEntryId.get(i);
+    if (!entryId) continue;
+    const snap = snapshots.get(entryId);
+    if (!snap) continue;
+    const msg = messages[i];
+    if (!msg || typeof msg !== "object" || isAcmInjectedMessage(msg)) continue;
+    if ((msg as { role?: unknown }).role !== snap.targetRole) continue;
+    const updated = appendAcmViewToMessage(msg as { content?: unknown }, snap.viewText) as AgentMessage;
+    if (updated === msg) continue;
+    projected ??= messages.slice();
+    projected[i] = updated;
+    replayedCount++;
+  }
+  return { messages: projected ?? messages, replayedCount };
 }
 
 // Rebuild the same positions on each request; moving a note to the latest result breaks prefix reuse.
@@ -2130,9 +2341,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           );
         }
       }
-      const messages = replyReminder ? projectReplyReminders(history, replyReminder) : history;
-      const changed = messages.length !== original.length || messages.some((m, i) => m !== original[i]);
-      const returnBase = () => (changed ? { messages: messages as typeof event.messages } : undefined);
+      const baseMessages = replyReminder ? projectReplyReminders(history, replyReminder) : history;
+      const baseChanged = baseMessages.length !== original.length || baseMessages.some((m, i) => m !== original[i]);
 
       if (disableTelemetry) {
         emitMetric(
@@ -2147,8 +2357,18 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { entries: allEntries, windowInfo: winInfo },
         );
-        return returnBase();
+        return baseChanged ? { messages: baseMessages as typeof event.messages } : undefined;
       }
+
+      // Replay persisted <acm_view> snapshots onto their original branch messages so prior turns
+      // remain byte-for-byte identical across requests (preserving trailing prompt-cache checkpoints).
+      const activeBranchWindow = resolveActiveBranchWindow(branch);
+      const persistedSnapshots = collectPersistedViewSnapshots(activeBranchWindow);
+      const msgIdxToEntryId = alignBranchMessageIds(baseMessages, activeBranchWindow);
+      const replayed = replayPersistedAcmViews(baseMessages, persistedSnapshots, msgIdxToEntryId);
+      const messages = replayed.messages;
+      const changed = baseChanged || replayed.replayedCount > 0;
+      const returnBase = () => (changed ? { messages: messages as typeof event.messages } : undefined);
 
       const lastNonCustomIdx = findLastNonCustomMessageIndex(messages);
       if (lastNonCustomIdx < 0) {
@@ -2233,7 +2453,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           },
           { entries: allEntries, windowInfo: winInfo },
         );
-        return undefined;
+        return returnBase();
       }
 
       const contextWindow = winInfo.contextWindow ?? 0;
@@ -2353,22 +2573,20 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           };
         }
 
-        // Always append ephemerally to a cloned trailing user message: trailing role:"system"
-        // messages are hoisted to the top system prompt by Gemini/MiMo gateways (busting prefix
-        // cache) and ignored after user turns on Anthropic Opus.
-        const updatedUser =
-          viewText === null
-            ? target
-            : typeof target.content === "string"
-              ? { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true }
-              : Array.isArray(target.content)
-                ? {
-                    ...target,
-                    content: [...target.content, { type: "text" as const, text: `\n\n${viewText}` }],
-                    [ACM_VIEW_INJECTED]: true,
-                  }
-                : target;
+        // Append to a cloned trailing user message and persist a replay snapshot onto the branch so
+        // subsequent requests keep the exact same prefix (cross-protocol safe and cache-preserving).
+        const updatedUser = viewText === null ? target : appendAcmViewToMessage(target, viewText);
         const actuallyInjected = viewText !== null && updatedUser !== target;
+        if (actuallyInjected && viewText !== null) {
+          const targetEntryId = msgIdxToEntryId.get(lastNonCustomIdx);
+          if (targetEntryId && typeof sm.appendCustomEntry === "function") {
+            sm.appendCustomEntry(ACM_VIEW_SNAPSHOT_ENTRY_TYPE, {
+              targetEntryId,
+              targetRole: "user",
+              viewText,
+            } satisfies AcmViewSnapshotData);
+          }
+        }
 
         if (matchedCacheRecord) {
           const tips = matchedCacheRecord.hints.map((h) => h.tip);
@@ -2571,19 +2789,18 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       }
 
       const targetTool = messages[midToolIdx] as { role: "toolResult"; content: unknown };
-      const updatedTool =
-        typeof targetTool.content === "string"
-          ? { ...targetTool, content: `${targetTool.content}\n\n${toolView}`, [ACM_VIEW_INJECTED]: true }
-          : Array.isArray(targetTool.content)
-            ? {
-                ...targetTool,
-                content: [...targetTool.content, { type: "text" as const, text: `\n\n${toolView}` }],
-                [ACM_VIEW_INJECTED]: true,
-              }
-            : targetTool;
+      const updatedTool = appendAcmViewToMessage(targetTool, toolView);
       if (updatedTool === targetTool) {
         stagedMidViews.delete(sm as object);
         return returnBase();
+      }
+      const targetToolEntryId = msgIdxToEntryId.get(midToolIdx);
+      if (targetToolEntryId && typeof sm.appendCustomEntry === "function") {
+        sm.appendCustomEntry(ACM_VIEW_SNAPSHOT_ENTRY_TYPE, {
+          targetEntryId: targetToolEntryId,
+          targetRole: "toolResult",
+          viewText: toolView,
+        } satisfies AcmViewSnapshotData);
       }
       if (midView) stagedMidViews.set(sm as object, { staged: midView.staged, leafId: sm.getLeafId() });
       const projected = messages.slice();

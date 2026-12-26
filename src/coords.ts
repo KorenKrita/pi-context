@@ -899,6 +899,10 @@ export function estimateEntryTokens(
   }
 
   if (dialogue) return 0;
+  if (entry.type === "custom" && entry.customType === "acm:view_snapshot") {
+    const viewText = (entry.data as { viewText?: unknown } | undefined)?.viewText;
+    return typeof viewText === "string" && viewText.length > 0 ? estimateTextTokens(viewText) : 0;
+  }
   if (selection !== true && index) return estimateContentBlocksTokens(selectedContent(entry, index, selection, formatLine(index.lineById.get(entry.id)!), imageHashes));
   const text = extractNodeText(entry, replacements);
   const extrasTokens = estimateAssistantExtrasTokens(entry, replacements);

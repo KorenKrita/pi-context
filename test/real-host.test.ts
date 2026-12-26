@@ -647,7 +647,8 @@ describe("pi-context real Pi host integration regressions", () => {
         await host.session.prompt(ask);
         expect(host.llm.systemOneRequests).toHaveLength(calls);
         expect(host.metrics.findLast(m => m.event === "archive_hints_eval")?.outcome).toBe("skipped_no_recall_cue");
-        expect(JSON.stringify(host.llm.requests.at(-1))).not.toContain("archived branches:");
+        const tailMsg = (host.llm.requests.at(-1) as { messages?: unknown[] } | undefined)?.messages?.at(-1);
+        expect(JSON.stringify(tailMsg)).not.toContain("archived branches:");
       }
     } finally {
       if (previous === undefined) delete process.env.PI_ACM_CONTEXTUAL_RECALL;
@@ -953,7 +954,10 @@ describe("pi-context real Pi host integration regressions", () => {
         if (mode === "cancelled") expect(JSON.stringify(req.state)).not.toContain("partial draft");
         if (mode === "standard") expect(JSON.stringify(req.questions)).toContain("current_only");
         const prompt = JSON.stringify(host.llm.requests.at(-1)?.messages);
-        const expected = stopped ? `L${question}` : `L${question}, L${question + 1}`;
+        const answerIdx = host.sm.getEntries().findIndex(
+          (e) => e.type === "message" && e.message.role === "assistant" && JSON.stringify(e.message.content).includes("Code Z14"),
+        );
+        const expected = stopped ? `L${question}` : `L${question}, L${answerIdx + 2}`;
         expect(prompt).toContain(`(dialogue ${expected})`);
         expect(prompt).not.toContain("partial draft");
       } finally {
@@ -990,15 +994,27 @@ describe("pi-context real Pi host integration regressions", () => {
         const mark = host.llm.requests.length;
         queue.push(step === "retry" ? { text: "partial", streamError: true } : { tool: "acm_read", args: { ref } }, { text: "Unknown" });
         await host.session.prompt("Does device S use the same unit for alarm thresholds?");
-        const sent = host.llm.requests.slice(mark).map(r => JSON.stringify(r.messages));
-        expect(sent.map(s => s.split("match the exact source").length - 1)).toEqual([1, 1]);
-        expect(sent[1]!.includes("archived branches:")).toBe(step === "retry");
-        if (step === "read") expect(sent[1]).toContain("Readings use 0.1°C.");
-        expect(JSON.stringify(host.sm.getEntries())).not.toContain("match the exact source");
+        const reqSlice = host.llm.requests.slice(mark);
+        const sent = reqSlice.map(r => JSON.stringify(r.messages));
+        expect(sent.map(s => s.split("match the exact source").length - 1)).toEqual(step === "retry" ? [1, 1] : [1, 2]);
+        if (step === "retry") {
+          // Byte-for-byte identical retry preserves prompt cache prefix
+          expect(sent[1]).toBe(sent[0]);
+          expect(sent[1]).toContain("archived branches:");
+        } else {
+          const tailTool = JSON.stringify((reqSlice[1]!.messages as unknown[]).at(-1));
+          expect(tailTool).toContain("match the exact source");
+          expect(tailTool).not.toContain("archived branches:");
+          expect(sent[1]).toContain("Readings use 0.1°C.");
+        }
+        // Raw message entries remain pure; only acm:view_snapshot custom entries persist the view.
+        const rawMessages = host.sm.getEntries().filter((e) => e.type === "message");
+        expect(JSON.stringify(rawMessages)).not.toContain("match the exact source");
         recall = false;
         queue.push({ text: "OK" });
         await host.session.prompt("An unrelated greeting");
-        expect(JSON.stringify(host.llm.requests.at(-1)?.messages)).not.toContain("match the exact source");
+        const unrelatedTail = JSON.stringify((host.llm.requests.at(-1)?.messages as unknown[] | undefined)?.at(-1));
+        expect(unrelatedTail).not.toContain("match the exact source");
       } finally {
         await host.dispose();
       }
@@ -1244,7 +1260,8 @@ describe("pi-context real Pi host integration regressions", () => {
         expect(sm.getBranch().some(e => e.type === "branch_summary" && (e.details as any)?.headline === "fold")).toBe(true);
         const n = host.llm.requests.length;
         await ask("Probe", "OK.");
-        const wire = JSON.stringify(host.llm.requests[n]).match(/L\d+ \[(?:constraint|deferred)\]/g) ?? [];
+        const probeTail = (host.llm.requests[n]?.messages as unknown[] | undefined)?.at(-1);
+        const wire = JSON.stringify(probeTail).match(/L\d+ \[(?:constraint|deferred)\]/g) ?? [];
         expect(wire).toContain(`${opened} [constraint]`);
         expect(wire).not.toContain(`${opened} [deferred]`);
         if (scenario !== "proof only" && scenario !== "mixed task") return;
@@ -3664,6 +3681,60 @@ describe("pi-context real Pi host integration regressions", () => {
       expect(past2).not.toContain(`[L${receiptLine} toolResult]`);
       expect(past2).not.toContain("RevisedMarmotSpec");
       expect(past2).toContain("OtterInventory");
+    } finally {
+      await host.dispose();
+    }
+  });
+  test("Persisted acm:view_snapshot keeps prior <acm_view> byte-for-byte identical across turns and drops departed snapshots on graft", async () => {
+    const queue: ScriptedReply[] = [
+      // Turn 1: tool call + reply (establishes prior tool activity so Turn 2 emits <acm_view>)
+      { tool: "acm_tree", id: "t-cache-1", args: {} },
+      { text: "Turn 1 done." },
+      // Turn 2: pure chat turn -> emits <acm_view> and persists acm:view_snapshot
+      { text: "Turn 2 reply." },
+      // Turn 3: pure chat follow-up -> Turn 2's messages MUST stay byte-for-byte identical in prefix!
+      { text: "Turn 3 reply." },
+      // Turn 4: graft back to Turn 1's safe anchor -> Turn 2/3 departed snapshots must NOT replay
+      { tool: "acm_graft", id: "g-cache-1", args: { to: "L7", headline: "Drop turns 2-3", payload: "Fresh summary after Turn 1." } },
+      { text: "Post-graft reply." },
+      // Turn 5: user turn on grafted branch
+      { text: "Turn 5 reply." },
+    ];
+    const graftReply = queue[4] as { args: Record<string, unknown> };
+    const host = await createRealPiHost({ queue, ambientJev: { enabled: false } });
+    try {
+      await host.session.prompt("Run initial tree check");
+      const turn1LeafRef = `L${host.sm.getEntries().length + 1}`;
+      // Patch graft target dynamically to Turn 1's assistant reply ref
+      graftReply.args.to = turn1LeafRef;
+
+      const reqIdxTurn2 = host.llm.requests.length;
+      await host.session.prompt("Second user turn");
+      const turn2Msgs = host.llm.requests[reqIdxTurn2]!.messages as unknown[];
+      expect(JSON.stringify(turn2Msgs.at(-1))).toContain("<acm_view>");
+
+      const reqIdxTurn3 = host.llm.requests.length;
+      await host.session.prompt("Third user turn");
+      const turn3Msgs = host.llm.requests[reqIdxTurn3]!.messages as unknown[];
+      // Prefix up to Turn 2's trailing user message MUST be byte-for-byte identical for prompt caching!
+      expect(JSON.stringify(turn3Msgs.slice(0, turn2Msgs.length))).toBe(JSON.stringify(turn2Msgs));
+      expect(JSON.stringify(turn3Msgs.at(-1))).toContain("<acm_view>");
+
+      // Raw non-system message entries in session remain unpolluted by <acm_view>
+      const rawMsgEntries = host.sm.getEntries().filter((e) => e.type === "message" && e.message.role !== "system");
+      expect(JSON.stringify(rawMsgEntries)).not.toContain("<acm_view>");
+      const snapEntries = host.sm.getEntries().filter(
+        (e) => e.type === "custom" && (e as { customType?: string }).customType === "acm:view_snapshot",
+      );
+      expect(snapEntries.length).toBeGreaterThanOrEqual(2);
+
+      // Graft back to Turn 1's anchor and verify departed Turn 2/3 snapshots are not replayed
+      await host.session.prompt("Graft back to Turn 1");
+      const reqIdxTurn5 = host.llm.requests.length;
+      await host.session.prompt("Turn 5 on grafted branch");
+      const turn5Msgs = host.llm.requests[reqIdxTurn5]!.messages as unknown[];
+      expect(JSON.stringify(turn5Msgs)).not.toContain("Second user turn");
+      expect(JSON.stringify(turn5Msgs)).not.toContain("Third user turn");
     } finally {
       await host.dispose();
     }

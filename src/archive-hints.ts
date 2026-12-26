@@ -1552,10 +1552,19 @@ function buildArchiveCandidatesInternal(
     let richRefs: string[] | undefined, mediumRefs: string[] | undefined;
     let richSharedRef: string | undefined, mediumSharedRef: string | undefined;
     // Pair only a direct exchange, never adjacent JSONL lines from unrelated branches.
+    const parentSkippingCustom = (e: SessionEntry): string | null => {
+      let pid: string | null = e.parentId ?? null;
+      while (pid) {
+        const p = index.byId.get(pid);
+        if (!p || p.type !== "custom") return pid;
+        pid = p.parentId ?? null;
+      }
+      return null;
+    };
     const dialogueRefs = (entry?: SessionEntry) => {
       if (!contextualRecall || !entry || index.hiddenIds.has(entry.id) || cancelled(entry)) return undefined;
-      const user = entryRole(entry) === "user" ? entry : asks.find(a => a.entry.id === entry.parentId)?.entry;
-      const reply = entryRole(entry) === "assistant" ? entry : replies.find(a => a.entry.parentId === entry.id && !cancelled(a.entry))?.entry;
+      const user = entryRole(entry) === "user" ? entry : asks.find(a => a.entry.id === parentSkippingCustom(entry))?.entry;
+      const reply = entryRole(entry) === "assistant" ? entry : replies.find(a => parentSkippingCustom(a.entry) === entry.id && !cancelled(a.entry))?.entry;
       const refs: string[] = [];
       for (const e of [user, reply]) {
         if (!e || index.hiddenIds.has(e.id)) continue;
