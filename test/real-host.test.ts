@@ -3960,6 +3960,8 @@ describe("pi-context real Pi host integration regressions", () => {
       });
       await host.session.prompt("Second turn");
 
+      const parentFile = host.sm.getSessionFile();
+      expect(parentFile).toBeTruthy();
       // Fork session -> creates a persisted child session file with header.parentSession set.
       const childFile = host.sm.createBranchedSession(host.sm.getLeafId()!);
       expect(childFile).toBeTruthy();
@@ -3991,8 +3993,7 @@ describe("pi-context real Pi host integration regressions", () => {
       expect(childTree.branches.find((b) => b.active)!.tokens).toBe(childView.totalTokens);
 
       // Sibling: reopening the non-forked parent session still counts the legacy snapshot.
-      const parentFile = host.sm.getSessionFile();
-      expect(parentFile).toBeTruthy();
+      expect(parentFile).not.toBe(childFile);
       const reopenedParent = SessionManager.open(parentFile!);
       const pEntries = reopenedParent.getEntries();
       const pBranch = reopenedParent.getBranch();
