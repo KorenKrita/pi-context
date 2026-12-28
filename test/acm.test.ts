@@ -1167,7 +1167,7 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(prepMissing.code).toBe("REF_NOT_FOUND");
   });
 
-  test("acm_tree matches the viewport at each tip, using the live prompt only on the active branch", async () => {
+  test("acm_tree matches the viewport and turns total at each tip, using the live prompt only on the active branch", async () => {
     const sm = createFakeSession();
     const root = sm.append({ type: "message", message: { role: "user", content: "hello" } } as any);
     sm.append({ type: "message", message: {
@@ -1184,11 +1184,46 @@ describe("pi-context (ACM time-tree primitives)", () => {
     sm.leafId = root.id;
     sm.append({ type: "message", message: { role: "user", content: "new branch" } } as any);
     const prompt = "S".repeat(40_000);
-    const result = await createHarness().tools.get("acm_tree")!.execute("tc-tree", {}, undefined, undefined, {
-      sessionManager: sm, getSystemPrompt: () => prompt,
-    });
-    const tree = result.structuredContent as { branches: Array<{ tokens: number }> };
+    const { tools } = createHarness();
+    const ctx = { sessionManager: sm, getSystemPrompt: () => prompt };
+    const result = await tools.get("acm_tree")!.execute("tc-tree", {}, undefined, undefined, ctx);
+    const tree = result.structuredContent as { branches: Array<{ tip: string; tokens: number }> };
     expect(tree.branches.map(b => b.tokens)).toEqual([previous, view(prompt)]);
+    const turns = async (from?: string, offset?: number) => (await tools.get("acm_path")!.execute(
+      "tc-path", { view: "turns", from, offset }, undefined, undefined, ctx,
+    )).structuredContent;
+    expect((await turns()).totalTokens).toBe(view(prompt));
+    for (const { tip, tokens } of tree.branches) {
+      const full = await turns(tip);
+      const tail = await turns(tip, -1);
+      expect(full.totalTokens).toBe(tokens);
+      expect(tail.totalTokens).toBe(tokens);
+      expect(tail.turns).toEqual(full.turns.slice(-1));
+    }
+  });
+
+  test("turns measures historical context before later edits but displays the edited items", async () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const add = (content: string) => sm.appendMessage({ role: "user", content, timestamp: 1 });
+    const root = add("x".repeat(400)); // L2
+    const fork = (size: number) => {
+      add("abcdefgh"); // L3 or L8
+      sm.appendContextEdit(root, { content: "中".repeat(size) });
+      add("a");
+      add("b");
+      return add("c");
+    };
+    const first = fork(300);
+    sm.branch(root);
+    fork(700);
+    const tool = createHarness().tools.get("acm_path")!;
+    const query = async (from: string) => {
+      const { structuredContent: result } = await tool.execute("tc", { view: "turns", from }, undefined, undefined, { sessionManager: sm });
+      return [result.totalTokens, result.turns[0].tokens];
+    };
+    const before = [await query("L3"), await query("L8"), await query("L2")];
+    sm.branch(first);
+    expect([...before, await query("L2")]).toEqual([[102, 210], [102, 490], [100, 490], [100, 210]]);
   });
 
   test("acm_tree shared ancestors respect edits on a sibling and later calls", () => {

@@ -3781,8 +3781,8 @@ describe("pi-context real Pi host integration regressions", () => {
       expect(snapTokens).toBeGreaterThan(0);
 
       // acm_path turns & nodes include effective snapshot text cost once; dialogue excludes snapshot overhead.
-      const turnsPayload = buildPathPayload(index, branch, { view: "turns" }) as { totalTokens: number; totalEntries: number };
-      expect(turnsPayload.totalTokens).toBe(rawContentTokens + snapTokens);
+      const turnsPayload = buildPathPayload(index, branch, { view: "turns" }) as unknown as { totalTokens: number; totalEntries: number; turns: Array<{ tokens: number }> };
+      expect(turnsPayload.turns.reduce((sum, turn) => sum + turn.tokens, 0)).toBe(rawContentTokens + snapTokens);
       const nodesPayload = buildPathPayload(index, branch, { view: "nodes" }) as unknown as { nodes: Array<{ tokens: number }> };
       const nodesSum = nodesPayload.nodes.reduce((sum, n) => sum + n.tokens, 0);
       expect(nodesSum).toBe(rawContentTokens + snapTokens);
@@ -3797,6 +3797,7 @@ describe("pi-context real Pi host integration regressions", () => {
       const view = buildTurnViewportWithDiagnostics(branch, entries, host.sm.getSessionId(), 1_000_000).diagnostics;
       expect(view.estimatedTotal).toBe(rawContentTokens + snapTokens);
       expect(activeTree.tokens).toBe(view.totalTokens);
+      expect(turnsPayload.totalTokens).toBe(view.totalTokens);
 
       // Compaction window: drop earlier snapshot target while keeping only the latest user target.
       const userEntries = branch.filter((e) => e.type === "message" && e.message.role === "user");
@@ -3984,12 +3985,12 @@ describe("pi-context real Pi host integration regressions", () => {
       const childTree = buildTreePayload(childIndex, childBranch, childSm.getLeafId()) as {
         branches: Array<{ active: boolean; tokens: number }>;
       };
-      expect(childTurns.totalTokens).toBe(baseTokens);
       const childView = buildTurnViewportWithDiagnostics(
         childBranch, childEntries, childSm.getSessionId(), 1_000_000, undefined, undefined, undefined,
         { isBranchedSession: true },
       ).diagnostics;
       expect(childView.estimatedTotal).toBe(baseTokens);
+      expect(childTurns.totalTokens).toBe(childView.totalTokens);
       expect(childTree.branches.find((b) => b.active)!.tokens).toBe(childView.totalTokens);
 
       // Sibling: reopening the non-forked parent session still counts the legacy snapshot.
@@ -4001,8 +4002,10 @@ describe("pi-context real Pi host integration regressions", () => {
       const pBase = pBranch
         .filter((e) => !pIndex.hiddenIds.has(e.id) && isContentBearingEntry(e))
         .reduce((sum, e) => sum + estimateEntryTokens(e, pIndex), 0);
-      const pTurns = buildPathPayload(pIndex, pBranch, { view: "turns" }) as { totalTokens: number };
-      expect(pTurns.totalTokens).toBeGreaterThanOrEqual(pBase + estimateTextTokens(legacyView));
+      const pTurns = buildPathPayload(pIndex, pBranch, { view: "turns" }) as unknown as { totalTokens: number; totalEntries: number; turns: Array<{ tokens: number }> };
+      expect(pTurns.turns.reduce((sum, turn) => sum + turn.tokens, 0)).toBeGreaterThanOrEqual(pBase + estimateTextTokens(legacyView));
+      const parentView = buildTurnViewportWithDiagnostics(pBranch, pEntries, reopenedParent.getSessionId(), 1_000_000);
+      expect(pTurns.totalTokens).toBe(parentView.diagnostics.totalTokens);
     } finally {
       await host.dispose();
     }

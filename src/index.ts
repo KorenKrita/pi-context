@@ -1314,7 +1314,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       name: "acm_path",
       label: "ACM Path",
       description:
-        'Walk causal ancestry by node (default), conversation ({ view: "dialogue" }) or turn ({ view: "turns" }), with 1-based or negative tail offset (e.g. -20) -> { view, nodes | turns, nextOffset? }. Includes L<n> refs, tokens, effects, @pN pages, and grafts.',
+        'Walk causal ancestry by node (default), conversation ({ view: "dialogue" }) or turn ({ view: "turns" }), with 1-based or negative tail offset (e.g. -20) -> { view, nodes | turns, nextOffset? }. Turns totalTokens follows <acm_view> at the leaf across pages; item tokens are raw estimates. Includes L<n> refs, effects, @pN pages, and grafts.',
       promptSnippet: 'Walk ancestry (1-based offset, negative from tail) -> { view: "nodes" | "dialogue", nodes } | { view: "turns", turns }',
       parameters: PathParams,
       outputSchema: PathOutputSchema,
@@ -1334,7 +1334,8 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const index = buildHostSessionIndex(sm, entries, activeBranch);
         index.extensionUserIds = dialogueExtensionIds(sm as object, index);
-        const res = buildPathPayload(index, activeBranch, params);
+        const projection = params.view === "turns" ? buildLiveSystemProjection(ctx, state) : undefined;
+        const res = buildPathPayload(index, activeBranch, params, undefined, projection);
         const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
         const envOpts = {
           entries,

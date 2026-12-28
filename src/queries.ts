@@ -366,7 +366,7 @@ export function buildTreePayload(
       entries: entriesCount,
       userTurns: turns,
       ...(carriedOnlyTurns > 0 ? { carriedUserTurns: carriedOnlyTurns } : {}),
-      tokens: measureBranch(path, branchIndex, tip.id === activeLeafId ? systemProjection : undefined, estimates),
+      tokens: measureBranch(path, branchIndex, tip.id === activeLeafId ? systemProjection : undefined, { estimates }),
       ...(lastGraftTarget ? { lastGraftTarget } : {}),
       ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
       ...(headline ? { headline } : {}),
@@ -430,6 +430,7 @@ export function buildPathPayload(
   activeBranch: readonly SessionEntry[],
   params: Static<typeof PathParams>,
   maxPayloadBytes = MAX_QUERY_PAYLOAD_BYTES,
+  systemProjection?: EffectiveSystemProjection,
 ) {
   let rawPath: readonly SessionEntry[] = activeBranch;
   let pathIndex: SessionIndex = index;
@@ -455,16 +456,17 @@ export function buildPathPayload(
     }
   }
 
-  const targetPath = sliceEffectiveBranch(rawPath);
   const leafEntry = rawPath.at(-1);
   const includeText = params.includeText === true;
   if (params.view === "turns") {
     if (params.role && params.role !== "all") {
       return { error: 'Parameter "role" is only supported with view="nodes" (omit role or use view="nodes").' };
     }
-    return buildTurnsPathPayload(pathIndex, targetPath, leafEntry, params, includeText, maxPayloadBytes);
+    const live = leafEntry?.id === activeBranch.at(-1)?.id ? systemProjection : undefined;
+    return buildTurnsPathPayload(pathIndex, rawPath, leafEntry, params, includeText, maxPayloadBytes, live);
   }
 
+  const targetPath = sliceEffectiveBranch(rawPath);
   const roleFilter = params.role ?? "all";
   const allItems: Array<Record<string, unknown>> = [];
   const viewSnaps = params.view === "dialogue" ? null : collectEffectiveViewSnapshots(targetPath, pathIndex, { fullBranch: targetPath });
@@ -608,11 +610,12 @@ function extractAssistantPlainText(entry: SessionEntry, replacements?: ReadonlyM
 
 export function buildTurnsPathPayload(
   index: SessionIndex,
-  targetPath: readonly SessionEntry[],
+  rawPath: readonly SessionEntry[],
   leafEntry: SessionEntry | undefined,
   params: Static<typeof PathParams>,
   includeText: boolean,
   maxPayloadBytes = MAX_QUERY_PAYLOAD_BYTES,
+  systemProjection?: EffectiveSystemProjection,
 ) {
   interface TurnAccumulator {
     turn?: number;
@@ -640,11 +643,14 @@ export function buildTurnsPathPayload(
     };
   }
 
+  const targetPath = sliceEffectiveBranch(rawPath);
+  // Display honours downstream edits; the historical total stops at the requested node.
+  const atLeaf = params.from === undefined ? index : createBranchIndexView(index, rawPath);
+  const totalTokens = rawPath.length ? measureBranch(rawPath, atLeaf, systemProjection, {}) : 0;
   const accs: TurnAccumulator[] = [];
   let current: TurnAccumulator | null = null;
   let turnCounter = 0;
   let totalEntries = 0;
-  let totalTokens = 0;
 
   const viewSnaps = collectEffectiveViewSnapshots(targetPath, index, { fullBranch: targetPath });
   for (const entry of targetPath) {
@@ -656,7 +662,6 @@ export function buildTurnsPathPayload(
     const role = entryRole(entry);
     const tok = isExcludedBashExecution(entry) ? 0 : estimateEntryTokens(entry, index) + (viewSnaps.get(entry.id)?.tokens ?? 0);
     totalEntries++;
-    totalTokens += tok;
 
     if (role === "user" || role === "summary" || role === "compaction" || current === null) {
       const rawText = cleanText(extractNodeText(entry, index.replacements, { includeToolArgs: includeText }));
