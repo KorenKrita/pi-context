@@ -15,6 +15,7 @@ import {
 import { buildSessionIndex, createAcmExtension } from "../src/index.js";
 import { estimateEntryTokens, estimateTextTokens, isContentBearingEntry, sliceEffectiveBranch } from "../src/coords.js";
 import { buildPathPayload, buildTreePayload } from "../src/queries.js";
+import { buildTurnViewportWithDiagnostics } from "../src/telemetry.js";
 import type { AcmMetricRecord } from "../src/metrics.js";
 
 type ScriptedReply =
@@ -3793,7 +3794,9 @@ describe("pi-context real Pi host integration regressions", () => {
       // acm_tree active branch includes snapshots in effective window.
       const treePayload = buildTreePayload(index, branch, host.sm.getLeafId()) as { branches: Array<{ active: boolean; tokens: number }> };
       const activeTree = treePayload.branches.find((b) => b.active)!;
-      expect(activeTree.tokens).toBe(rawContentTokens + snapTokens);
+      const view = buildTurnViewportWithDiagnostics(branch, entries, host.sm.getSessionId(), 1_000_000).diagnostics;
+      expect(view.estimatedTotal).toBe(rawContentTokens + snapTokens);
+      expect(activeTree.tokens).toBe(view.totalTokens);
 
       // Compaction window: drop earlier snapshot target while keeping only the latest user target.
       const userEntries = branch.filter((e) => e.type === "message" && e.message.role === "user");
@@ -3813,7 +3816,11 @@ describe("pi-context real Pi host integration regressions", () => {
       const postCompTree = buildTreePayload(postCompIndex, postCompBranch, host.sm.getLeafId()) as {
         branches: Array<{ active: boolean; tokens: number }>;
       };
-      expect(postCompTree.branches.find((b) => b.active)!.tokens).toBe(postCompBaseTokens + lastSnapTok);
+      const compactedView = buildTurnViewportWithDiagnostics(
+        postCompBranch, postCompEntries, host.sm.getSessionId(), 1_000_000,
+      ).diagnostics;
+      expect(compactedView.estimatedTotal).toBe(postCompBaseTokens + lastSnapTok);
+      expect(postCompTree.branches.find((b) => b.active)!.tokens).toBe(compactedView.totalTokens);
 
       // Navigate back to pre-compaction leaf, then graft to Turn 1 anchor and verify departedTokens includes departed snapshots.
       await host.session.navigateTree(branch.at(-1)!.id, { summarize: false });
@@ -3976,7 +3983,12 @@ describe("pi-context real Pi host integration regressions", () => {
         branches: Array<{ active: boolean; tokens: number }>;
       };
       expect(childTurns.totalTokens).toBe(baseTokens);
-      expect(childTree.branches.find((b) => b.active)!.tokens).toBe(baseTokens);
+      const childView = buildTurnViewportWithDiagnostics(
+        childBranch, childEntries, childSm.getSessionId(), 1_000_000, undefined, undefined, undefined,
+        { isBranchedSession: true },
+      ).diagnostics;
+      expect(childView.estimatedTotal).toBe(baseTokens);
+      expect(childTree.branches.find((b) => b.active)!.tokens).toBe(childView.totalTokens);
 
       // Sibling: reopening the non-forked parent session still counts the legacy snapshot.
       const parentFile = host.sm.getSessionFile();

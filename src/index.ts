@@ -1252,7 +1252,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     pi.registerTool({
       name: "acm_tree",
       label: "ACM Tree",
-      description: "Map branches in this session tree -> { activeLeaf, branches: [{ tip, active, forkFrom, entries, userTurns, tokens, lastGraftOrigin?, headline?, preview }] } (tokens are estimated).",
+      description: "Map branches in this session tree -> { activeLeaf, branches: [{ tip, active, forkFrom, entries, userTurns, tokens, lastGraftOrigin?, headline?, preview }] }. Tokens follow <acm_view>: use recorded usage per branch when available, otherwise estimate. Only the active branch uses the live system prompt.",
       promptSnippet: "Map branches -> { activeLeaf, branches: [{ tip, forkFrom, tokens, ... }] }",
       parameters: TreeParams,
       outputSchema: TreeOutputSchema,
@@ -1273,7 +1273,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           isSessionPersisted(sm),
           index,
         );
-        const data = buildTreePayload(index, activeBranch, sm.getLeafId(), departedMeta);
+        const data = buildTreePayload(index, activeBranch, sm.getLeafId(), departedMeta, buildLiveSystemProjection(ctx, state));
         const activeEntry = data.branches.find((b) => b.active);
         emitMetric(
           ctx,

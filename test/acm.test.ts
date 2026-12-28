@@ -1167,6 +1167,30 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(prepMissing.code).toBe("REF_NOT_FOUND");
   });
 
+  test("acm_tree matches the viewport at each tip, using the live prompt only on the active branch", async () => {
+    const sm = createFakeSession();
+    const root = sm.append({ type: "message", message: { role: "user", content: "hello" } } as any);
+    sm.append({ type: "message", message: {
+      role: "assistant", content: [{ type: "text", text: "ok" }],
+      usage: { input: 500, cacheRead: 170_000, output: 48, totalTokens: 170_548 },
+    } } as any);
+    sm.append({ type: "message", message: { role: "user", content: "next" } } as any);
+    const view = (systemPrompt?: string) => buildTurnViewportWithDiagnostics(
+      sm.getBranch(), sm.entries, sm.sessionId, 1_000_000, undefined, undefined,
+      systemPrompt ? { systemPrompt } : undefined,
+    ).diagnostics.totalTokens;
+    const previous = view();
+    expect(previous).toBeGreaterThan(170_548);
+    sm.leafId = root.id;
+    sm.append({ type: "message", message: { role: "user", content: "new branch" } } as any);
+    const prompt = "S".repeat(40_000);
+    const result = await createHarness().tools.get("acm_tree")!.execute("tc-tree", {}, undefined, undefined, {
+      sessionManager: sm, getSystemPrompt: () => prompt,
+    });
+    const tree = result.structuredContent as { branches: Array<{ tokens: number }> };
+    expect(tree.branches.map(b => b.tokens)).toEqual([previous, view(prompt)]);
+  });
+
   test("acm_tree shared ancestors respect edits on a sibling and later calls", () => {
     const sm = SessionManager.inMemory("/tmp");
     const root = sm.appendMessage({ role: "user", content: "中".repeat(500), timestamp: 1 });

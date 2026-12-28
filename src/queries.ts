@@ -39,7 +39,7 @@ import {
   resolveCarriedUserRef,
   type AcmGraftDetails,
 } from "./graft.js";
-import { isExcludedBashExecution } from "./telemetry.js";
+import { isExcludedBashExecution, measureBranch, type EffectiveSystemProjection } from "./telemetry.js";
 export const TreeParams = Type.Object({});
 
 export const PathParams = Type.Object({
@@ -247,6 +247,7 @@ export function buildTreePayload(
   activeBranch: readonly SessionEntry[],
   activeLeafId: string | null,
   departedBranchMeta?: ReadonlyMap<string, { status?: "completed" | "paused_unfinished" | "dead_end_failed"; hasOpenAsk?: boolean }>,
+  systemProjection?: EffectiveSystemProjection,
 ) {
   const activeSet = new Set(activeBranch.map((e) => e.id));
   const headlineMaps = buildDepartedHeadlineMaps(index);
@@ -256,14 +257,12 @@ export function buildTreePayload(
     if (!kids || kids.length === 0) tips.push(entry);
   }
 
-  // Never share an estimate for an edit target, even across unaffected views.
-  const estimates = tips.length > 1 && index.globalEdits ? new Map<SessionEntry, number>() : undefined;
+  const estimates = new Map<SessionEntry, number>();
   const branches = tips.map((tip) => {
     const path = getPathToEntry(index.byId, tip.id);
     const branchIndex = createBranchIndexView(index, path);
     const effective = sliceEffectiveBranch(path);
     let entriesCount = 0;
-    let tokens = 0;
     const directUserIds = new Set<string>();
     const carriedUserIds = new Set<string>();
     let lastGraftOrigin: string | undefined;
@@ -278,19 +277,10 @@ export function buildTreePayload(
         }
       }
     }
-    const viewSnaps = collectEffectiveViewSnapshots(effective, branchIndex, { fullBranch: path });
     for (const e of effective) {
       if (branchIndex.hiddenIds.has(e.id)) continue;
       if (!isContentBearingEntry(e)) continue;
       entriesCount++;
-      if (!isExcludedBashExecution(e)) {
-        let count = estimates?.get(e);
-        if (count === undefined) {
-          count = estimateEntryTokens(e, branchIndex);
-          if (estimates && e.type === "message" && !index.globalEdits!.has(e.id)) estimates.set(e, count);
-        }
-        tokens += count + (viewSnaps.get(e.id)?.tokens ?? 0);
-      }
       if (e.type === "message" && e.message.role === "user") {
         directUserIds.add(e.id);
       } else if (e.type === "branch_summary") {
@@ -376,7 +366,7 @@ export function buildTreePayload(
       entries: entriesCount,
       userTurns: turns,
       ...(carriedOnlyTurns > 0 ? { carriedUserTurns: carriedOnlyTurns } : {}),
-      tokens,
+      tokens: measureBranch(path, branchIndex, tip.id === activeLeafId ? systemProjection : undefined, estimates),
       ...(lastGraftTarget ? { lastGraftTarget } : {}),
       ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
       ...(headline ? { headline } : {}),

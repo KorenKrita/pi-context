@@ -911,6 +911,23 @@ function collectBranchMetrics(
   isBranchedSession?: boolean,
 ): BranchMetrics {
   const index = buildSessionIndex(allEntries, sessionId, branch, isBranchedSession ? { isBranchedSession: true } : undefined);
+  return measureBranch(branch, index, systemProjection);
+}
+
+// Tree queries need the same context total without building a viewport for every tip.
+export function measureBranch(
+  branch: readonly SessionEntry[], index: SessionIndex, systemProjection: EffectiveSystemProjection | undefined,
+  treeEstimates: Map<SessionEntry, number>,
+): number;
+export function measureBranch(
+  branch: readonly SessionEntry[], index: SessionIndex, systemProjection?: EffectiveSystemProjection,
+): BranchMetrics;
+export function measureBranch(
+  branch: readonly SessionEntry[],
+  index: SessionIndex,
+  systemProjection?: EffectiveSystemProjection,
+  treeEstimates?: Map<SessionEntry, number>,
+): BranchMetrics | number {
   const active = sliceEffectiveBranch(branch);
   const { rawPos, boundaryRawIdx } = scanBranchBoundaries(branch);
 
@@ -970,10 +987,18 @@ function collectBranchMetrics(
     if (e.type === "compaction" && i > 0) continue;
 
     const pos = rawPos.get(e.id) ?? -1;
-    const tok = estimateEntryTokens(e, index, undefined, false, true) + (effectiveSnapshots.get(e.id)?.tokens ?? 0);
+    // An edited ancestor can have different content on sibling branches.
+    const cache = treeEstimates && e.type === "message" && index.globalEdits && !index.globalEdits.has(e.id)
+      ? treeEstimates : undefined;
+    let count = cache?.get(e);
+    if (count === undefined) {
+      count = estimateEntryTokens(e, index, undefined, false, true);
+      cache?.set(e, count);
+    }
+    const tok = count + (effectiveSnapshots.get(e.id)?.tokens ?? 0);
     const line = index.lineById.get(e.id) ?? 0;
     const itemIdx = items.length;
-    addFootprint(footprint, e, index, tok);
+    if (!treeEstimates) addFootprint(footprint, e, index, tok);
     items.push({ id: e.id, pos, tok, prefix: { ...footprint } });
     estimatedTotal += tok;
 
@@ -998,6 +1023,8 @@ function collectBranchMetrics(
         }
       }
     }
+
+    if (treeEstimates) continue;
 
     const eff = extractNodeEffects(e);
     const writesCount = eff?.writes?.length ?? 0;
@@ -1268,6 +1295,7 @@ function collectBranchMetrics(
   } else {
     totalTokens = visibleEstimate;
   }
+  if (treeEstimates) return totalTokens;
   const totalSource: "actual" | "projected" | "estimated" =
     hasBranchUsage && !fellBackToVisible
       ? trailingAfterLastUsage === 0 && sysDeltaAfterLastUsage === 0
