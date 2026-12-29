@@ -26,6 +26,7 @@
 - **不自动折叠，只给地形镜（`<acm_view>`）**：仅在回合边界与稀疏中段检查点投射**不落盘的临时视口**，不改写已提交历史、不破坏 Prompt Cache；常规阶段只反映 token 权重与当前轮步骤拆解，直到触及物理窗口红线才亮 `HARD REDLINE`，提醒模型在触发宿主原生压缩前主动切枝。
 - **统一 `L<n>` 坐标与安全边界**：展示与入参统一使用 `.jsonl` 的 1-indexed 行号 `L<n>`（`L2` 起算），底层持久化 `(sessionId, entryId, line)`，严格遵守 `context_edit(null)` 脱敏边界与跨会话 `/fork` 隔离。
 - **穿越只改记忆，不改现实**：时间树切换只重构对话上下文，文件改动、后台进程和外部状态仍留在当下；与 `pi-codemode` 搭配时，默认清空既有 VM 顶层绑定并保留 `@pN` 页可读，需要把旧变量一起带过分支时显式传 `{ preserveVm: true }`。
+- 大切枝可传 `{ collapseSystem: true }`，在新分枝开头一次性合并历次系统段和工具变更，重新建立前缀缓存。后续更新仍逐次追加；默认不合并，原始记录不变。
 
 ---
 
@@ -64,7 +65,7 @@ pi -e ./pi-context/src/index.ts
     "method": "graft",
     "kind": "barrier",
     "positionalArgs": ["to", "headline", "payload"],
-    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — prefer \"before_current_turn\" or a safe \"L<n>\" anchor from <acm_view> (keeps prefix KV cache); `headline` labels the departed branch (required); clears prior VM bindings by default unless { preserveVm: true }; see help(\"acm.graft\")"
+    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm?, collapseSystem? }?): mid-cell barrier control — prefer \"before_current_turn\" or a safe \"L<n>\" anchor from <acm_view> (keeps prefix KV cache); `headline` labels the departed branch (required); clears prior VM bindings by default unless { preserveVm: true }; Use { collapseSystem: true } on a large graft to fold prior system sections and tool updates once; this resets the prefix cache. Later updates stay incremental. See help(\"acm.graft\")"
   }
 ]
 ```
@@ -79,7 +80,7 @@ pi -e ./pi-context/src/index.ts
 | `acm_path` | `acm.path(opts?)` | `view: "dialogue"` 仅返回对话和已配置的通信记录（`nodes`），不展开旧交接。沿因果 `parentId` 链查看路径（1-based `offset`，负数从尾部倒数如 `-20`；默认 `view: "nodes"` 返回 `nodes`，`view: "turns"` 返回 `turns`，附带 `effects`、`@pN` 与 `nextOffset`）。`turns` 的 `totalTokens` 按 `<acm_view>` 计算到所查节点为止的上下文总量，不随分页变化。单项 `tokens` 保留原始估算，合计可能与总量不同。 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含 `toolCall` 代码/参数；`imageInfo` 列出图片序号、类型与字节数，`imageCount` 是实际附图数。默认不附图；`images: true` 附全部，`images: [1,3]` 按原顺序附第 1、3 张），默认返回全文（上限 512k 字符，`maxChars: 0` 不限），读 `toolResult` 时附 `callRef`，读非内容元数据节点返回 `nonContent: true` 与相邻内容预览 `adjacent`；按需支持 1-based 行分页与 0-based `charOffset`/`maxChars`。 |
 | `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支检索对话正文与 `toolCall` 代码/参数（默认字面量、不区分大小写；支持 `scope`、`regex`/`literal`、`ignoreCase`/`caseSensitive`、`role`），返回 `{ pattern, scope, count, truncated, matches }`。 |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 格中屏障穿越，默认优先 `"before_current_turn"` 或 `<acm_view>` 列出的安全 `"L<n>"` 锚点（保前缀 KV Cache），仅切换无关话题时用 `"root"`；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]`；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, collapseSystem? }?)` | 格中屏障穿越，默认优先 `"before_current_turn"` 或 `<acm_view>` 列出的安全 `"L<n>"` 锚点（保前缀 KV Cache），仅切换无关话题时用 `"root"`；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]`；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
 
 ### 典型用法
 
@@ -147,7 +148,7 @@ await acm.graft(
 - `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、`tokens`（估算）、`lastGraftOrigin`
 - `acm.path({ from?, view?: "nodes" | "turns" | "dialogue", offset? })` — 祖先链路（`offset` 从 1 起，负数从尾部倒数）。取节点用 `(await acm.path()).nodes`，取轮次用 `(await acm.path({view:"turns"})).turns`。
 - `acm.search(pattern, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索正文与 `toolCall` 代码/参数；原文读取（含 `toolCall` 代码/参数，默认不附图，指定 `images: true` 或 `images: [1,3]` 附图，`toolResult` 附 `callRef`，元数据节点返 `nonContent`/`adjacent`；1-based 行 `offset`、0-based `charOffset`）
-- `await acm.graft(to, headline, payload, { preserveVm? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `await acm.graft(to, headline, payload, { preserveVm?, collapseSystem? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---

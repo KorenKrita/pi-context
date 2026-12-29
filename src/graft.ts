@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   buildSessionIndex,
@@ -36,6 +36,7 @@ import {
 import type { GraftBlockStats, ProjectionMissingRef } from "./metrics.js";
 import {
   computeBranchCalibration,
+  type EffectiveSystemProjection,
   isExcludedBashExecution,
 } from "./telemetry.js";
 
@@ -55,6 +56,8 @@ export type GraftBlock =
 export interface PrepareGraftOptions {
   /** Enclosing assistant batch entry ID so semantic "leaf" excludes the in-flight graft turn. */
   activeBatchEntryId?: string;
+  collapseSystem?: boolean;
+  systemProjection?: EffectiveSystemProjection | undefined;
 }
 
 export interface AcmGraftDetails {
@@ -63,6 +66,7 @@ export interface AcmGraftDetails {
   /** Short one-line label describing the departed branch (always populated on new grafts; optional on legacy entries). */
   headline?: string;
   preserveVm: boolean;
+  collapseSystem?: boolean;
   /** Generic structured handoff marker consumed by PageStore without hardcoding kind === "acm_graft". */
   structuredPageHandoff?: boolean;
   handedOffPageIds?: string[];
@@ -73,6 +77,7 @@ export interface AcmGraftDetails {
 }
 
 export interface PreparedGraft {
+  collapseSystem?: boolean;
   targetDisplay: string;
   targetId: string | null;
   headline: string;
@@ -830,7 +835,7 @@ export function prepareGraft(
     targetIndex,
   );
   const payloadRawTokens = estimateContentBlocksTokens(projectedPayload);
-  const cal = computeBranchCalibration(index, activeBranch);
+  const cal = computeBranchCalibration(index, activeBranch, options?.collapseSystem ? options.systemProjection ?? {} : undefined);
   const targetTokens = Math.round(targetRawTokens * cal.liveScale);
   const payloadTokens = Math.round(payloadRawTokens * cal.liveScale);
   const estimatedResultTokens = cal.overheadTokens + targetTokens + payloadTokens;
@@ -895,6 +900,7 @@ export function prepareGraft(
   return {
     ok: true,
     prepared: {
+      ...(options?.collapseSystem ? { collapseSystem: true } : {}),
       targetDisplay,
       targetId,
       headline,
@@ -1346,11 +1352,13 @@ export function projectAcmContextWithDiagnostics(
   let index: SessionIndex | undefined;
   const out: AgentMessage[] = [];
   const missingRefs: ProjectionMissingRef[] = [];
+  let collapseAt = -1;
   let projectedCount = 0;
   for (const msg of messages) {
     if (msg.role === "branchSummary") {
       const matched = graftByKey.get(JSON.stringify([msg.summary, msg.fromId, msg.timestamp]));
       if (matched) {
+        if (matched.details.collapseSystem === true) collapseAt = out.length;
         projectedCount++;
         const cacheKey = `${sessionId}\0${matched.entryId}\0${editStamp}\0${process.env.PI_ACM_DIALOGUE_TOOLS ?? ""}`;
         const cached = projectedGraftCache.get(msg);
@@ -1383,6 +1391,16 @@ export function projectAcmContextWithDiagnostics(
       }
     }
     out.push(msg);
+  }
+  if (collapseAt >= 0) {
+    // Pi can restore the live loadout just after the summary (and barrier receipt).
+    // Freeze the boundary before the first new exchange, not at the latest request.
+    let end = collapseAt + 1;
+    while (end < out.length && (out[end]!.role === "system" || out[end]!.role === "custom")) end++;
+    const prefix = out.slice(0, end);
+    const systems = prefix.filter((m) => m.role === "system");
+    const head = getCurrentSystemMessage(systems);
+    if (head) out.splice(0, end, head, ...prefix.filter((m) => m.role !== "system"));
   }
   return {
     messages: out,

@@ -115,6 +115,7 @@ interface HostHarnessOptions {
   imageInput?: boolean;
   queue: ScriptedReply[];
   extraFactories?: ExtensionFactory[];
+  observer?: ExtensionFactory;
   sessionManager?: SessionManager;
   retry?: boolean;
   allowWarnings?: boolean;
@@ -182,7 +183,7 @@ async function createRealPiHost(opts: HostHarnessOptions) {
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    extensionFactories: [...(opts.extraFactories ?? []), acmFactory],
+    extensionFactories: [...(opts.extraFactories ?? []), acmFactory, ...(opts.observer ? [opts.observer] : [])],
   });
   await loader.reload();
 
@@ -334,6 +335,48 @@ describe("pi-context real Pi host integration regressions", () => {
       const resumed = JSON.stringify(host.llm.requests.at(-1)?.messages);
       expect(resumed).toContain("historical verbatim");
       expect(resumed).not.toMatch(/YQ==|Yg==/);
+    } finally { await host.dispose(); }
+  });
+
+  test("collapseSystem folds the graft prefix once, not later updates or sibling branches", async () => {
+    const queue: ScriptedReply[] = [];
+    let version = "phase_one";
+    const seen: string[][] = [];
+    const host = await createRealPiHost({
+      queue,
+      extraFactories: [(pi) => {
+        pi.on("before_agent_start", (e) => {
+          e.systemPromptOptions.sections = { ...e.systemPromptOptions.sections, fixture: version };
+        });
+      }],
+      observer: (pi) => {
+        pi.on("context_with_system", (e) => {
+          seen.push(e.messages.filter((m) => m.role === "system").map((m) => m.sections?.fixture?.match(/phase_\w+/)?.[0] ?? "-"));
+        });
+      },
+    });
+    const say = async (v: string) => {
+      version = v;
+      queue.push({ text: "Done" });
+      await host.session.prompt(v.substring(6));
+    };
+    try {
+      await say("phase_one");
+      await say("phase_two");
+      const leaf = host.sm.getLeafId()!;
+      const to = `L${host.sm.getEntries().length + 1}`;
+      for (const collapseSystem of [false, true]) {
+        queue.push({ tool: "acm_graft", args: { to, headline: "save", payload: "preserve this", collapseSystem } });
+        await say("phase_three");
+        expect(seen.at(-1)!.filter(v => v !== "-")).toEqual(collapseSystem ? ["phase_three"] : ["phase_one", "phase_two", "phase_three"]);
+        if (!collapseSystem) await host.session.navigateTree(leaf, { summarize: false });
+      }
+      await say("phase_four");
+      expect(seen.at(-1)!.filter(v => v !== "-")).toEqual(["phase_three", "phase_four"]);
+      expect(JSON.stringify(host.llm.requests.at(-1)?.messages)).toContain("preserve this");
+      await host.session.navigateTree(leaf, { summarize: false });
+      await say("phase_two");
+      expect(seen.at(-1)).toContain("phase_one");
     } finally { await host.dispose(); }
   });
 

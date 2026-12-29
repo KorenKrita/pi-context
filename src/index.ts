@@ -283,6 +283,9 @@ const GraftParams = Type.Object({
         'Summary string or ordered array of verbatim { ref, images? }, selected { refs, view: "dialogue" }, causal slice { range: [start, end] }, and synthesis { text, optional refs } blocks.',
     },
   ),
+  collapseSystem: Type.Optional(Type.Boolean({
+    description: "Merge prior system and tool updates once on the new branch. Rebuilds the prefix cache; default false.",
+  })),
   preserveVm: Type.Optional(
     Type.Boolean({
       description:
@@ -1438,7 +1441,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           const rec = args as Record<string, unknown>;
           if (normalizeHeadline(rec.headline) === null) {
             throw new Error(
-              'acm_graft refused (INVALID_HEADLINE): `headline` must be a non-empty string labeling the departed branch: pass acm.graft(to, headline, payload, { preserveVm? }?) or acm.graft({ to, headline, payload, preserveVm? }).',
+              'acm_graft refused (INVALID_HEADLINE): `headline` must be a non-empty string labeling the departed branch: pass acm.graft(to, headline, payload, { preserveVm?, collapseSystem? }?) or acm.graft({ to, headline, payload, preserveVm?, collapseSystem? }).',
             );
           }
           const payloadErr = validateRawGraftPayload(rec.payload);
@@ -1496,6 +1499,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           winInfo.contextWindow,
           {
             activeBatchEntryId: batch.entryId,
+            ...(params.collapseSystem ? { collapseSystem: true, systemProjection: buildLiveSystemProjection(ctx, state) } : {}),
           },
         );
         const diag: PrepareGraftDiagnostics | undefined = prep.diagnostics;
@@ -1789,7 +1793,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const winInfo = resolveContextWindowInfo(ctx);
 
       // Project ACM graft branch_summary entries inside context_with_system so Pi never runs
-      // restoreSystemMessages(), preserving mid-conversation system patches and tool-set deltas in place.
+      // restoreSystemMessages(), which would undo an explicit collapseSystem projection.
       const original = event.messages as AgentMessage[];
       const { messages: history, diagnostics: projDiag } = projectAcmContextWithDiagnostics(
         original,
@@ -2319,6 +2323,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               version: 1,
               headline: pending.prepared.headline,
               preserveVm: pending.preserveVm,
+              ...(pending.prepared.collapseSystem ? { collapseSystem: true } : {}),
               structuredPageHandoff: true,
               handedOffPageIds,
               target: pending.prepared.targetDisplay,

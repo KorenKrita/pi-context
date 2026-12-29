@@ -5363,6 +5363,37 @@ describe("pi-context (ACM time-tree primitives)", () => {
     expect(leapRes.details.handedOffPageIds).toEqual(["p3"]);
   });
 
+  test("collapseSystem budgets the final loadout and replays tool replacements and removals", () => {
+    const sm = createFakeSession("collapse");
+    const tool = (name: string, description: string) => ({ name, description, parameters: {} });
+    const old = tool("lookup", "OLD".repeat(5000));
+    const gone = tool("retired", "unused");
+    const live = tool("lookup", "live");
+    const sys = (patch: object) => sm.append({ type: "message", message: {
+      role: "system", content: "", timestamp: Date.now(), ...patch,
+    } } as SessionEntry);
+    sys({ toolsAdded: [old, gone], sections: { a: "keep", b: "remove" } });
+    sm.append({ type: "message", message: { role: "user", content: "question", timestamp: 1 } } as SessionEntry);
+    sys({ toolsRemoved: [gone], toolsAdded: [live], sections: { b: null } });
+    sm.append({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "reply" }],
+      usage: { input: 8500, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 8501 } } } as SessionEntry);
+    const index = buildSessionIndex(sm.getEntries(), sm.getSessionId(), sm.getBranch());
+    expect(prepareGraft(index, sm.getBranch(), "root", "test", "carry", 4000).ok).toBe(false);
+    const fit = prepareGraft(index, sm.getBranch(), "root", "test", "carry", 4000, { collapseSystem: true });
+    expect(fit.ok).toBe(true);
+    expect(fit.diagnostics?.overheadTokens).toBeGreaterThan(5);
+    expect(prepareGraft(index, sm.getBranch(), "root", "test", "carry", 4000, {
+      collapseSystem: true, systemProjection: { systemPrompt: "keep".repeat(6000) },
+    }).ok).toBe(false);
+    sm.branchWithSummary(sm.getLeafId(), "graft", { kind: "acm_graft", blocks: [], collapseSystem: true }, true);
+    const messages = buildSessionContext(sm.getEntries(), sm.getLeafId()).messages;
+    const projected = projectAcmContext(messages, sm.getBranch(), sm.getEntries(), sm.getSessionId());
+    expect(projected.map(m => m.role)).toEqual(["system", "user", "assistant", "custom"]);
+    expect(projected[0]).toMatchObject({ sections: { a: "keep" }, toolsAdded: [live] });
+    expect(JSON.stringify(projected)).not.toMatch(/retired|OLD|remove/);
+    expect(messages.filter(m => m.role === "system")).toHaveLength(2);
+  });
+
   test("50. Batch ACM-C regressions (ACM-05/11/12/13/14/17): system token load, native bash errors & absolute search paths, context_with_system graft projection, B->A model switch, compaction segment split, and sections anchor", async () => {
     // ACM-05: Effective system prompt & tool deltas reflected in both usage and no-usage viewports
     const smSys = createFakeSession("sess-acm-c-sys");

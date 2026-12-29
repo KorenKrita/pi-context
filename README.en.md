@@ -26,6 +26,7 @@ In long coding and debugging sessions, context degrades long before the context 
 - **No auto-folding — just a terrain mirror (`<acm_view>`)**: projects ephemeral, never-persisted `<acm_view>` viewports at turn boundaries (after prior tool activity) and sparse mid-turn checkpoints without rewriting committed messages or breaking prompt caches. Once physical window limits approach, it flags `HARD REDLINE` so the agent crosses before host compaction fires.
 - **Unified `L<n>` coordinates with durable persistence**: human- and model-facing coordinates are 1-indexed `.jsonl` line numbers (`L2+`), backed on disk by `(sessionId, entryId, line)` with strict `context_edit(null)` redaction and cross-session `/fork` isolation.
 - **Crossing reshapes memory, not reality**: files, processes, and external side effects remain in the present. When paired with `pi-codemode`, prior top-level VM bindings clear by default while `@pN` pages stay readable; pass `{ preserveVm: true }` to keep prior VM bindings alive across the crossing.
+- Use { collapseSystem: true } on a large graft to fold prior system sections and tool updates once; this resets the prefix cache. Later updates stay incremental.
 
 ---
 
@@ -64,7 +65,7 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
     "method": "graft",
     "kind": "barrier",
     "positionalArgs": ["to", "headline", "payload"],
-    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — prefer \"before_current_turn\" or a safe \"L<n>\" anchor from <acm_view> (keeps prefix KV cache); `headline` labels the departed branch (required); clears prior VM bindings by default unless { preserveVm: true }; see help(\"acm.graft\")"
+    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm?, collapseSystem? }?): mid-cell barrier control — prefer \"before_current_turn\" or a safe \"L<n>\" anchor from <acm_view> (keeps prefix KV cache); `headline` labels the departed branch (required); clears prior VM bindings by default unless { preserveVm: true }; Use { collapseSystem: true } on a large graft to fold prior system sections and tool updates once; this resets the prefix cache. Later updates stay incremental. See help(\"acm.graft\")"
   }
 ]
 ```
@@ -79,7 +80,7 @@ When using `pi-codemode`, add the following declarative entries to `codemode.too
 | `acm_path` | `acm.path(opts?)` | `view: "dialogue"` returns `nodes` for conversation and configured correspondence only, without expanding summaries. Walk causal `parentId` ancestry (1-based `offset`, negative counts from tail e.g. `-20`; default `view: "nodes"` returns `nodes`, `view: "turns"` returns `turns`, with `effects`, `@pN` pages, and `nextOffset`). In `turns`, `totalTokens` follows `<acm_view>` for the entire path to the requested leaf, independent of pagination. Per-item `tokens` are raw estimates and need not sum to that total. |
 | `acm_read` | `acm.read(ref, opts?)` | Read verbatim text (including `toolCall` code/args) from any `L<n>`; `imageInfo` lists ordinal, MIME type and bytes, `imageCount` counts attached images. No attachments by default; `images: true` attaches all, `images: [1,3]` attaches the first and third in source order (full text by default up to 512k chars, `maxChars: 0` unlimited; includes `callRef` on `toolResult` and `nonContent`/`adjacent` previews on metadata entries; optional 1-based `offset`/`limit`/`lineNumbers` and 0-based `charOffset`/`maxChars`). |
 | `acm_search` | `acm.search(pattern, opts?)` | Search active and archived branches including `toolCall` code/args (default: literal, case-insensitive; supports `scope`, `regex`/`literal`, `ignoreCase`/`caseSensitive`, `role`), returning `{ pattern, scope, count, truncated, matches }`. |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | Mid-cell barrier graft preferring `"before_current_turn"` or a safe `"L<n>"` anchor (preserves prefix KV cache), or `"root"` on unrelated topic pivots; requires departed-branch `headline` and a string or ordered `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]` payload; clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, collapseSystem? }?)` | Mid-cell barrier graft preferring `"before_current_turn"` or a safe `"L<n>"` anchor (preserves prefix KV cache), or `"root"` on unrelated topic pivots; requires departed-branch `headline` and a string or ordered `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]` payload; clears prior VM bindings by default (`preserveVm: false`) and continues post-barrier code on the new branch. |
 
 ### Examples
 
@@ -147,7 +148,7 @@ Your conversation is an append-only tree of time (`L<n>`): every departed branch
 - `acm.tree()` -> `{ branches: [{ tip, forkFrom, tokens }] }`
 - `acm.path({ from?, view?: "nodes" | "turns" | "dialogue", offset? })` (1-based; negative=tail): `(await acm.path()).nodes` or `(await acm.path({view:"turns"})).turns`
 - `acm.search(pattern, opts?)` & `acm.read("L<n>", opts?)` incl. toolCall code/args; read returns imageInfo, no images unless requested via `images: true` or `images: [1,3]` (`callRef?`, `nonContent?`, `adjacent?`)
-- `await acm.graft(to, headline, payload, { preserveVm? }?)` — barrier: string or `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `await acm.graft(to, headline, payload, { preserveVm?, collapseSystem? }?)` — barrier: string or `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---

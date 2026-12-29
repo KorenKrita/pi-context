@@ -146,6 +146,7 @@ export function isExcludedBashExecution(entry: SessionEntry): boolean {
 export function computeBranchCalibration(
   index: SessionIndex,
   branch: readonly SessionEntry[],
+  collapsed?: EffectiveSystemProjection,
 ): BranchCalibration {
   if (branch.length === 0) return { liveScale: 1, overheadTokens: 0, hasUsage: false };
   const active = sliceEffectiveBranch(branch);
@@ -158,10 +159,18 @@ export function computeBranchCalibration(
   let lastSegUsage: AssistantUsageTokens | null = null;
   let lastSegUsageRawIdx = -1;
   const items: number[] = [];
+  const system = collapsed && createEffectiveSystemState();
+  const snapshot = active[0]?.type === "compaction" ? active[0] : undefined;
+  if (system && snapshot && !index.hiddenIds.has(snapshot.id)) applySystemMessageState(system, snapshot.systemMessage);
 
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
-    if (index.hiddenIds.has(e.id) || !isContentBearingEntry(e)) continue;
+    if (index.hiddenIds.has(e.id)) continue;
+    if (system && e.type === "message" && e.message.role === "system" &&
+        (!snapshot || rawPos.get(e.id)! > rawPos.get(snapshot.id)!)) {
+      applySystemMessageState(system, e.message);
+    }
+    if (!isContentBearingEntry(e)) continue;
     if (isExcludedBashExecution(e) || isUnreplayedAssistant(e)) continue;
 
     const pos = rawPos.get(e.id) ?? -1;
@@ -203,6 +212,11 @@ export function computeBranchCalibration(
     ? Math.max(0, Math.round(firstSegUsage.inputTokens - estBeforeFirst * liveScale))
     : 0;
 
+  if (system) {
+    const prompt = collapsed?.systemPrompt ?? renderEffectiveSystemPrompt(system);
+    const tokens = estimateTextTokens(prompt) + estimateEffectiveSystemToolTokens(system, collapsed?.hiddenTools);
+    if (tokens > 0) return { liveScale, overheadTokens: tokens, hasUsage: firstSegUsage !== null };
+  }
   return { liveScale, overheadTokens, hasUsage: firstSegUsage !== null };
 }
 
@@ -368,6 +382,7 @@ function formatImages({ images, bytes }: Footprint, showZero = false): string {
 }
 
 interface BranchMetrics {
+  collapseId?: string;
   segScale: number;
   footprint: Footprint;
   index: SessionIndex;
@@ -915,6 +930,7 @@ export function measureBranch(
   const boundaryId = boundaryRawIdx >= 0 ? branch[boundaryRawIdx]!.id : "root";
   const compactionRawIdx =
     active.length > 0 && active[0]!.type === "compaction" ? (rawPos.get(active[0]!.id) ?? -1) : -1;
+  let collapseId: string | undefined;
   const effectiveSystemEvents: Array<{ pos: number; msg: unknown }> = [];
   if (active.length > 0 && active[0]!.type === "compaction" && !index.hiddenIds.has(active[0]!.id)) {
     const compSys = (active[0] as { systemMessage?: unknown }).systemMessage;
@@ -940,6 +956,10 @@ export function measureBranch(
   for (let i = 0; i < active.length; i++) {
     const e = active[i]!;
     if (index.hiddenIds.has(e.id)) continue;
+    if (e.type === "branch_summary" && (rawPos.get(e.id) ?? -1) > compactionRawIdx) {
+      const details = e.details as Partial<AcmGraftDetails> | undefined;
+      if (details?.kind === "acm_graft" && details.collapseSystem === true) collapseId = e.id;
+    }
     if (e.type === "message" && (e.message as { role?: unknown }).role === "system") {
       const sysPos = rawPos.get(e.id) ?? -1;
       // Pi's buildContextEntries omits pre-compaction system entries in the kept range
@@ -1203,7 +1223,7 @@ export function measureBranch(
   if (firstSegUsageIdx > 0) {
     for (let i = 0; i < firstSegUsageIdx; i++) estBeforeFirst += items[i]!.tok;
   }
-  const overheadTokens = firstSegUsage
+  let overheadTokens = firstSegUsage
     ? Math.max(0, Math.round(firstSegUsage.inputTokens - estBeforeFirst * liveScale))
     : 0;
 
@@ -1245,6 +1265,7 @@ export function measureBranch(
     }
   }
 
+  if (collapseId && !hasBranchUsage) overheadTokens = sysTokensAtEnd;
   const sysBaselineComparable = !hasSystemInput || hasUsageSysBaseline;
   const visibleEstimate = Math.round((estimatedTotal + sysTokensAtEnd) * liveScale);
   const visibleContentFloor = Math.round(estimatedTotal * liveScale);
@@ -1300,6 +1321,7 @@ export function measureBranch(
   return {
     index,
     boundaryId,
+    ...(collapseId ? { collapseId } : {}),
     totalTokens,
     totalSource,
     liveScale,
@@ -1364,7 +1386,8 @@ function evaluateTargetAnchorProjection(
   }
 
   let equivalentProjection: boolean | undefined;
-  let prefixCached = m.visibleItems.length >= targetVisibleEntries.length;
+  let prefixCached = m.visibleItems.length >= targetVisibleEntries.length &&
+    (!m.collapseId || targetVisibleEntries.some((e) => e.id === m.collapseId));
   if (prefixCached) {
     for (let i = 0; i < targetVisibleEntries.length; i++) {
       const e = targetVisibleEntries[i]!;
@@ -1851,30 +1874,30 @@ export function buildTurnViewportWithDiagnostics(
     };
   }
 
-const priorToolTotal = priorSegments.reduce((sum, s) => sum + s.scaledTool, 0);
-const lastPriorTool = priorSegments[priorSegments.length - 1]!.scaledTool;
-const prevPriorToolTotal = Math.max(0, priorToolTotal - lastPriorTool);
-const crossedToolBucket =
-  stepTokens <= 0 || Math.floor(priorToolTotal / stepTokens) > Math.floor(prevPriorToolTotal / stepTokens);
+  const priorToolTotal = priorSegments.reduce((sum, s) => sum + s.scaledTool, 0);
+  const lastPriorTool = priorSegments[priorSegments.length - 1]!.scaledTool;
+  const prevPriorToolTotal = Math.max(0, priorToolTotal - lastPriorTool);
+  const crossedToolBucket =
+    stepTokens <= 0 || Math.floor(priorToolTotal / stepTokens) > Math.floor(prevPriorToolTotal / stepTokens);
 
-if (!pastRedline && !pastFog && !crossedToolBucket) {
-  const text = [
-    `<acm_view>`,
-    `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
-    `</acm_view>`,
-  ].join("\n");
-  return {
-    text,
-    diagnostics: {
-      ...baseDiag,
-      decision: "injected_compact",
-      crossedToolBucket: false,
-      priorSegmentCount: priorSegments.length,
-      viewChars: text.length,
-      viewTokens: estimateTextTokens(text),
-      sourceEntryIds: [],
-    },
-  };
+  if (!pastRedline && !pastFog && !crossedToolBucket) {
+    const text = [
+      `<acm_view>`,
+      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
+      `</acm_view>`,
+    ].join("\n");
+    return {
+      text,
+      diagnostics: {
+        ...baseDiag,
+        decision: "injected_compact",
+        crossedToolBucket: false,
+        priorSegmentCount: priorSegments.length,
+        viewChars: text.length,
+        viewTokens: estimateTextTokens(text),
+        sourceEntryIds: [],
+      },
+    };
   }
 
   const { anchors, slot2EntryId, pinnedBaseIds } = selectSafeAnchorsFromMetrics(

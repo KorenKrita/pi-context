@@ -36,7 +36,7 @@
 | `acm_path` | `acm.path(opts?)` | `view: "dialogue"` 仅返回对话和已配置的通信记录（`nodes`），不展开旧交接。沿 `root -> activeLeaf`（或 `from: "L<n>"`）遍历因果路径（1-based `offset`）；`view: "nodes"` 返回 `nodes`（含 `effects`/`@pN`/graft 块），`view: "turns"` 返回 `turns` |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 分页读取任意分支节点原文，默认仅列图片信息，`images: true` 附全部图片，`images: [2]` 附第 2 张（1-based 行 `offset/limit/lineNumbers`，0-based `charOffset/maxChars`，截断时返回 `next`） |
 | `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支执行子串/正则搜索（默认字面量、不区分大小写；支持 `regex/literal`、`ignoreCase/caseSensitive`），返回 `{ pattern, count, truncated, matches }` |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 单元格中段屏障控件（`kind: "barrier"`，在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`headline` 为离去分支必填短标题（供 `acm.tree()` 与 `<acm_view>` 展示）；`payload` 支持字符串或有序 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 顶层绑定（`preserveVm: false`，`@pN` 页保持可读），传 `{ preserveVm: true }` 可保活；屏障后代码继续在同一格运行，其输出/错误会作为 `acm:post_barrier` 自定义消息追加到新分支（屏障后报错不回滚 graft） |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, collapseSystem? }?)` | 单元格中段屏障控件（`kind: "barrier"`，在当前 tool batch 成功落盘的 `turn_end` 原子提交）；`to` 支持 `"root"`、`"before_current_turn"` 或安全 `"L<n>"`；`headline` 为离去分支必填短标题（供 `acm.tree()` 与 `<acm_view>` 展示）；`payload` 支持字符串或有序 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]`（支持 `"current_user"` 与区间终点 `"leaf"`）；默认清空既有 VM 顶层绑定（`preserveVm: false`，`@pN` 页保持可读），传 `{ preserveVm: true }` 可保活；屏障后代码继续在同一格运行，其输出/错误会作为 `acm:post_barrier` 自定义消息追加到新分支（屏障后报错不回滚 graft） |
 
 ## 核心不变量
 
@@ -49,6 +49,7 @@
 ## 与 `pi-codemode` 的薄适配契约
 
 - `pi-context` 不直接依赖 `pi-codemode` 运行时，仅在 `src/guidance.ts` 导出参考声明 `ACM_CODEMODE_TOOL_ADAPTERS`（含 `namespace: "acm"`、`positionalArgs` 与 `acm_graft` 的 `kind: "barrier"`、`stateDoc`、`helpDescription`）。**运行时注意**：`pi-codemode` 实际从宿主 Pi 的 `settings.json`（及其同步源模板）的 `codemode.toolAdapters` 读取配置；仅修改 `src/guidance.ts` 不会自动生效，改动适配器声明、`stateDoc` 或 `helpDescription` 时必须同步宿主配置。
+- 大切枝可传 `{ collapseSystem: true }`，在新分枝开头一次性合并历次系统段和工具变更，重新建立前缀缓存。后续更新仍逐次追加；默认不合并，原始记录不变。
 - `branch_summary.details` 写入 `preserveVm`（默认 `false`，显式传 `{ preserveVm: true }` 时为 `true`）、`structuredPageHandoff: true` 与显式 `handedOffPageIds` 数组（无页时为 `[]`）：`pi-codemode` 据此在分支切换时按需清空或保活 QuickJS VM，并续接离开分支与屏障后创建的 `@pN` 页。
 
 ## 本地验证与文档约定
