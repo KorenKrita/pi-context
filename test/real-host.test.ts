@@ -270,6 +270,45 @@ describe("pi-context real Pi host integration regressions", () => {
     }
   });
 
+  test("graft rejects a sibling revision in single, selected and ranged quotes", async () => {
+    const queue: ScriptedReply[] = [];
+    const host = await createRealPiHost({ queue });
+    const say = async () => {
+      queue.push({ text: "Done" });
+      await host.session.prompt("Continue");
+    };
+    try {
+      await say();
+      const id = host.sm.appendMessage({ role: "user", content: "Initial", timestamp: Date.now() });
+      const ref = `L${host.sm.getEntries().length + 1}`;
+      const first = host.sm.appendContextEdit(id, { content: "VersionA" });
+      await say();
+      const source = host.sm.getLeafId()!;
+      const end = `L${host.sm.getEntries().length + 1}`;
+      await host.session.navigateTree(first, { summarize: false });
+      host.sm.appendContextEdit(id, { content: "VersionB" });
+      await say();
+      const results = [];
+      for (const pick of [{ ref }, { refs: [ref], view: "dialogue" }, { range: [ref, end] }, { range: [ref, ref], view: "dialogue" }]) {
+        await host.session.navigateTree(source, { summarize: false });
+        queue.push({ tool: "acm_graft", args: { to: "root", headline: "carry", payload: [pick] } });
+        await say();
+        const sent = JSON.stringify(host.llm.requests.at(-1)?.messages);
+        results.push([sent.includes("differs at the target"), sent.includes("VersionB")]);
+      }
+      expect(results).toEqual(Array(4).fill([true, false]));
+      await host.session.navigateTree(source, { summarize: false });
+      queue.push({ tool: "acm_graft", args: { to: end, headline: "same version", payload: [
+        { refs: [ref], view: "dialogue" }, { range: [ref, end] },
+      ] } });
+      await say();
+      const sent = JSON.stringify(host.llm.requests.at(-1)?.messages);
+      expect(sent).toContain(`[historical dialogue · ${ref} · user]\\nVersionA\\n\\n`);
+      expect(sent).toContain(`[historical verbatim · ${ref} · user]\\nVersionA\\n\\n`);
+      expect(sent).not.toContain("VersionB");
+    } finally { await host.dispose(); }
+  });
+
   test("archived image selection follows the version shown by acm_read, not the latest sibling edit", async () => {
     const queue: ScriptedReply[] = [];
     const host = await createRealPiHost({ queue, imageInput: true });

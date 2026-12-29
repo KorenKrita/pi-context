@@ -15,6 +15,7 @@ import {
   selectedContent,
   extractNodeContentBlocks,
   resolveEntryIndex,
+  extendUnbranchedTail,
   extractNodeImages,
   invalidImageSelection,
   imageHash,
@@ -643,6 +644,12 @@ export function prepareGraft(
   const targetIndex = createBranchIndexView(index, targetPath);
   const blocks: GraftBlock[] = [];
   let mismatchedRef: string | undefined;
+  const checkVersion = (entry: SessionEntry, source: SessionIndex, destination: SessionIndex) => {
+    if (destination.hiddenIds.has(entry.id) || source.replacements.get(entry.id) === destination.replacements.get(entry.id)) return;
+    if (!isDeepStrictEqual(extractNodeContentBlocks(entry, source.replacements), extractNodeContentBlocks(entry, destination.replacements))) {
+      mismatchedRef ??= formatLine(index.lineById.get(entry.id)!);
+    }
+  };
   if (typeof rawPayload === "string") {
     blocks.push({ kind: "synthesis", text: cleanText(rawPayload) });
   } else {
@@ -667,10 +674,7 @@ export function prepareGraft(
         if (source.hiddenIds.has(entry.id)) {
           return failWithTarget({ ok: false, code: "REF_NOT_FOUND", message: `Node ${formatLine(durable.line)} not found or redacted.` });
         }
-        if (!targetIndex.hiddenIds.has(entry.id) && source.replacements.get(entry.id) !== targetIndex.replacements.get(entry.id) &&
-            !isDeepStrictEqual(extractNodeContentBlocks(entry, source.replacements), extractNodeContentBlocks(entry, targetIndex.replacements))) {
-          mismatchedRef ??= formatLine(durable.line);
-        }
+        checkVersion(entry, source, targetIndex);
         const images = Array.isArray(rec.images) && !rec.images.length ? false : rec.images as boolean | number[] | undefined;
         const block: GraftBlock = { kind: "verbatim", ref: durable, ...(images !== undefined ? { images } : {}) };
         if (Array.isArray(images)) {
@@ -690,9 +694,11 @@ export function prepareGraft(
           const resolved = resolveRefEntryId(coord, i, "ref");
           if (!resolved.ok) return failWithTarget(resolved);
           const entry = index.byId.get(resolved.entryId)!;
-          if (!dialogueText(entry, selection)) {
+          const visible = resolveEntryIndex(index, entry, activeIds);
+          if (!dialogueText(entry, visible) || !dialogueText(entry, selection)) {
             return failWithTarget({ ok: false, code: "REF_NOT_CONTENT", message: `Payload block #${i}: ${coord} is not visible dialogue. Use { ref } for tool evidence.` });
           }
+          checkVersion(entry, visible, selection);
           refs.push(makeDurableRef(index, entry.id)!);
         }
         blocks.push({ kind: "verbatim_range", sparse: true, view: "dialogue", refs,
@@ -744,7 +750,8 @@ export function prepareGraft(
           };
         }
 
-        const endIndex = createBranchIndexView(index, endPath);
+        // Edits can follow the last quoted message. Resolve the range as one causal path.
+        const endIndex = activeIds.has(endEntry.id) ? index : createBranchIndexView(index, extendUnbranchedTail(index, endPath));
         const source = rec.view === "dialogue" && endPath.some((e) => e.type === "context_edit")
           ? makeDurableRef(index, endRes.entryId)! : undefined;
         const selection = dialogueSourceView(targetIndex, source);
@@ -776,6 +783,7 @@ export function prepareGraft(
             message: `Payload block #${i} range expands to ${slice.length} nodes (max ${MAX_RANGE_NODES}). Narrow the range or summarize earlier nodes into a { text, refs } block.`,
           };
         }
+        for (const entry of slice) checkVersion(entry, endIndex, selection);
         const refs = slice.map((e) => makeDurableRef(index, e.id)!);
         blocks.push({
           kind: "verbatim_range",
