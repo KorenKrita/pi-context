@@ -64,7 +64,7 @@ pi -e ./pi-context/src/index.ts
     "method": "graft",
     "kind": "barrier",
     "positionalArgs": ["to", "headline", "payload"],
-    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?): mid-cell barrier control — prefer \"before_current_turn\" or a safe \"L<n>\" anchor from <acm_view> (keeps prefix KV cache); `headline` labels the departed branch (required); pass { forceRoot: true } only to confirm an intentional \"root\" reset on the same thread; clears prior VM bindings by default unless { preserveVm: true }; see help(\"acm.graft\")"
+    "stateDoc": "- await acm.graft(to, headline, payload, { preserveVm? }?): mid-cell barrier control — prefer \"before_current_turn\" or a safe \"L<n>\" anchor from <acm_view> (keeps prefix KV cache); `headline` labels the departed branch (required); clears prior VM bindings by default unless { preserveVm: true }; see help(\"acm.graft\")"
   }
 ]
 ```
@@ -75,11 +75,11 @@ pi -e ./pi-context/src/index.ts
 
 | Pi 工具 | `codemode` 调用 | 用途 |
 | :--- | :--- | :--- |
-| `acm_tree` | `acm.tree()` | 列出全树所有分支、叶节点 `L<n>`、分叉点 `forkFrom`、离去分支 `headline`、后台索引的 `status`/`hasOpenAsk`、有效条目/轮数及最近穿越来源 `lastGraftOrigin`。`tokens` 与 `<acm_view>` 同口径，优先用各枝的模型用量，缺失时估算。仅当前枝使用实时系统提示词。 |
+| `acm_tree` | `acm.tree()` | 列出全树所有分支、叶节点 `L<n>`、分叉点 `forkFrom`、离去分支 `headline`、有效条目/轮数及最近穿越来源 `lastGraftOrigin`。`tokens` 与 `<acm_view>` 同口径，优先用各枝的模型用量，缺失时估算。仅当前枝使用实时系统提示词。 |
 | `acm_path` | `acm.path(opts?)` | `view: "dialogue"` 仅返回对话和已配置的通信记录（`nodes`），不展开旧交接。沿因果 `parentId` 链查看路径（1-based `offset`，负数从尾部倒数如 `-20`；默认 `view: "nodes"` 返回 `nodes`，`view: "turns"` 返回 `turns`，附带 `effects`、`@pN` 与 `nextOffset`）。`turns` 的 `totalTokens` 按 `<acm_view>` 计算到所查节点为止的上下文总量，不随分页变化。单项 `tokens` 保留原始估算，合计可能与总量不同。 |
 | `acm_read` | `acm.read(ref, opts?)` | 按 `L<n>` 原文读取任意分支节点（含 `toolCall` 代码/参数；`imageInfo` 列出图片序号、类型与字节数，`imageCount` 是实际附图数。默认不附图；`images: true` 附全部，`images: [1,3]` 按原顺序附第 1、3 张），默认返回全文（上限 512k 字符，`maxChars: 0` 不限），读 `toolResult` 时附 `callRef`，读非内容元数据节点返回 `nonContent: true` 与相邻内容预览 `adjacent`；按需支持 1-based 行分页与 0-based `charOffset`/`maxChars`。 |
 | `acm_search` | `acm.search(pattern, opts?)` | 跨活跃与归档分支检索对话正文与 `toolCall` 代码/参数（默认字面量、不区分大小写；支持 `scope`、`regex`/`literal`、`ignoreCase`/`caseSensitive`、`role`），返回 `{ pattern, scope, count, truncated, matches }`。 |
-| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` | 格中屏障穿越，默认优先 `"before_current_turn"` 或 `<acm_view>` 列出的安全 `"L<n>"` 锚点（保前缀 KV Cache），仅切换无关话题时用 `"root"`（同主线强切需 `{ forceRoot: true }`）；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]`；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
+| `acm_graft` | `await acm.graft(to, headline, payload, { preserveVm? }?)` | 格中屏障穿越，默认优先 `"before_current_turn"` 或 `<acm_view>` 列出的安全 `"L<n>"` 锚点（保前缀 KV Cache），仅切换无关话题时用 `"root"`；`headline` 为离去分支必填短标题；载荷支持纯文本或有序块 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end] }, { text, refs? }]`；默认清空既有 VM 绑定（`preserveVm: false`），屏障后代码可继续在同一格执行。 |
 
 ### 典型用法
 
@@ -147,18 +147,16 @@ await acm.graft(
 - `acm.tree()` — 全树支路、`L<n>` 末梢与分叉点、`tokens`（估算）、`lastGraftOrigin`
 - `acm.path({ from?, view?: "nodes" | "turns" | "dialogue", offset? })` — 祖先链路（`offset` 从 1 起，负数从尾部倒数）。取节点用 `(await acm.path()).nodes`，取轮次用 `(await acm.path({view:"turns"})).turns`。
 - `acm.search(pattern, opts?)` / `acm.read("L<n>", opts?)` — 跨现役与归档支路检索正文与 `toolCall` 代码/参数；原文读取（含 `toolCall` 代码/参数，默认不附图，指定 `images: true` 或 `images: [1,3]` 附图，`toolResult` 附 `callRef`，元数据节点返 `nonContent`/`adjacent`；1-based 行 `offset`、0-based `charOffset`）
-- `await acm.graft(to, headline, payload, { preserveVm?, forceRoot? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end | "leaf"] }, { text, refs? }]`
+- `await acm.graft(to, headline, payload, { preserveVm? }?)` — 格中屏障（`headline` 标注离去支路）：字符串或 `[{ ref, images? }, { refs, view: "dialogue" }, { range: [start, end | "leaf"] }, { text, refs? }]`
 ````
 
 ---
 
-## 归档地形提醒与带外遥测
+## 带外遥测
 
 `<acm_view>` 在有图片时显示张数和 Base64 体积（十进制 MB）。`keeps` 显示锚点原有前缀保留的工具结果 token 估算和图片量，不含新交接内容。工具结果中的图片也计入图片量。数字来自会话投影，不代表上游处理后的请求大小或剩余额度。
 
-- **L1 归档分支提醒（Archive Hints）**：在会话存在归档分支且宿主注册了分类器模型时，`pi-context` 会在 `<acm_view>` 中按需提示与当前诉求相关的归档分支坐标（默认启用，可通过 `createAcmExtension({ archiveHints })` 调整 `enabled`、`provider`、`model`、`threshold`、`timeoutMs`、`maxHints`、`maxCandidates`）。分类器读取批注与引用正文，跳过识别出的引用协议元数据。预算允许时，分支卡片会补充与当前问题匹配的可见对话片段；仍由原分类器决定是否提示坐标。
 - **可选的沟通提醒**：将 `PI_ACM_REPLY_REMINDER` 设为一句写给模型的提示（例如「向用户解释结论时，先交代新术语的含义」）。默认关闭。每条用户消息、切枝摘要或压缩摘要后，ACM 在第 6 批工具结果末尾附上提示，此后每隔 12 批重复一次。并行调用算一批。提示只出现在发给模型的请求中，不写入会话文件，不改变 `<acm_view>` 的触发时机。启用、修改或移除提示会改变历史请求前缀，可能需要重新缓存。关闭视口功能也会关闭此提示。
-- **可选的前文召回**：设置 `PI_ACM_CONTEXTUAL_RECALL=1` 后，ACM 先保留当前问题的最多 16 个检索词，再从上一条可见的真人提问中取最多 24 个词补充，去重后总共最多 28 个。没有可用前文时只取当前问题的词。只在旧分支之间共享的前文也能参与匹配，同一个节点只搜索一次。材料过长时优先保留匹配的对话，缩减路径和错误日志。即使只有一条旧分支或材料已精简，分类器也能选「都不需要」。对普通事实查询，首选概率低于 0.70 时不提示，达到 0.98 且需求分数达到 0.90 时直接提示；其余候选再核对一次，主题匹配和确需旧信息的分数均须达到 0.70。两次判断共用原超时。明确弃选时不提示。选中旧分支后，续办或避坑请求不做事实复核；只查事实仍须按上面的规则判断。事实提醒可附上摘录或末轮对话的坐标（如 `dialogue L87, L88`），便于回读。只标位置，不附加正文；续办和避坑不加对话坐标。关闭开关后恢复默认的单次判断。 开启前文召回后，ACM 先在本地检查是否有回看线索。中文消息出现追问、续办、改约或重试等线索时才等待归档分类；英文跳过常见寒暄。启发式判断可能漏掉隐含的回指。跳过时也不跑归档对照，仍可用 `acm.search` 和 `acm.read` 主动查找。
 - **带外 JSONL 遥测与离线统计**：持久化会话默认将遥测事件写入 `~/.pi/agent/acm/telemetry/events-YYYY-MM.jsonl`（可通过 `PI_ACM_TELEMETRY=0|1`、`PI_ACM_TELEMETRY_DIR` 或 `createAcmExtension({ metrics })` 控制）。注意原始月文件可能包含脱敏限长后的 `<acm_view>` 视口预览（`viewText`）及错误片段，请勿直接对外分享；离线统计脚本输出的文本与 `--json` 报告严格不含对话正文，用于查看切枝效果、归档回捞率与 token 变化：
 
 ```bash

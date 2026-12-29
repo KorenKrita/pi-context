@@ -278,44 +278,6 @@ export interface AcmTelemetrySummary {
     postGraftAdjustedSignedErrorRatioAvg: number | null;
     postGraftUnadjustedPostBarrierCount: number;
   };
-  archiveHints: {
-    evalTotal: number;
-    belowReasons: Array<[string, number]>;
-    byOutcome: Array<[string, number]>;
-    candidatesPresentCount: number;
-    hitCount: number;
-    hitRateWhenCandidates: number | null;
-    hitWithCandidatesCount: number;
-    elapsedMs: NumericSummary | null;
-    classifierAuthMissingCount: number;
-    candidateWaitCount: number;
-    candidateWaitByOutcome: Array<[string, number]>;
-    candidateWaitElapsedMs: NumericSummary | null;
-    gateScore: NumericSummary | null;
-    deliveryTotal: number;
-    deliveryByStatus: Array<[string, number]>;
-    shadowTotal: number;
-    shadowByOutcome: Array<[string, number]>;
-    shadowWouldHitCount: number;
-    shadowDisagreementWithLiveCount: number;
-    shadowElapsedMs: NumericSummary | null;
-  };
-  graftPreflight: {
-    total: number;
-    byOutcome: Array<[string, number]>;
-    elapsedMs: NumericSummary | null;
-    forceRootCount: number;
-    sameThreadRequestedCount: number;
-    sameThreadScoredCount: number;
-    classifierAuthMissingCount: number;
-    classifierResultElapsedMs: NumericSummary | null;
-  };
-  ambientJev: {
-    total: number;
-    byTrigger: Array<[string, number]>;
-    byOutcome: Array<[string, number]>;
-    elapsedMs: NumericSummary | null;
-  };
   safetyAndLifecycle: {
     hostCompactionTotal: number;
     hostCompactionByPhaseReason: Array<[string, number]>;
@@ -1039,36 +1001,7 @@ export function summarizeAcmTelemetry(
     (r) => r.postBarrierCount > 0 && r.postBarrierTokens === null,
   ).length;
 
-  // [5] Archive hints
-  const hintEvals = events.filter(
-    (e): e is Extract<AcmMetricRecord, { event: "archive_hints_eval" }> => e.event === "archive_hints_eval",
-  );
-  const hintDeliveries = events.filter(
-    (e): e is Extract<AcmMetricRecord, { event: "archive_hints_delivery" }> =>
-      e.event === "archive_hints_delivery",
-  );
-  const hintShadows = events.filter(
-    (e): e is Extract<AcmMetricRecord, { event: "archive_hints_shadow_eval" }> =>
-      e.event === "archive_hints_shadow_eval",
-  );
-  const shadowWouldHits = hintShadows.filter((e) => e.outcome === "would_hit");
-  const shadowDisagreements = shadowWouldHits.filter((e) => e.liveOutcome !== "hit");
-  const evalsWithCandidates = hintEvals.filter((e) => finiteNumber(e.validCandidates) && e.validCandidates > 0);
-  const candidateWaits = evalsWithCandidates.filter((e) =>
-    e.classifierAuthMissing !== true &&
-    ["hit", "below_threshold", "timeout", "error", "bad_response", "stale_dropped"].includes(e.outcome),
-  );
-  const hitsWithCandidates = evalsWithCandidates.filter((e) => e.outcome === "hit").length;
-  const preflights = events.filter((e) => e.event === "graft_preflight");
-  // The generic error outcome may be a local budget failure, not a classifier result.
-  const preflightClassifierResults = preflights.filter((e) =>
-    e.classifierAuthMissing !== true &&
-    ["allowed", "blocked_dropped_open", "blocked_prefer_anchor", "timeout", "bad_response"].includes(e.outcome),
-  );
-  const ambientEvals = events.filter((e) => e.event === "ambient_jev_eval");
-  const evalHits = hintEvals.filter((e) => e.outcome === "hit").length;
-
-  // [6] Safety & lifecycle
+  // [5] Safety & lifecycle
   const compactions = events.filter(
     (e): e is Extract<AcmMetricRecord, { event: "host_compaction" }> => e.event === "host_compaction",
   );
@@ -1246,46 +1179,6 @@ export function summarizeAcmTelemetry(
           ? postGraftAdjustedRatios.reduce((a, b) => a + b, 0) / postGraftAdjustedRatios.length
           : null,
       postGraftUnadjustedPostBarrierCount,
-    },
-    archiveHints: {
-      evalTotal: hintEvals.length,
-      belowReasons: topCounts(hintEvals.filter(e => e.outcome === "below_threshold").map(e => e.belowReason ?? "unknown"), Infinity),
-      byOutcome: topCounts(hintEvals.map((e) => e.outcome), Infinity),
-      candidatesPresentCount: evalsWithCandidates.length,
-      hitCount: evalHits,
-      hitRateWhenCandidates: evalsWithCandidates.length > 0 ? hitsWithCandidates / evalsWithCandidates.length : null,
-      hitWithCandidatesCount: hitsWithCandidates,
-      elapsedMs: summarizeNumbers(hintEvals.map((e) => nonnegativeNumber(e.elapsedMs))),
-      classifierAuthMissingCount: hintEvals.filter((e) => e.classifierAuthMissing === true).length,
-      candidateWaitCount: candidateWaits.length,
-      candidateWaitByOutcome: topCounts(candidateWaits.map((e) => e.outcome), Infinity),
-      candidateWaitElapsedMs: summarizeNumbers(candidateWaits.map((e) => nonnegativeNumber(e.elapsedMs))),
-      gateScore: summarizeNumbers(
-        hintEvals.map((e) => e.gateScore).filter((n): n is number => typeof n === "number"),
-      ),
-      deliveryTotal: hintDeliveries.length,
-      deliveryByStatus: topCounts(hintDeliveries.map((d) => d.status)),
-      shadowTotal: hintShadows.length,
-      shadowByOutcome: topCounts(hintShadows.map((e) => e.outcome), Infinity),
-      shadowWouldHitCount: shadowWouldHits.length,
-      shadowDisagreementWithLiveCount: shadowDisagreements.length,
-      shadowElapsedMs: summarizeNumbers(hintShadows.map((e) => nonnegativeNumber(e.elapsedMs))),
-    },
-    graftPreflight: {
-      total: preflights.length,
-      byOutcome: topCounts(preflights.map((e) => e.outcome), Infinity),
-      elapsedMs: summarizeNumbers(preflights.map((e) => nonnegativeNumber(e.elapsedMs))),
-      forceRootCount: preflights.filter((e) => e.forceRoot === true).length,
-      sameThreadRequestedCount: preflights.filter((e) => e.checkedSameThread === true).length,
-      sameThreadScoredCount: preflights.filter((e) => e.checkedSameThread === true && finiteNumber(e.continuesAnchorProb)).length,
-      classifierAuthMissingCount: preflights.filter((e) => e.classifierAuthMissing === true).length,
-      classifierResultElapsedMs: summarizeNumbers(preflightClassifierResults.map((e) => nonnegativeNumber(e.elapsedMs))),
-    },
-    ambientJev: {
-      total: ambientEvals.length,
-      byTrigger: topCounts(ambientEvals.map((e) => e.trigger), Infinity),
-      byOutcome: topCounts(ambientEvals.map((e) => e.outcome), Infinity),
-      elapsedMs: summarizeNumbers(ambientEvals.map((e) => nonnegativeNumber(e.elapsedMs))),
     },
     safetyAndLifecycle: {
       hostCompactionTotal: compactions.length,
@@ -1553,46 +1446,10 @@ export function formatAcmTelemetryReport(s: AcmTelemetrySummary): string {
     }
   }
 
-  // [5] Archive Hints
-  const ah = s.archiveHints;
-  out.push(`\n[5] Archive Hints: ${ah.evalTotal} evals | ${ah.deliveryTotal} deliveries`);
-  if (ah.evalTotal > 0) {
-    out.push(`    Eval outcomes: ${fmtPairs(ah.byOutcome)} | classifier auth missing=${ah.classifierAuthMissingCount}`);
-    if (ah.belowReasons.length) out.push(`    Below threshold: ${fmtPairs(ah.belowReasons)}`);
-    const parts: string[] = [];
-    if (ah.hitRateWhenCandidates !== null) {
-      parts.push(`hitRate(with candidates)=${ah.hitWithCandidatesCount}/${ah.candidatesPresentCount} (${fmtPct(ah.hitRateWhenCandidates)})`);
-    }
-    parts.push(fmtTimingSummary("eval elapsed (includes skips)", ah.elapsedMs));
-    out.push(`    Candidate classifier waits: ${ah.candidateWaitCount}/${ah.evalTotal} (${fmtPairs(ah.candidateWaitByOutcome)}) | ${fmtTimingSummary("waited eval elapsed", ah.candidateWaitElapsedMs)}`);
-    if (ah.gateScore) {
-      parts.push(`gateScore p50=${ah.gateScore.p50.toFixed(2)}, p95=${ah.gateScore.p95.toFixed(2)}`);
-    }
-    if (parts.length > 0) out.push(`    Eval metrics: ${parts.join(" | ")}`);
-  }
-  if (ah.deliveryTotal > 0) {
-    out.push(`    Delivery status: ${fmtPairs(ah.deliveryByStatus)}`);
-  }
-  if (ah.shadowTotal > 0) {
-    out.push(`    Shadow evals (${ah.shadowTotal}): ${fmtPairs(ah.shadowByOutcome)} | would_hit=${ah.shadowWouldHitCount}, live_missed_disagreements=${ah.shadowDisagreementWithLiveCount} | ${fmtTimingSummary("shadow elapsed", ah.shadowElapsedMs)}`);
-  }
-
-  // [6] Jev preflight and background
-  const pf = s.graftPreflight;
-  const aj = s.ambientJev;
-  out.push(`\n[6] Jev: ${pf.total} graft preflights | ${aj.total} background evals`);
-  if (pf.total > 0) {
-    out.push(`    Preflight outcomes: ${fmtPairs(pf.byOutcome)} | forceRoot=${pf.forceRootCount}/${pf.total} | same-thread requested=${pf.sameThreadRequestedCount}/${pf.total}, scored=${pf.sameThreadScoredCount}/${pf.total} | classifier auth missing=${pf.classifierAuthMissingCount}`);
-    out.push(`    ${fmtTimingSummary("all preflight elapsed", pf.elapsedMs)} | ${fmtTimingSummary("preflight with known classifier outcome", pf.classifierResultElapsedMs)}`);
-  }
-  if (aj.total > 0) {
-    out.push(`    Ambient Jev (background): ${fmtPairs(aj.byTrigger)} | outcomes: ${fmtPairs(aj.byOutcome)} | ${fmtTimingSummary("background elapsed", aj.elapsedMs)}`);
-  }
-
-  // [7] Safety & Lifecycle
+  // [5] Safety & Lifecycle
   const sl = s.safetyAndLifecycle;
   out.push(
-    `\n[7] Safety & Lifecycle: hostCompactions=${sl.hostCompactionTotal} | projectionAnomalies=${sl.projectionAnomalyTotal} (missingRefs=${sl.projectionMissingRefsTotal})`,
+    `\n[5] Safety & Lifecycle: hostCompactions=${sl.hostCompactionTotal} | projectionAnomalies=${sl.projectionAnomalyTotal} (missingRefs=${sl.projectionMissingRefsTotal})`,
   );
   if (sl.hostCompactionByPhaseReason.length > 0) {
     out.push(`    Host compactions: ${fmtPairs(sl.hostCompactionByPhaseReason)}`);

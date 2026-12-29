@@ -5,12 +5,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   buildSessionIndex,
   cleanText,
-  collectCarriedUserIdsInBlocks,
   collectEffectiveViewSnapshots,
-  matchingUserIds,
-  visibleUserText,
-  visitVisibleUsers,
-  collectCarriedUserIdsInGraft,
   createBranchIndexView,
   dialogueSourceView,
   dialogueText,
@@ -351,7 +346,6 @@ export function resolveCarriedUserRef(index: SessionIndex, graftEntry: SessionEn
 }
 
 /** Collects all distinct non-hidden verbatim user entry IDs carried by a graft (recursing into nested grafts). */
-export { collectCarriedUserIdsInGraft };
 
 export function findLatestVisibleUserEntry(
   index: SessionIndex,
@@ -393,38 +387,6 @@ function findLatestVisibleContentEntryBefore(
     if (isEligibleRangeEntry(entry, index)) return entry;
   }
   return null;
-}
-
-/**
- * Collects all non-hidden user entries currently visible on `activeBranch` (either directly or
- * carried verbatim through a `branch_summary` on `activeBranch`) that will be absent from
- * `ancestry(targetId)` and NOT carried verbatim by `blocks`.
- * Returned in ascending chronological line order.
- */
-export function collectDroppedUserEntries(
-  index: SessionIndex,
-  activeBranch: readonly SessionEntry[],
-  targetId: string | null,
-  blocks: readonly GraftBlock[],
-): Array<{ entry: SessionEntry; entryId: string; line: number; ref: string; text: string }> {
-  const active = visibleUserText(index, sliceEffectiveBranch(activeBranch));
-  const targetRawPath = targetId ? getPathToEntry(index.byId, targetId) : [];
-  const targetIndex = createBranchIndexView(index, targetRawPath);
-  const retained = new Set<string>();
-  const retain = matchingUserIds(active, retained);
-  visitVisibleUsers(targetIndex, sliceEffectiveBranch(targetRawPath), retain);
-  collectCarriedUserIdsInBlocks(targetIndex, blocks, retain);
-
-  const dropped = [];
-  for (const [entryId, text] of active) {
-    if (retained.has(entryId)) continue;
-    const entry = index.byId.get(entryId);
-    const line = index.lineById.get(entryId);
-    if (entry && line !== undefined) dropped.push({ entry, entryId, line, ref: formatLine(line), text });
-  }
-
-  dropped.sort((a, b) => a.line - b.line);
-  return dropped;
 }
 
 function formatNearestContentHint(index: SessionIndex, entryId: string, forRange = false): string {

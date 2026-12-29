@@ -23,7 +23,6 @@ import {
   isContentBearingEntry,
   isSafeGraftTarget,
   isSyntheticUserPrompt,
-  parseLineRef,
   previewText,
   sliceText,
   resolveBeforeCurrentTurnTarget,
@@ -207,35 +206,8 @@ export function computeBranchCalibration(
   return { liveScale, overheadTokens, hasUsage: firstSegUsage !== null };
 }
 
-export interface ArchiveHint {
-  tip: string;
-  factualRecall?: boolean;
-  refs?: string[];
-  forkTip?: string;
-  label: string;
-  score: number;
-}
-
-export interface TurnTagSummary {
-  pivotsFromPrev?: boolean;
-  outcome?: "completed" | "partial_ongoing" | "dead_end" | "chat_or_ack";
-  defersFutureTopic?: boolean;
-  leavesUnaddressedAsk?: boolean;
-  setsStandingConstraint?: boolean;
-}
-
-export interface OpenLedgerItem {
-  entryId: string;
-  ref: string;
-  line: number;
-  kind: "deferred" | "unaddressed" | "constraint";
-  preview: string;
-}
-
 export interface ViewportAmbientContext {
   projectedMessages?: readonly unknown[];
-  turnTags?: ReadonlyMap<string, TurnTagSummary>;
-  openItems?: readonly OpenLedgerItem[];
   priorSlot2EntryId?: string | null;
   currentPromptUserId?: string | null;
   isBranchedSession?: boolean;
@@ -261,7 +233,6 @@ export interface SafeAnchorRecommendation {
   prefixCached: boolean;
   reason: string;
   preview: string;
-  dropsOpenRefs: string[];
   score: number;
 }
 
@@ -1354,28 +1325,6 @@ export function measureBranch(
   };
 }
 
-export const FACTUAL_RECALL_REMINDER = "For factual recall, match the exact source, field and scope. Without direct evidence or an explicit shared rule, do not propose a value, even provisionally; state what to verify.";
-
-/**
- * Builds an ephemeral `<acm_view>` snapshot for new user-turn boundaries once prior
- * tool activity exists on the active branch. Never persisted to `.jsonl`; stays
- * denominator-free below redline and flags fog (48%) / hard redline (84%).
- */
-function formatArchiveHintsLines(archiveHints?: readonly ArchiveHint[]): string[] {
-  if (!archiveHints || archiveHints.length === 0) return [];
-  return [
-    `archived branches:`,
-    ...archiveHints.map((h) => {
-      const forkPart = h.forkTip ? ` (fork ${h.forkTip})` : "";
-      const dialogue = h.refs?.length ? ` (dialogue ${h.refs.join(", ")})` : "";
-      return `  ${h.tip}${forkPart} "${previewText(h.label, 72)}"${dialogue}`;
-    }),
-    ...(archiveHints.some(h => h.factualRecall)
-      ? [FACTUAL_RECALL_REMINDER]
-      : []),
-  ];
-}
-
 // createBranchIndexView shares the tree and coordinates. Only skip the pair of
 // projections when every source (including nested grafts) sees the same edits.
 function sameProjectionInputs(a: SessionIndex, b: SessionIndex): boolean {
@@ -1483,24 +1432,6 @@ function evaluateTargetAnchorProjection(
   };
 }
 
-function computeDroppedOpenRefsFromRetained(
-  retainedUserIds: ReadonlySet<string>,
-  openItems: readonly OpenLedgerItem[],
-  excludeEntryId?: string,
-): string[] {
-  if (openItems.length === 0) return [];
-  const dropped: string[] = [];
-  const seenRefs = new Set<string>();
-  for (const item of openItems) {
-    if (excludeEntryId && item.entryId === excludeEntryId) continue;
-    if (!retainedUserIds.has(item.entryId) && !seenRefs.has(item.ref)) {
-      seenRefs.add(item.ref);
-      dropped.push(item.ref);
-    }
-  }
-  return dropped;
-}
-
 function selectSafeAnchorsFromMetrics(
   m: BranchMetrics,
   branch: readonly SessionEntry[],
@@ -1513,8 +1444,6 @@ function selectSafeAnchorsFromMetrics(
   pinnedBaseIds: Set<string>;
 } {
   const pinnedBaseIds = new Set<string>();
-  const openItems = ambient?.openItems ?? [];
-  for (const item of openItems) pinnedBaseIds.add(item.entryId);
 
   if (m.segments.length === 0 || !Number.isFinite(contextWindow) || contextWindow <= 0) {
     return { anchors: [], slot2EntryId: null, pinnedBaseIds };
@@ -1533,13 +1462,12 @@ function selectSafeAnchorsFromMetrics(
   }
 
   const lastSeg = m.segments[m.segments.length - 1]!;
-  const currentTurnBaseId = lastSeg.isUserTurn ? lastSeg.baseEntryId : undefined;
   const effectiveActive = sliceEffectiveBranch(branch);
   const currentUserEntryId =
     ambient?.currentPromptUserId !== undefined
       ? (ambient.currentPromptUserId ?? undefined)
       : findLatestVisibleUserEntry(m.index, effectiveActive)?.entry.id;
-  const activeUsers = visibleUserText(m.index, effectiveActive, new Map(openItems.map(item => [item.entryId, item])));
+  const activeUsers = visibleUserText(m.index, effectiveActive);
   const anchors: SafeAnchorRecommendation[] = [];
   const usedEntryIds = new Set<string>();
 
@@ -1604,27 +1532,19 @@ function selectSafeAnchorsFromMetrics(
         prefixCached: proj.prefixCached,
         reason: isSummary ? "before_current_turn (keeps prior summary)" : "before_current_turn (keeps prior turns)",
         preview: segForBct?.preview ?? "",
-        dropsOpenRefs: computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId),
         score: 100,
       });
       usedEntryIds.add(bct.targetId);
     }
   }
 
-  // Slot 2: best clean semantic phase boundary (drops 0 open obligations)
-  const turnTags = ambient?.turnTags;
+  // Slot 2: rank safe prior segments by savings, size and commits
   const rank = (i: number, targetTokens: number, shedTokens: number) => {
     const seg = m.segments[i]!;
-    const segTag = turnTags?.get(seg.baseEntryId);
-    const nextSeg = m.segments[i + 1];
-    const nextTag = nextSeg ? turnTags?.get(nextSeg.baseEntryId) : undefined;
-
     let score = Math.min(4, Math.floor(shedTokens / 50_000));
-    if (nextTag?.pivotsFromPrev) score += 3;
-    if (segTag?.outcome === "completed" || seg.commits > 0) score += 2;
-    if (nextTag?.outcome === "dead_end") score += 2;
+    if (seg.commits > 0) score += 2;
     if (targetTokens > contextWindow * 0.45) score -= 2;
-    return { nextTag, segTag, score };
+    return { score };
   };
   // On an unedited canonical chain each target is the exact visible prefix.
   // Cumulative tokens cannot decrease, so a later tied score cannot win the stable sort.
@@ -1651,17 +1571,12 @@ function selectSafeAnchorsFromMetrics(
     const targetTokens = proj.targetTokens;
     const shedTokens = Math.max(0, m.totalTokens - targetTokens);
     if (shedTokens < minShedTokens || targetTokens > maxTargetTokens) continue;
-    const dropsOpenRefs = computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId);
-    if (dropsOpenRefs.length > 0) continue;
 
-    const { nextTag, segTag, score } = rank(i, targetTokens, shedTokens);
+    const { score } = rank(i, targetTokens, shedTokens);
     bestScore = Math.max(bestScore, score);
 
     let reason = `keeps through L${seg.endLine}`;
-    if (nextTag?.pivotsFromPrev) reason = "before topic shift";
-    else if (nextTag?.outcome === "dead_end") reason = "before dead-end";
-    else if (segTag?.outcome === "completed") reason = "task completed";
-    else if (seg.commits > 0) reason = "after commit";
+    if (seg.commits > 0) reason = "after commit";
     else if (seg.isBoundary) reason = "prior summary milestone";
 
     const phaseBreak = computeShedBreakdown(entryId, proj.retainedUserIds, shedTokens);
@@ -1677,7 +1592,6 @@ function selectSafeAnchorsFromMetrics(
       prefixCached: proj.prefixCached,
       reason,
       preview: seg.preview,
-      dropsOpenRefs,
       score,
     });
   }
@@ -1711,7 +1625,6 @@ function selectSafeAnchorsFromMetrics(
       (a) => a.line >= seg.endLine && Math.abs(shedTokens - a.shedTokens) < 20_000,
     );
     if (redundantWithLater) continue;
-    const dropsOpenRefs = computeDroppedOpenRefsFromRetained(proj.retainedUserIds, openItems, currentTurnBaseId);
     const msBreak = computeShedBreakdown(seg.endEntryId, proj.retainedUserIds, shedTokens);
     const msTitle = seg.preview ? ` ("${sanitizeMetricText(seg.rawHeadline ?? seg.preview, 44)}")` : "";
     anchors.push({
@@ -1726,7 +1639,6 @@ function selectSafeAnchorsFromMetrics(
       prefixCached: proj.prefixCached,
       reason: `prior milestone${msTitle}`,
       preview: seg.preview,
-      dropsOpenRefs,
       score: 0,
     });
     usedEntryIds.add(seg.endEntryId);
@@ -1745,8 +1657,7 @@ function selectSafeAnchorsFromMetrics(
 }
 
 /**
- * Pure synchronous helper computing eligible safe graft anchors for a branch, shared between
- * `<acm_view>` rendering and `acm_graft` preflight evaluation.
+ * Compute the same safe anchors as the expanded viewport.
  */
 export function computeEligibleSafeAnchors(
   branch: readonly SessionEntry[],
@@ -1776,14 +1687,6 @@ export function computeEligibleSafeAnchors(
   };
 }
 
-function formatOpenItemsLines(openItems?: readonly OpenLedgerItem[]): string[] {
-  if (!openItems || openItems.length === 0) return [];
-  return [
-    `open/deferred:`,
-    ...openItems.slice(-6).map((item) => `  ${item.ref} [${item.kind}] "${previewText(item.preview, 72)}"`),
-  ];
-}
-
 function formatCrossedMilestonesClause(milestones: readonly CrossedMilestoneInfo[], includeHeadlines: boolean): string {
   if (milestones.length === 0) return "";
   const shown = milestones.slice(-2);
@@ -1809,24 +1712,23 @@ function formatSafeAnchorsLines(
     const comp = `sheds ~${fmtK(a.shedTokens)}: ${fmtK(a.shedToolTokens)} tool, ${fmtK(a.shedNonToolTokens)} non-tool`;
     const turns = a.droppedUserTurns > 0 ? ` · ${a.droppedUserTurns} prior user turns` : "";
     const msWarn = formatCrossedMilestonesClause(a.crossedMilestones, true);
-    const warn = a.dropsOpenRefs.length > 0 ? ` · drops open ${a.dropsOpenRefs.join(", ")}` : "";
     lines.push(
-      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (${comp}${turns} · ${cacheTag} · keeps ${fmtK(a.retained.tool)} tool${formatImages(a.retained, true)}${msWarn}${warn})`,
+      `  ${a.ref}  ${a.reason} -> ~${fmtK(a.targetTokens)} tok (${comp}${turns} · ${cacheTag} · keeps ${fmtK(a.retained.tool)} tool${formatImages(a.retained, true)}${msWarn})`,
     );
   }
   const rootShed = Math.max(0, totalTokens - overheadTokens);
   const rootMs = formatCrossedMilestonesClause(allMilestones, false);
   const rootNote = pastRedline
     ? `0% cached · redline bypass${rootMs}`
-    : `0% cached${rootMs} · clean-slate reset (topic pivot, or confirm { forceRoot: true } if prompted)`;
+    : `0% cached${rootMs} · clean-slate reset`;
   lines.push(`  root  resets ancestry -> ~${fmtK(overheadTokens)} tok (sheds ~${fmtK(rootShed)} · ${rootNote} · keeps 0 tool · 0 imgs)`);
   return lines;
 }
 
 export interface TurnViewportDiagnostics {
-  decision: "injected_expanded" | "injected_compact" | "injected_hints_only" | "suppressed";
-  triggerReason?: "redline" | "fog" | "tokens_bucket" | "hints_only";
-  suppressReason?: "invalid_window" | "no_content" | "no_prior_tools_no_hints";
+  decision: "injected_expanded" | "injected_compact" | "suppressed";
+  triggerReason?: "redline" | "fog" | "tokens_bucket";
+  suppressReason?: "invalid_window" | "no_content" | "no_prior_tools";
   boundaryId?: string;
   totalTokens?: number;
   totalSource?: "actual" | "projected" | "estimated";
@@ -1843,34 +1745,24 @@ export interface TurnViewportDiagnostics {
   crossedToolBucket?: boolean;
   priorSegmentCount?: number;
   compactedSegmentCount?: number;
-  archiveHintsAttached: number;
   selectedAnchorRefs?: string[];
   slot2EntryId?: string | null;
-  openItemCount?: number;
   viewChars?: number;
   viewTokens?: number;
   sourceEntryIds?: string[];
 }
 
 function collectViewportSourceEntryIds(
-  index: SessionIndex,
   parts: {
     segments?: readonly ScaledSegment[] | undefined;
     steps?: readonly ScaledTurnStep[] | undefined;
-    openItems?: readonly OpenLedgerItem[] | undefined;
     anchors?: readonly SafeAnchorRecommendation[] | undefined;
     milestoneIds?: readonly string[] | undefined;
-    archiveHints?: readonly ArchiveHint[] | undefined;
   },
 ): string[] {
   const ids = new Set<string>();
   const addId = (id?: string) => {
     if (typeof id === "string" && id.length > 0) ids.add(id);
-  };
-  const addRef = (ref?: string) => {
-    if (typeof ref !== "string") return;
-    const line = parseLineRef(ref);
-    if (line !== null) addId(index.idByLine.get(line));
   };
   for (const seg of parts.segments ?? []) {
     addId(seg.baseEntryId);
@@ -1879,14 +1771,8 @@ function collectViewportSourceEntryIds(
     for (const extra of seg.extraSourceEntryIds ?? []) addId(extra);
   }
   for (const step of parts.steps ?? []) addId(step.sourceEntryId);
-  for (const item of (parts.openItems ?? []).slice(-6)) addId(item.entryId);
   for (const a of parts.anchors ?? []) addId(a.entryId);
   for (const mid of parts.milestoneIds ?? []) addId(mid);
-  for (const h of parts.archiveHints ?? []) {
-    addRef(h.tip);
-    addRef(h.forkTip);
-    for (const r of h.refs ?? []) addRef(r);
-  }
   return [...ids];
 }
 
@@ -1896,18 +1782,15 @@ export function buildTurnViewportWithDiagnostics(
   sessionId: string,
   contextWindow: number,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
-  archiveHints?: readonly ArchiveHint[],
   systemProjection?: EffectiveSystemProjection,
   ambient?: ViewportAmbientContext,
 ): { text: string | null; diagnostics: TurnViewportDiagnostics } {
-  const hintCount = archiveHints?.length ?? 0;
   if (!Number.isFinite(contextWindow) || contextWindow <= 0 || branch.length === 0) {
     return {
       text: null,
       diagnostics: {
         decision: "suppressed",
         suppressReason: "invalid_window",
-        archiveHintsAttached: hintCount,
       },
     };
   }
@@ -1935,7 +1818,6 @@ export function buildTurnViewportWithDiagnostics(
     assistantTokensScaled: m.assistantTokensScaled,
     userTokensScaled: m.userTokensScaled,
     stepTokensThreshold: stepTokens,
-    archiveHintsAttached: hintCount,
   };
 
   if (m.lastNonCustomRole !== "user" || m.segments.length === 0) {
@@ -1953,75 +1835,46 @@ export function buildTurnViewportWithDiagnostics(
     };
   }
 
-  const hintLines = formatArchiveHintsLines(archiveHints);
   const leafRef = m.safeLeaf ?? `L${lastSeg.endLine}`;
 
   const priorSegments = m.segments.slice(0, -1);
   const hasPriorToolActivity = priorSegments.some((s) => s.toolCalls > 0 || s.toolResults > 0 || s.toolTokens > 0);
   if (priorSegments.length === 0 || !hasPriorToolActivity) {
-    if (hintLines.length === 0) {
-      return {
-        text: null,
-        diagnostics: {
-          ...baseDiag,
-          decision: "suppressed",
-          suppressReason: "no_prior_tools_no_hints",
-          priorSegmentCount: priorSegments.length,
-        },
-      };
-    }
-    const branchHead = pastRedline
-      ? `branch: ~${fmtK(m.totalTokens)} / ${fmtK(contextWindow)} tokens (HARD REDLINE — window ceiling reached)`
-      : `branch: ~${fmtK(m.totalTokens)} tokens`;
-    const footer = pastRedline
-      ? `HARD REDLINE: cross via acm.graft before any further tool calls or work — do not defer into host compaction.`
-      : null;
-    const text = [
-      `<acm_view>`,
-      `${branchHead} (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
-      ...hintLines,
-      ...(footer ? [footer] : []),
-      `</acm_view>`,
-    ].join("\n");
     return {
-      text,
+      text: null,
       diagnostics: {
         ...baseDiag,
-        decision: "injected_hints_only",
-        triggerReason: "hints_only",
+        decision: "suppressed",
+        suppressReason: "no_prior_tools",
         priorSegmentCount: priorSegments.length,
-        viewChars: text.length,
-        viewTokens: estimateTextTokens(text),
-        sourceEntryIds: collectViewportSourceEntryIds(m.index, { archiveHints }),
       },
     };
   }
 
-  const priorToolTotal = priorSegments.reduce((sum, s) => sum + s.scaledTool, 0);
-  const lastPriorTool = priorSegments[priorSegments.length - 1]!.scaledTool;
-  const prevPriorToolTotal = Math.max(0, priorToolTotal - lastPriorTool);
-  const crossedToolBucket =
-    stepTokens <= 0 || Math.floor(priorToolTotal / stepTokens) > Math.floor(prevPriorToolTotal / stepTokens);
+const priorToolTotal = priorSegments.reduce((sum, s) => sum + s.scaledTool, 0);
+const lastPriorTool = priorSegments[priorSegments.length - 1]!.scaledTool;
+const prevPriorToolTotal = Math.max(0, priorToolTotal - lastPriorTool);
+const crossedToolBucket =
+  stepTokens <= 0 || Math.floor(priorToolTotal / stepTokens) > Math.floor(prevPriorToolTotal / stepTokens);
 
-  if (!pastRedline && !pastFog && !crossedToolBucket) {
-    const text = [
-      `<acm_view>`,
-      `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
-      ...hintLines,
-      `</acm_view>`,
-    ].join("\n");
-    return {
-      text,
-      diagnostics: {
-        ...baseDiag,
-        decision: "injected_compact",
-        crossedToolBucket: false,
-        priorSegmentCount: priorSegments.length,
-        viewChars: text.length,
-        viewTokens: estimateTextTokens(text),
-        sourceEntryIds: collectViewportSourceEntryIds(m.index, { archiveHints }),
-      },
-    };
+if (!pastRedline && !pastFog && !crossedToolBucket) {
+  const text = [
+    `<acm_view>`,
+    `branch: ~${fmtK(m.totalTokens)} tokens (tool ${fmtK(m.toolTokensScaled)} · asst ${fmtK(m.assistantTokensScaled)} · user ${fmtK(m.userTokensScaled)})${activeImages(m.footprint, ambient)} · leaf ${leafRef}`,
+    `</acm_view>`,
+  ].join("\n");
+  return {
+    text,
+    diagnostics: {
+      ...baseDiag,
+      decision: "injected_compact",
+      crossedToolBucket: false,
+      priorSegmentCount: priorSegments.length,
+      viewChars: text.length,
+      viewTokens: estimateTextTokens(text),
+      sourceEntryIds: [],
+    },
+  };
   }
 
   const { anchors, slot2EntryId, pinnedBaseIds } = selectSafeAnchorsFromMetrics(
@@ -2033,7 +1886,6 @@ export function buildTurnViewportWithDiagnostics(
   );
   const shownPrior = compactSegments(priorSegments, 5, 2, pinnedBaseIds);
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
-  const openLines = formatOpenItemsLines(ambient?.openItems);
   const allMilestones: CrossedMilestoneInfo[] = m.segments
     .filter((s) => s.isBoundary && m.index.byId.get(s.endEntryId)?.type === "branch_summary")
     .map((s) => ({ ref: formatLine(s.endLine), headline: sanitizeMetricText(s.rawHeadline ?? s.preview, 40) }));
@@ -2057,9 +1909,7 @@ export function buildTurnViewportWithDiagnostics(
     `prior context (~${fmtK(priorTotalTokens)} tokens):`,
     ...shownPrior.map((s) => formatSegmentLine(s)),
     `current ask: L${lastSeg.startLine} "${lastSeg.preview}"`,
-    ...openLines,
     ...anchorLines,
-    ...hintLines,
     ...(footer ? [footer] : []),
     `</acm_view>`,
   ];
@@ -2080,17 +1930,14 @@ export function buildTurnViewportWithDiagnostics(
       compactedSegmentCount: shownPrior.length,
       ...(anchors.length > 0 ? { selectedAnchorRefs: anchors.map((a) => a.ref) } : {}),
       slot2EntryId,
-      openItemCount: ambient?.openItems?.length ?? 0,
       viewChars: text.length,
       viewTokens: estimateTextTokens(text),
-      sourceEntryIds: collectViewportSourceEntryIds(m.index, {
+      sourceEntryIds: collectViewportSourceEntryIds({
         segments: [...shownPrior, lastSeg],
-        openItems: ambient?.openItems,
         anchors,
         milestoneIds: m.segments
           .filter((s) => s.isBoundary && m.index.byId.get(s.endEntryId)?.type === "branch_summary")
           .map((s) => s.endEntryId),
-        archiveHints,
       }),
     },
   };
@@ -2102,7 +1949,6 @@ export function buildTurnViewport(
   sessionId: string,
   contextWindow: number,
   cfg: TelemetryConfig = DEFAULT_TELEMETRY_CONFIG,
-  archiveHints?: readonly ArchiveHint[],
   systemProjection?: EffectiveSystemProjection,
   ambient?: ViewportAmbientContext,
 ): string | null {
@@ -2112,7 +1958,6 @@ export function buildTurnViewport(
     sessionId,
     contextWindow,
     cfg,
-    archiveHints,
     systemProjection,
     ambient,
   ).text;
@@ -2154,7 +1999,6 @@ export interface MidTurnViewportDiagnostics {
   compactedSegmentCount?: number;
   selectedAnchorRefs?: string[];
   slot2EntryId?: string | null;
-  openItemCount?: number;
   viewChars?: number;
   viewTokens?: number;
 }
@@ -2298,7 +2142,6 @@ export function evaluateMidTurnViewportWithDiagnostics(
   );
   const shownPrior = priorSegments.length > 0 ? compactSegments(priorSegments, 4, 2, pinnedBaseIds) : [];
   const priorTotalTokens = priorSegments.reduce((sum, s) => sum + s.scaledTokens, 0);
-  const openLines = formatOpenItemsLines(ambient?.openItems);
   const allMilestones: CrossedMilestoneInfo[] = m.segments
     .filter((s) => s.isBoundary && m.index.byId.get(s.endEntryId)?.type === "branch_summary")
     .map((s) => ({ ref: formatLine(s.endLine), headline: sanitizeMetricText(s.rawHeadline ?? s.preview, 40) }));
@@ -2323,7 +2166,6 @@ export function evaluateMidTurnViewportWithDiagnostics(
   const formattedSteps = formatMidTurnStepLines(m.currentTurnSteps, 3, 3);
   lines.push(`current turn: ${curRange}  ${fmtK(lastSeg.scaledTokens)} (${curBits.join(" · ")})${curLabel}`);
   lines.push(...formattedSteps.lines);
-  lines.push(...openLines);
   lines.push(...anchorLines);
   if (pastRedline) {
     lines.push(
@@ -2336,10 +2178,9 @@ export function evaluateMidTurnViewportWithDiagnostics(
   const text = lines.join("\n");
   const viewTokens = estimateTextTokens(text);
 
-  const sourceEntryIds = collectViewportSourceEntryIds(m.index, {
+  const sourceEntryIds = collectViewportSourceEntryIds({
     segments: [...shownPrior, lastSeg],
     steps: formattedSteps.expandedSteps,
-    openItems: ambient?.openItems,
     anchors,
     milestoneIds: m.segments
       .filter((s) => s.isBoundary && m.index.byId.get(s.endEntryId)?.type === "branch_summary")
@@ -2367,7 +2208,6 @@ export function evaluateMidTurnViewportWithDiagnostics(
       compactedSegmentCount: shownPrior.length,
       ...(anchors.length > 0 ? { selectedAnchorRefs: anchors.map((a) => a.ref) } : {}),
       slot2EntryId,
-      openItemCount: ambient?.openItems?.length ?? 0,
       viewChars: text.length,
       viewTokens,
     },

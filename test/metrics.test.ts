@@ -9,7 +9,6 @@ import {
   AcmMetricsWriter,
   createAcmExtension,
   sanitizeMetricText,
-  type AcmMetricEnvelope,
   type AcmMetricRecord,
 } from "../src/index.js";
 
@@ -177,7 +176,6 @@ function createHarness(opts?: Parameters<typeof createAcmExtension>[0]) {
 function createGraftMetricsHarness() {
   const records: AcmMetricRecord[] = [];
   const h = createHarness({
-    archiveHints: { enabled: false },
     metrics: { enabled: true, sink: (r) => { records.push(r); } },
   });
   const sm = createFakePersistedSession({ persisted: false });
@@ -320,7 +318,6 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
         expect(startRec.phase).toBe("start");
         expect(startRec.configSnapshot?.fogRatio).toBe(0.48);
         expect(startRec.configSnapshot?.redlineRatio).toBe(0.84);
-        expect(startRec.configSnapshot?.archiveHintsThreshold).toBe(0.65);
       }
       expect(startRec.sessionId).toBe("sess-disk-1");
       expect(startRec.sessionFile).toBe(realSessionFile);
@@ -379,54 +376,6 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
       expect(readFileSync(monthlyFile, "utf8")).toBe(bytesBefore);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  test("Redacts and caps classifier errors in preflight and ambient metrics", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "acm-metrics-classifier-"));
-    try {
-      const records: AcmMetricRecord[] = [];
-      const writer = new AcmMetricsWriter({
-        enabled: true,
-        dir,
-        maxErrorChars: 24,
-        sink: (record) => { records.push(record); },
-      });
-      const envelope: AcmMetricEnvelope = {
-        v: ACM_METRICS_SCHEMA_VERSION,
-        ts: "2026-01-15T00:00:00.000Z",
-        monoMs: 1,
-        procId: "p-fixture",
-        acmVersion: ACM_VERSION,
-        sessionId: "s-fixture",
-        sessionFile: null,
-        inT3: false,
-        disableTelemetry: false,
-        entriesCount: 0,
-        leafId: null,
-        leafLine: null,
-      };
-      const errorMessage = `key=sk-fixture-not-a-real-key1234 ${"x".repeat(40)}`;
-      writer.record(envelope, {
-        event: "graft_preflight", outcome: "bad_response", elapsedMs: 5,
-        droppedUserCount: 0, candidateDroppedRefs: [], checkedSameThread: true, forceRoot: false, errorMessage,
-      });
-      writer.record(envelope, {
-        event: "ambient_jev_eval", trigger: "turn_tag", outcome: "bad_response", elapsedMs: 7, errorMessage,
-      });
-      await writer.flush();
-
-      const persisted = readFileSync(join(dir, "events-2026-01.jsonl"), "utf8").trim().split("\n")
-        .map((line) => JSON.parse(line) as AcmMetricRecord);
-      const expected = [
-        ["graft_preflight", "key=[REDACTED] xxxxxxxx…"],
-        ["ambient_jev_eval", "key=[REDACTED] xxxxxxxx…"],
-      ];
-      for (const output of [persisted, records]) {
-        expect(output.map((r) => [r.event, "errorMessage" in r ? r.errorMessage : undefined])).toEqual(expected);
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -565,7 +514,7 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
     }
   });
 
-  test("2. Records full decision/output trail: L1 delivery states, viewports, batchEntryId, graft commit & calibration isolation, full projection anomalies, and host compaction", async () => {
+  test("2. Records full decision/output trail: viewports, batchEntryId, graft commit & calibration isolation, full projection anomalies, and host compaction", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "acm-metrics-full-"));
     const realSessionFile = join(tmpDir, "sess-full.jsonl");
     writeFileSync(realSessionFile, '{"type":"session","version":3,"id":"sess-full"}\n', "utf8");
@@ -578,17 +527,6 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
 
       const sm = createFakePersistedSession({ sessionId: "sess-full", sessionFile: realSessionFile });
       const setup = sm.append({ type: "model_change", provider: "local-openai", modelId: "gemini-4-neon" } as any);
-
-      // Archived branch so L1 classifier sees 1 candidate
-      sm.append({ type: "message", message: { role: "user", content: "Fix payment retry bug in pay.ts" } } as any);
-      sm.append({
-        type: "message",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "Root cause: missing idempotency key in pay.ts." }],
-          usage: { input: 10_000, output: 200, cacheRead: 0, cacheWrite: 0, totalTokens: 10_200 },
-        },
-      } as any);
 
       // Active branch
       sm.leafId = setup.id;
@@ -618,28 +556,14 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
         model: { provider: "local-openai", id: "gemini-4-neon", contextWindow: 100_000 },
         thinkingLevel: "high",
         getContextUsage: () => ({ contextWindow: 100_000, tokens: 35_000, percent: 35 }),
-        modelRegistry: {
-          findOfType: () => ({ id: "jev-latest", provider: "typesafe" }),
-          classify: async () => ({
-            stopReason: "stop",
-            model: "jev-latest",
-            answers: {
-              resumes_archived: { type: "bool", probability: 0.88 },
-              recalls_archived: { type: "bool", probability: 0.42 },
-              repeats_dead_end: { type: "bool", probability: 0.05 },
-            },
-          }),
-        },
       };
 
       const flush = async () => {
         await h.emit("session_shutdown", { reason: "reload" }, ctx);
       };
 
-      // A24: User turn with no archive hints emits cache_miss
       await h.emit("context_with_system", { messages: [{ role: "user", content: "Inspect logs" }] }, ctx);
 
-      // 1. before_agent_start -> prompt_guidance + archive_hints_eval (hit)
       await h.emit(
         "before_agent_start",
         {
@@ -651,7 +575,6 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
         ctx,
       );
 
-      // 2. Append user turn & invoke context -> context_with_system -> archive_hints_delivery + viewport_eval
       sm.append({ type: "message", message: { role: "user", content: "Continue fixing payment retry bug" } } as any);
       await h.emit("turn_start", {}, ctx);
       await h.emit(
@@ -784,20 +707,6 @@ describe("pi-context out-of-band telemetry & reconstruction anchors", () => {
       await flush();
 
       // Assertions after async queue drain
-      const cacheMissDeliv = records.find((r) => r.event === "archive_hints_delivery" && r.status === "cache_miss");
-      expect(cacheMissDeliv).toBeDefined();
-
-      const hintsEv = records.find((r) => r.event === "archive_hints_eval");
-      expect(hintsEv?.event).toBe("archive_hints_eval");
-      if (hintsEv?.event === "archive_hints_eval") {
-        expect(hintsEv.outcome).toBe("hit");
-        expect(hintsEv.boolProbs?.resumes_archived).toBe(0.88);
-        expect(hintsEv.gateScore).toBe(0.88);
-      }
-
-      const deliveredEv = records.find((r) => r.event === "archive_hints_delivery" && r.status === "delivered");
-      expect(deliveredEv?.event === "archive_hints_delivery" ? deliveredEv.evalRunId : null).toBe(hintsEv?.runId);
-
       // A18: batchEntryId on tree, search, and pre-execute rejected acm_read
       const treeMetric = records.find((r) => r.event === "acm_query" && r.tool === "acm_tree");
       expect(treeMetric?.batchEntryId).toBe(aCall.id);

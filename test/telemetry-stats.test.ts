@@ -363,7 +363,6 @@ describe("scripts/telemetry-stats", () => {
         zone: "normal",
         utilizationRatio: 0.25,
         viewTokens: 180,
-        archiveHintsAttached: 0,
         viewText: `<acm_view>${secretText}</acm_view>`,
       }),
     ];
@@ -447,7 +446,6 @@ describe("scripts/telemetry-stats", () => {
         events: { emit: () => {} },
       };
       createAcmExtension({
-        archiveHints: { enabled: false },
         metrics: { enabled: true, dir, sink: (rec) => recorded.push(rec) },
       })(fakePi as any);
 
@@ -760,120 +758,6 @@ describe("scripts/telemetry-stats", () => {
     }
   });
 
-  it("retains SDK auth failures but excludes them from classifier timings (A6)", () => {
-    const home = mkdtempSync(join(tmpdir(), "acm-stats-a6-"));
-    const dir = join(home, "telemetry");
-    const env = { HOME: home, PI_CODING_AGENT_DIR: join(home, "agent"), TMPDIR: home,
-      XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, XDG_DATA_HOME: home, CI: "1" };
-    try {
-      const fixture = spawnSync(process.execPath, ["--no-env-file", "--no-install", "-e", `
-        let networkCalls = 0;
-        globalThis.fetch = () => { networkCalls++; throw new Error("network forbidden in A6 fixture"); };
-        const { equal, deepStrictEqual, ok } = await import("node:assert/strict");
-        const { mkdirSync } = await import("node:fs");
-        const { join } = await import("node:path");
-        const { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager } =
-          await import("@earendil-works/pi-coding-agent");
-        const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
-        const { createAcmExtension } = await import("./src/index.ts");
-        const { loadTelemetryEvents } = await import("./scripts/telemetry-stats.ts");
-        const agentDir = process.env.PI_CODING_AGENT_DIR, cwd = join(process.env.HOME, "work");
-        const sessions = join(process.env.HOME, "sessions"), dir = join(process.env.HOME, "telemetry");
-        for (const path of [agentDir, cwd, sessions, dir]) mkdirSync(path, { recursive: true });
-        const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null,
-          modelsStorePath: join(agentDir, "models-store.json"), allowModelNetwork: false, refreshOnCreate: false });
-        const classifier = new ModelRegistry(modelRuntime).findOfType("classifier", "typesafe", "jev-latest");
-        ok(classifier);
-        equal(await modelRuntime.getAuth(classifier), undefined);
-        const faux = fauxProvider();
-        modelRuntime.registerNativeProvider(faux.provider);
-        faux.setResponses([
-          fauxAssistantMessage("The sample contains two findings."),
-          fauxAssistantMessage(fauxToolCall("acm_graft", { to: "root", headline: "Fixture handoff",
-            payload: "Carry synthetic findings.", forceRoot: true })),
-          fauxAssistantMessage("Handoff complete."),
-          fauxAssistantMessage("Here are the findings."),
-        ]);
-        const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false },
-          cacheWarming: "off", enableAnalytics: false, enableInstallTelemetry: false });
-        const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true,
-          noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-          extensionFactories: [createAcmExtension({ metrics: { enabled: true, dir }, ambientJev: { cacheDir: null } })] });
-        await resourceLoader.reload();
-        const { session, extensionsResult } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader,
-          modelRuntime, sessionManager: SessionManager.create(cwd, sessions), model: faux.getModel(), thinkingLevel: "off" });
-        const errors = [...extensionsResult.errors];
-        try {
-          await session.bindExtensions({ onError: (error) => errors.push(error), uiContext: { notify() {} } });
-          await session.prompt("Investigate fixture results and preserve the explanation.");
-          await session.prompt("Fold this synthetic branch into a handoff.");
-          await session.prompt("What was in the earlier discussion?");
-          equal(faux.getPendingResponseCount(), 0);
-          deepStrictEqual(errors, []);
-        } finally {
-          session.dispose();
-        }
-        for (let i = 0; i < 100; i++) {
-          const { events } = loadTelemetryEvents(dir, null);
-          if (events.some((e) => e.event === "archive_hints_eval" && e.outcome === "bad_response" && e.validCandidates > 0) &&
-              events.some((e) => e.event === "graft_preflight" && e.outcome === "bad_response")) break;
-          if (i === 99) throw new Error("missing SDK auth failure telemetry");
-          await Bun.sleep(10);
-        }
-        equal(networkCalls, 0);
-      `], { cwd: process.cwd(), env, encoding: "utf8", timeout: 5000 });
-      if (fixture.status !== 0) throw new Error(fixture.stderr || String(fixture.error));
-      const cli = (flags: string[]) => {
-        const result = spawnSync(process.execPath, ["--no-env-file", "--no-install", "scripts/telemetry-stats.ts", "--all", "--dir", dir, ...flags],
-          { cwd: process.cwd(), env, encoding: "utf8", timeout: 5000 });
-        if (result.status !== 0) throw new Error(result.stderr || String(result.error));
-        return result.stdout;
-      };
-      const { archiveHints, graftPreflight } = JSON.parse(cli(["--json"])) as ReturnType<typeof summarizeAcmTelemetry>;
-      expect(archiveHints.candidateWaitCount).toBe(0);
-      expect(graftPreflight.classifierResultElapsedMs).toBeNull();
-      expect(archiveHints).toMatchObject({ evalTotal: 3, elapsedMs: { count: 3 }, classifierAuthMissingCount: 1 });
-      expect(archiveHints.byOutcome.some(([outcome, count]) => outcome === "bad_response" && count === 1)).toBe(true);
-      expect(graftPreflight).toMatchObject({ byOutcome: [["bad_response", 1]], elapsedMs: { count: 1 }, classifierAuthMissingCount: 1 });
-      expect(cli([]).match(/classifier auth missing=1/g)).toHaveLength(2);
-    } finally {
-      rmSync(home, { recursive: true, force: true });
-    }
-  }, 15000);
-  it("distinguishes archive waits, synchronous preflight, and background work", () => {
-    const hint = (outcome: Extract<AcmMetricEvent, { event: "archive_hints_eval" }>["outcome"],
-      elapsedMs: number, validCandidates?: number) => makeRecord({ event: "archive_hints_eval", outcome,
-        elapsedMs, leafIdBeforeUser: null, promptChars: 10, selectedHints: [],
-        ...(validCandidates !== undefined ? { validCandidates } : {}) });
-    const preflight = (outcome: Extract<AcmMetricEvent, { event: "graft_preflight" }>["outcome"],
-      elapsedMs: number, forceRoot: boolean, checkedSameThread: boolean, continuesAnchorProb?: number) =>
-      makeRecord({ event: "graft_preflight", outcome, elapsedMs, forceRoot, checkedSameThread,
-        droppedUserCount: 0, candidateDroppedRefs: [],
-        ...(continuesAnchorProb !== undefined ? { continuesAnchorProb } : {}) });
-    const records = [
-      hint("skipped_disabled", 0), hint("cache_hit", 0), hint("budget_empty", 3, 2),
-      hint("hit", 500, 3), hint("timeout", 1000, 3), hint("below_threshold", -1, 2),
-      preflight("allowed", 40, false, true, 0), preflight("no_classifier", 2, false, true),
-      preflight("fast_pass", 0, true, false),
-      makeRecord({ event: "ambient_jev_eval", trigger: "turn_tag", outcome: "tagged", elapsedMs: 300 }),
-    ];
-    const summary = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
-    expect(summary.archiveHints).toMatchObject({ evalTotal: 6, candidateWaitCount: 3,
-      candidateWaitElapsedMs: { count: 2, min: 500, max: 1000 }, elapsedMs: { count: 5 } });
-    expect(summary.graftPreflight).toMatchObject({ total: 3, forceRootCount: 1, sameThreadRequestedCount: 2,
-      sameThreadScoredCount: 1, elapsedMs: { count: 3, min: 0, max: 40 },
-      classifierResultElapsedMs: { count: 1, avg: 40 } });
-    expect(summary.ambientJev).toMatchObject({ total: 1, byOutcome: [["tagged", 1]], elapsedMs: { count: 1, sum: 300 } });
-    const report = formatAcmTelemetryReport(summary);
-    expect(report).toContain("Candidate classifier waits: 3/6");
-    expect(report).toContain("Below threshold: unknown=1");
-    const rejected = { ...hint("below_threshold", 100, 2), belowReason: "evidence" as const };
-    const grouped = summarizeAcmTelemetry([...records, rejected, rejected], { days: null, dir: null, parseErrors: 0 });
-    expect(grouped.archiveHints.belowReasons).toEqual([["evidence", 2], ["unknown", 1]]);
-    expect(report).toContain("waited eval elapsed (n=2)");
-    expect(report).toContain("forceRoot=1/3 | same-thread requested=2/3, scored=1/3");
-    expect(report).toContain("Ambient Jev (background): turn_tag=1 | outcomes: tagged=1 | background elapsed (n=1)");
-  });
   it("splits raw vs post-barrier-adjusted post-graft calibration error and flags legacy unmeasured post-barrier records", () => {
     const records: AcmMetricRecord[] = [
       makeRecord(
@@ -987,51 +871,4 @@ describe("scripts/telemetry-stats", () => {
     expect(rendered).toContain("legacy w/ unmeasured post-barrier=1");
   });
 
-  it("summarizes archive_hints_shadow_eval outcomes and live-miss disagreements", () => {
-    const records: AcmMetricRecord[] = [
-      makeRecord({
-        event: "archive_hints_shadow_eval",
-        promptVersion: "kw-2q-v1",
-        outcome: "would_hit",
-        elapsedMs: 420,
-        evalRunId: "r1",
-        leafIdBeforeUser: "u1",
-        promptChars: 6,
-        liveOutcome: "below_threshold",
-        liveSelectedTips: [],
-        classifierProvider: "typesafe",
-        classifierModel: "azure-decision-1",
-        threshold: 0.7,
-        queryTermCount: 1,
-        matchedRefs: [{ ref: "L526", tip: "L711", matchedTerms: 1 }],
-        scores: { link: 0.92, extra: 0.85 },
-        gateScore: 0.85,
-        wouldSelectRefs: [{ ref: "L526", tip: "L711", score: 0.85 }],
-      }),
-      makeRecord({
-        event: "archive_hints_shadow_eval",
-        promptVersion: "kw-2q-v1",
-        outcome: "no_keyword_match",
-        elapsedMs: 1.5,
-        evalRunId: "r2",
-        leafIdBeforeUser: "u2",
-        promptChars: 2,
-        liveOutcome: "below_threshold",
-        liveSelectedTips: [],
-        classifierProvider: "typesafe",
-        classifierModel: "azure-decision-1",
-        threshold: 0.7,
-        queryTermCount: 0,
-        matchedRefs: [],
-        wouldSelectRefs: [],
-      }),
-    ];
-    const summary = summarizeAcmTelemetry(records, { days: null, dir: null, parseErrors: 0 });
-    expect(summary.archiveHints.shadowTotal).toBe(2);
-    expect(summary.archiveHints.shadowWouldHitCount).toBe(1);
-    expect(summary.archiveHints.shadowDisagreementWithLiveCount).toBe(1);
-    const rendered = formatAcmTelemetryReport(summary);
-    expect(rendered).toContain("Shadow evals (2):");
-    expect(rendered).toContain("would_hit=1, live_missed_disagreements=1");
-  });
 });

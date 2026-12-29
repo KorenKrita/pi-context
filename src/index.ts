@@ -6,7 +6,6 @@ import { Type, type Static } from "typebox";
 import {
   ACM_VIEW_SNAPSHOT_ENTRY_TYPE,
   buildSessionIndex,
-  collectCarriedUserIdsInBlocks,
   collectEffectiveViewSnapshots,
   type AcmViewSnapshotData,
   createBranchIndexView,
@@ -14,10 +13,8 @@ import {
   dialogueText,
   sliceEffectiveBranch,
   estimateEntryTokens,
-  extractNodeText,
   findContainingAssistantBatch,
   findNearestSafeEntry,
-  formatLine,
   getPathToEntry,
   invalidImageSelection,
   isContentBearingEntry,
@@ -67,26 +64,7 @@ import {
   TreeParams,
 } from "./queries.js";
 import {
-  ACM_CUSTOM_RUN_START_ENTRY_TYPE,
-  AmbientJevCoordinator,
-  type AmbientJevConfig,
-} from "./ambient-jev.js";
-import {
-  DEFAULT_ARCHIVE_HINTS_CONFIG,
-  evaluateArchiveHintsShadow,
-  evaluateArchiveHintsWithDiagnostics,
-  isSyntheticUserPrompt,
-  normalizePromptKey,
-  shouldCheckArchive,
-  resolveArchiveHintsShadowConfig,
-  type ArchiveHint,
-  type ArchiveHintsConfig,
-  type ArchiveHintsShadowConfig,
-} from "./archive-hints.js";
-import {
   buildTurnViewportWithDiagnostics,
-  FACTUAL_RECALL_REMINDER,
-  computeEligibleSafeAnchors,
   DEFAULT_TELEMETRY_CONFIG,
   evaluateMidTurnViewportWithDiagnostics,
   resolveCurrentBoundaryId,
@@ -99,18 +77,8 @@ import {
 
 export { ACM_CODEMODE_TOOL_ADAPTERS, ACM_CORE_MARKER, ACM_DAO_GUIDANCE } from "./guidance.js";
 export {
-  AmbientJevCoordinator,
-  DEFAULT_AMBIENT_JEV_CONFIG,
-  type AmbientJevConfig,
-  type DepartedBranchIndexEntry,
-  type DepartedBranchStatus,
-  type TurnTagRecord,
-} from "./ambient-jev.js";
-export {
   computeEligibleSafeAnchors,
-  type OpenLedgerItem,
   type SafeAnchorRecommendation,
-  type TurnTagSummary,
   type ViewportAmbientContext,
 } from "./telemetry.js";
 export {
@@ -131,28 +99,6 @@ export {
   type PrepareGraftOptions,
   type ProjectAcmContextDiagnostics,
 } from "./graft.js";
-export {
-  ARCHIVE_HINTS_SHADOW_PROMPT_VERSION,
-  buildActiveBranchSummary,
-  buildArchiveCandidates,
-  DEFAULT_ARCHIVE_HINTS_CONFIG,
-  DEFAULT_ARCHIVE_HINTS_SHADOW_CONFIG,
-  evaluateArchiveHints,
-  evaluateArchiveHintsShadow,
-  evaluateArchiveHintsWithDiagnostics,
-  extractArchiveQueryTerms,
-  findArchiveKeywordMatches,
-  resolveArchiveHintsShadowConfig,
-  selectArchiveHints,
-  type ArchiveCandidate,
-  type ArchiveHint,
-  type ArchiveHintsConfig,
-  type ArchiveHintsShadowConfig,
-  type ArchiveKeywordMatch,
-  type EvaluateArchiveHintsDiagnostics,
-  type EvaluateArchiveHintsShadowInput,
-  type EvaluateArchiveHintsShadowResult,
-} from "./archive-hints.js";
 export {
   buildTurnViewport,
   buildTurnViewportWithDiagnostics,
@@ -184,10 +130,6 @@ export interface AcmExtensionOptions {
   telemetry?: Partial<TelemetryConfig>;
   /** Disable ephemeral <acm_view> injection (e.g. for short-lived subagents). */
   disableTelemetry?: boolean;
-  /** L1 archive terrain reminder configuration (uses Pi's classifier registry). */
-  archiveHints?: ArchiveHintsConfig;
-  /** Background ambient Jev turn tagging, graft preflight gate, and departed-branch indexing config. */
-  ambientJev?: AmbientJevConfig;
   /** Out-of-band JSONL metrics / observability configuration (independent of <acm_view>). */
   metrics?: AcmMetricsConfig;
 }
@@ -270,9 +212,9 @@ interface SessionMetricState {
   runSystemPromptOptions: { hiddenTools?: unknown } | null;
   pendingInputSource: string | null;
   queuedSources: { steer: boolean[]; followUp: boolean[] };
-  runRealUserTriggered: boolean;
   runExtensionUserTriggered: boolean;
   runLeafIdBeforeUser: string | null;
+  anchor?: { boundaryId: string; entryId: string | null };
   runPromptUserId: string | null;
 }
 
@@ -324,7 +266,7 @@ const GraftParams = Type.Object({
   to: Type.String({
     minLength: 1,
     description:
-      'Preferred: "before_current_turn" (mid-turn: keep prior lineage/summary cached and shed this turn) or a safe "L<n>" anchor from <acm_view> / acm.path(). Use "root" for a topic pivot or deliberate clean slate (same-thread calls confirm with forceRoot: true if prompted).',
+      'Preferred: "before_current_turn" (mid-turn: keep prior lineage/summary cached and shed this turn) or a safe "L<n>" anchor from <acm_view> / acm.path(). Use "root" for a topic pivot or deliberate clean slate.',
   }),
   headline: Type.String({
     minLength: 1,
@@ -345,12 +287,6 @@ const GraftParams = Type.Object({
     Type.Boolean({
       description:
         "Keep departed codemode VM top-level bindings alive across the crossing (default false: clears prior bindings; pass true to preserve them).",
-    }),
-  ),
-  forceRoot: Type.Optional(
-    Type.Boolean({
-      description:
-        'Confirm an intentional "root" reset when continuing the same thread despite eligible safe anchors (default false).',
     }),
   ),
 });
@@ -598,19 +534,6 @@ function isHostToolSetUpdateSystemMessage(message: unknown): boolean {
   const hasAdded = Array.isArray(m.toolsAdded) && m.toolsAdded.length > 0;
   const hasRemoved = Array.isArray(m.toolsRemoved) && m.toolsRemoved.length > 0;
   return hasAdded || hasRemoved;
-}
-
-function isHostPreUserSystemPatchMessage(message: unknown): boolean {
-  if (isHostToolSetUpdateSystemMessage(message)) return true;
-  if (!message || typeof message !== "object") return false;
-  const m = message as { role?: unknown; sections?: unknown };
-  if (m.role !== "system") return false;
-  return Boolean(
-    m.sections &&
-      typeof m.sections === "object" &&
-      !Array.isArray(m.sections) &&
-      Object.keys(m.sections as Record<string, unknown>).length > 0,
-  );
 }
 
 function findLastNonCustomMessageIndex(messages: readonly AgentMessage[]): number {
@@ -903,73 +826,6 @@ function appendPostBarrierEntries(
   return stats;
 }
 
-interface CachedArchiveHints {
-  key: string;
-  evalRunId: string | null;
-  leafIdBeforeUser: string | null;
-  normalizedPrompt: string;
-  hints: ArchiveHint[];
-  delivered?: boolean;
-}
-
-const PI_IMAGE_DIMENSION_NOTES_SUFFIX_RE =
-  /(?:\s*\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [0-9.]+ to map to original image\.\])+$/;
-
-function extractUserMessageTextForHintMatch(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  let hasImage = false;
-  for (const part of content) {
-    if (!part || typeof part !== "object") continue;
-    const p = part as { type?: unknown; text?: unknown };
-    if (p.type === "text" && typeof p.text === "string") {
-      parts.push(p.text);
-    } else if (p.type === "image") {
-      hasImage = true;
-    }
-  }
-  const joined = parts.join("\n");
-  return hasImage ? joined.replace(PI_IMAGE_DIMENSION_NOTES_SUFFIX_RE, "") : joined;
-}
-
-/**
- * Returns the parent ID before the trailing user turn, skipping any intervening
- * Pi host `role: "system"` loadout/tool-set update entries inserted between
- * `before_agent_start` and the persisted user message.
- */
-function resolveTrailingUserAnchorMatch(
-  branch: readonly SessionEntry[],
-  sampledLeafId: string | null,
-): { matched: boolean; anchorParentId: string | null } {
-  let userIdx = -1;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const e = branch[i]!;
-    if (e.type === "message" && e.message.role === "user") {
-      userIdx = i;
-      break;
-    }
-  }
-  if (userIdx < 0) return { matched: false, anchorParentId: null };
-  let curParent: string | null = branch[userIdx]!.parentId ?? null;
-  if (curParent === sampledLeafId) {
-    return { matched: true, anchorParentId: curParent };
-  }
-  for (let i = userIdx - 1; i >= 0; i--) {
-    const e = branch[i]!;
-    if (e.id !== curParent) break;
-    if (e.type === "message" && isHostPreUserSystemPatchMessage(e.message)) {
-      curParent = e.parentId ?? null;
-      if (curParent === sampledLeafId) {
-        return { matched: true, anchorParentId: curParent };
-      }
-      continue;
-    }
-    break;
-  }
-  return { matched: false, anchorParentId: curParent };
-}
-
 function resolveLatestAcmGraftId(branch: readonly SessionEntry[]): string | null {
   for (let i = branch.length - 1; i >= 0; i--) {
     const e = branch[i]!;
@@ -1020,12 +876,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     ...opts.telemetry,
   };
   const disableTelemetry = opts.disableTelemetry === true;
-  const { shadow: explicitShadow, ...archiveHintsRest } = opts.archiveHints ?? {};
-  const archiveHintsCfg: Required<Omit<ArchiveHintsConfig, "shadow">> = {
-    ...DEFAULT_ARCHIVE_HINTS_CONFIG,
-    ...archiveHintsRest,
-  };
-  const archiveHintsShadowCfg: Required<ArchiveHintsShadowConfig> = resolveArchiveHintsShadowConfig(explicitShadow);
   const metricsWriter = new AcmMetricsWriter(opts.metrics);
   const procId = createBootProcId();
 
@@ -1034,48 +884,15 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     const pendingGrafts = new WeakMap<object, PendingGraft>();
     const midTurnBaselines = new WeakMap<object, Map<string, MidTurnBaseline>>();
     const stagedMidViews = new WeakMap<object, { staged: StagedMidTurnView; leafId: string | null }>();
-    const archiveHintCache = new WeakMap<object, CachedArchiveHints>();
-    const archiveHintEpoch = new WeakMap<object, number>();
-    const activeShadowControllers = new WeakMap<object, AbortController>();
-    const activeShadowPromises = new WeakMap<object, Promise<void>>();
     const metricStates = new WeakMap<object, SessionMetricState>();
     const queuedExtensionMessages = new WeakSet<object>();
-    const dialogueExtensionIds = (sm: object, index: SessionIndex) => {
-      const ids = new Set(ambientJev.extensionUserIds(sm, index.sessionId));
-      for (const e of index.entries) {
+    const dialogueExtensionIds = (entries: readonly SessionEntry[]) => {
+      const ids = new Set<string>();
+      for (const e of entries) {
         if (e.type === "message" && queuedExtensionMessages.has(e.message)) ids.add(e.id);
       }
       return ids;
     };
-
-    const abortActiveShadow = (smKey: object): void => {
-      const prev = activeShadowControllers.get(smKey);
-      if (prev) {
-        prev.abort();
-        activeShadowControllers.delete(smKey);
-      }
-    };
-
-    const isSessionPersisted = (sm: HostSessionManager): boolean =>
-      typeof sm.isPersisted === "function"
-        ? sm.isPersisted()
-        : Boolean(typeof sm.getSessionFile === "function" ? sm.getSessionFile() : false);
-
-    const ambientJev = new AmbientJevCoordinator(
-      {
-        enabled: opts.ambientJev?.enabled ?? archiveHintsCfg.enabled,
-        provider: opts.ambientJev?.provider ?? archiveHintsCfg.provider,
-        model: opts.ambientJev?.model ?? archiveHintsCfg.model,
-        ...(opts.ambientJev?.timeoutMs !== undefined ? { timeoutMs: opts.ambientJev.timeoutMs } : {}),
-        ...(opts.ambientJev?.cacheDir !== undefined ? { cacheDir: opts.ambientJev.cacheDir } : {}),
-      },
-      (evalCtx, evalSm, diag) => {
-        emitMetric(evalCtx, evalSm as HostSessionManager, {
-          event: "ambient_jev_eval",
-          ...diag,
-        });
-      },
-    );
 
     const buildLiveSystemProjection = (
       ctx: ExtensionContext,
@@ -1115,7 +932,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           runSystemPromptOptions: null,
           pendingInputSource: null,
           queuedSources: { steer: [], followUp: [] },
-          runRealUserTriggered: false,
           runExtensionUserTriggered: false,
           runLeafIdBeforeUser: null,
           runPromptUserId: null,
@@ -1243,12 +1059,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       }
     };
 
-    const bumpArchiveEpoch = (key: object): number => {
-      const next = (archiveHintEpoch.get(key) ?? 0) + 1;
-      archiveHintEpoch.set(key, next);
-      return next;
-    };
-
     pi.registerTool({
       name: "acm_tree",
       label: "ACM Tree",
@@ -1267,13 +1077,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const index = buildHostSessionIndex(sm, entries, activeBranch);
-        const departedMeta = ambientJev.getDepartedBranchMetaMap(
-          sm as object,
-          sm.getSessionId(),
-          isSessionPersisted(sm),
-          index,
-        );
-        const data = buildTreePayload(index, activeBranch, sm.getLeafId(), departedMeta, buildLiveSystemProjection(ctx, state));
+        const data = buildTreePayload(index, activeBranch, sm.getLeafId(), buildLiveSystemProjection(ctx, state));
         const activeEntry = data.branches.find((b) => b.active);
         emitMetric(
           ctx,
@@ -1333,7 +1137,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const activeBranch = sm.getBranch();
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const index = buildHostSessionIndex(sm, entries, activeBranch);
-        index.extensionUserIds = dialogueExtensionIds(sm as object, index);
+        index.extensionUserIds = dialogueExtensionIds(index.entries);
         const projection = params.view === "turns" ? buildLiveSystemProjection(ctx, state) : undefined;
         const res = buildPathPayload(index, activeBranch, params, undefined, projection);
         const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
@@ -1655,7 +1459,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         const batch = findContainingAssistantBatch(activeBranch, toolCallId);
         const preTokens = state.lastViewport?.totalTokens;
         const preserveVm = params.preserveVm === true;
-        const forceRoot = params.forceRoot === true;
         const rawHeadlineChars = typeof params.headline === "string" ? params.headline.trim().length : 0;
 
         if (!batch) {
@@ -1682,7 +1485,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           };
         }
         const index = buildHostSessionIndex(sm, entries, activeBranch);
-        index.extensionUserIds = dialogueExtensionIds(sm as object, index);
+        index.extensionUserIds = dialogueExtensionIds(index.entries);
         const winInfo = resolveContextWindowInfo(ctx);
         const prep = prepareGraft(
           index,
@@ -1702,7 +1505,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           ...(diag?.resolvedTarget !== undefined ? { resolvedTarget: diag.resolvedTarget } : {}),
           ...(diag?.resolvedTargetId !== undefined ? { resolvedTargetId: diag.resolvedTargetId } : {}),
           preserveVm,
-          forceRoot,
           headlineChars: diag?.headlineChars ?? rawHeadlineChars,
           ...(diag?.blockStats ? { blockStats: diag.blockStats } : {}),
           ...(preTokens !== undefined ? { preTokens } : {}),
@@ -1759,95 +1561,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             details: { code: "GRAFT_ALREADY_STAGED" },
           };
         }
-        const persisted = isSessionPersisted(sm);
-        const boundaryId = resolveCurrentBoundaryId(activeBranch);
-        const ambientCtx = {
-          ...ambientJev.getViewportAmbientContext(
-            sm as object,
-            sm.getSessionId(),
-            persisted,
-            index,
-            activeBranch,
-            boundaryId,
-          ),
-          ...(state.runPromptUserId !== null ? { currentPromptUserId: state.runPromptUserId } : {}),
-          ...(isBranchedHostSession(sm) ? { isBranchedSession: true } : {}),
-        };
-        const liveSystemProjection = buildLiveSystemProjection(ctx, state);
-        const anchorEval =
-          winInfo.contextWindow !== undefined && winInfo.contextWindow > 0
-            ? computeEligibleSafeAnchors(
-                activeBranch,
-                entries,
-                sm.getSessionId(),
-                winInfo.contextWindow,
-                ambientCtx,
-                liveSystemProjection,
-                true,
-              )
-            : { anchors: [], totalTokens: 0, overheadTokens: 0, pastRedline: false };
-        const redlineThreshold =
-          winInfo.contextWindow !== undefined && winInfo.contextWindow > 0
-            ? Math.floor(winInfo.contextWindow * telemetryCfg.redlineRatio)
-            : null;
-        const liveHostTokens =
-          typeof winInfo.hostUsageTokens === "number" &&
-          Number.isFinite(winInfo.hostUsageTokens) &&
-          winInfo.hostUsageTokens >= 0
-            ? winInfo.hostUsageTokens
-            : null;
-        const effectivePreflightTokens =
-          liveHostTokens !== null ? liveHostTokens : Math.max(anchorEval.totalTokens, preTokens ?? 0);
-        const pastRedline = redlineThreshold !== null && effectivePreflightTokens >= redlineThreshold;
-
-        const preflight = await ambientJev.evaluateGraftPreflight({
-          smKey: sm as object,
-          ctx,
-          sessionId: sm.getSessionId(),
-          persisted,
-          index,
-          activeBranch,
-          prepared: prep.prepared,
-          targetKind: diag?.targetKind ?? "unknown",
-          forceRoot,
-          eligibleAnchors: anchorEval.anchors,
-          pastRedline,
-          disableTelemetry,
-        });
-        emitMetric(
-          ctx,
-          sm,
-          {
-            event: "graft_preflight",
-            rawTo: diag?.rawTo ?? params.to,
-            ...(diag?.resolvedTarget !== undefined ? { resolvedTarget: diag.resolvedTarget } : {}),
-            ...preflight.diagnostics,
-          },
-          { entries, index, toolCallId, batchEntryId: batch.entryId, windowInfo: winInfo },
-        );
-        if (!preflight.allowed) {
-          const rejectCode = preflight.code ?? "GRAFT_PREFLIGHT_REJECTED";
-          const rejectMsg = preflight.message ?? "Graft rejected by preflight check.";
-          emitMetric(
-            ctx,
-            sm,
-            {
-              event: "acm_graft_attempt",
-              stage: "preflight_rejected",
-              ok: false,
-              errorCode: rejectCode,
-              errorMessage: rejectMsg,
-              ...commonAttemptFields,
-            },
-            { entries, index, toolCallId, batchEntryId: batch.entryId, windowInfo: winInfo },
-          );
-          return {
-            content: [{ type: "text" as const, text: `acm_graft refused (${rejectCode}): ${rejectMsg}` }],
-            isError: true,
-            details: { code: rejectCode },
-          };
-        }
-
         pendingGrafts.set(sm as object, {
           batchEntryId: batch.entryId,
           toolCallId,
@@ -1999,7 +1712,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return sysResult;
       const smKey = sm as object;
-      abortActiveShadow(smKey);
       const state = getMetricState(smKey);
       const inputSource = state.pendingInputSource;
       state.pendingInputSource = null;
@@ -2021,235 +1733,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       });
 
       const leafIdBeforeUser = sm.getLeafId();
-      if (ev.messageType === "custom" && typeof sm.appendCustomEntry === "function") {
-        sm.appendCustomEntry(ACM_CUSTOM_RUN_START_ENTRY_TYPE);
-      }
-      const rawPrompt = typeof ev.prompt === "string" ? ev.prompt : "";
-      const isRealHumanUserTrigger =
-        ev.messageType === "user" &&
-        inputSource !== "extension" &&
-        !isSyntheticUserPrompt(rawPrompt) &&
-        normalizePromptKey(rawPrompt).length > 0;
-      state.runRealUserTriggered = isRealHumanUserTrigger;
       state.runExtensionUserTriggered = ev.messageType === "user" && inputSource === "extension";
       state.runLeafIdBeforeUser = leafIdBeforeUser;
       state.runPromptUserId = null;
-      const persisted = isSessionPersisted(sm);
-      void ambientJev.hydrateIfPersisted(smKey, sm.getSessionId(), persisted);
-
-      if (disableTelemetry || !archiveHintsCfg.enabled) {
-        bumpArchiveEpoch(smKey);
-        archiveHintCache.delete(smKey);
-        emitMetric(ctx, sm, {
-          event: "archive_hints_eval",
-          outcome: "skipped_disabled",
-          elapsedMs: 0,
-          leafIdBeforeUser,
-          promptChars: rawPrompt.length,
-          selectedHints: [],
-        });
-        return sysResult;
-      }
-
-      if (ev.messageType !== "user") {
-        bumpArchiveEpoch(smKey);
-        archiveHintCache.delete(smKey);
-        emitMetric(ctx, sm, {
-          event: "archive_hints_eval",
-          outcome: "skipped_non_user",
-          elapsedMs: 0,
-          leafIdBeforeUser,
-          promptChars: rawPrompt.length,
-          selectedHints: [],
-        });
-        return sysResult;
-      }
-
-      if (isSyntheticUserPrompt(rawPrompt)) {
-        bumpArchiveEpoch(smKey);
-        archiveHintCache.delete(smKey);
-        emitMetric(ctx, sm, {
-          event: "archive_hints_eval",
-          outcome: "skipped_synthetic_user",
-          elapsedMs: 0,
-          leafIdBeforeUser,
-          promptChars: rawPrompt.length,
-          selectedHints: [],
-        });
-        return sysResult;
-      }
-
-      const normalizedPrompt = normalizePromptKey(rawPrompt);
-      const contextualRecall = process.env.PI_ACM_CONTEXTUAL_RECALL === "1";
-      if (!normalizedPrompt || (contextualRecall && !shouldCheckArchive(rawPrompt))) {
-        bumpArchiveEpoch(smKey);
-        archiveHintCache.delete(smKey);
-        emitMetric(ctx, sm, {
-          event: "archive_hints_eval",
-          outcome: normalizedPrompt ? "skipped_no_recall_cue" : "skipped_empty_prompt",
-          elapsedMs: 0,
-          leafIdBeforeUser,
-          promptChars: rawPrompt.length,
-          selectedHints: [],
-        });
-        return sysResult;
-      }
-
-      const cacheKey = `${leafIdBeforeUser ?? "root"}\0${normalizedPrompt}`;
-      const existing = archiveHintCache.get(smKey);
-      if (existing && existing.key === cacheKey) {
-        emitMetric(ctx, sm, {
-          event: "archive_hints_eval",
-          outcome: "cache_hit",
-          elapsedMs: 0,
-          leafIdBeforeUser,
-          promptChars: rawPrompt.length,
-          selectedHints: existing.hints.map((h) => ({
-            tip: h.tip,
-            ...(h.forkTip ? { forkTip: h.forkTip } : {}),
-            score: h.score,
-          })),
-        });
-        return sysResult;
-      }
-
-      const runEpoch = bumpArchiveEpoch(smKey);
-      const preEntries = sm.getEntries();
-      const preBranch = sm.getBranch();
-      const preIndex = buildHostSessionIndex(sm, preEntries, preBranch);
-      const departedBranchMeta = ambientJev.getDepartedBranchMetaMap(smKey, sm.getSessionId(), persisted, preIndex);
-      const extensionUserIds = contextualRecall ? dialogueExtensionIds(smKey, preIndex) : undefined;
-      const { hints, diagnostics } = await evaluateArchiveHintsWithDiagnostics({
-        allEntries: preEntries,
-        activeBranch: preBranch,
-        sessionId: sm.getSessionId(),
-        activeLeafId: leafIdBeforeUser,
-        userPrompt: rawPrompt,
-        ctx,
-        config: archiveHintsCfg,
-        contextualRecall,
-        extensionUserIds,
-        departedBranchMeta,
-      });
-
-      // Only commit cache if no newer run / session_tree / agent_settled intervened and leaf stayed put.
-      const committed = archiveHintEpoch.get(smKey) === runEpoch && sm.getLeafId() === leafIdBeforeUser;
-      if (committed) {
-        archiveHintCache.set(smKey, {
-          key: cacheKey,
-          evalRunId: state.runId,
-          leafIdBeforeUser,
-          normalizedPrompt,
-          hints,
-        });
-      }
-      emitMetric(ctx, sm, {
-        event: "archive_hints_eval",
-        outcome: !committed && diagnostics.outcome === "hit" ? "stale_dropped" : diagnostics.outcome,
-        elapsedMs: diagnostics.elapsedMs,
-        leafIdBeforeUser,
-        promptChars: rawPrompt.length,
-        ...(diagnostics.totalArchivedTips !== undefined ? { totalArchivedTips: diagnostics.totalArchivedTips } : {}),
-        ...(diagnostics.validCandidates !== undefined ? { validCandidates: diagnostics.validCandidates } : {}),
-        ...(diagnostics.redactedOmitted !== undefined ? { redactedOmitted: diagnostics.redactedOmitted } : {}),
-        ...(diagnostics.keptFull !== undefined ? { keptFull: diagnostics.keptFull } : {}),
-        ...(diagnostics.keptCompact !== undefined ? { keptCompact: diagnostics.keptCompact } : {}),
-        ...(diagnostics.droppedByBudget !== undefined ? { droppedByBudget: diagnostics.droppedByBudget } : {}),
-        ...(diagnostics.wireStateChars !== undefined ? { wireStateChars: diagnostics.wireStateChars } : {}),
-        ...(diagnostics.estJevTokens !== undefined ? { estJevTokens: diagnostics.estJevTokens } : {}),
-        ...(diagnostics.keptTips !== undefined ? { keptTips: diagnostics.keptTips } : {}),
-        classifierProvider: diagnostics.classifierProvider,
-        classifierModel: diagnostics.classifierModel,
-        ...(diagnostics.stopReason !== undefined ? { stopReason: diagnostics.stopReason } : {}),
-        ...(diagnostics.classifierAuthMissing ? { classifierAuthMissing: true } : {}),
-        threshold: diagnostics.threshold,
-        ...(diagnostics.boolProbs !== undefined ? { boolProbs: diagnostics.boolProbs } : {}),
-        ...(diagnostics.gateScore !== undefined ? { gateScore: diagnostics.gateScore } : {}),
-        ...(diagnostics.belowReason ? { belowReason: diagnostics.belowReason } : {}),
-        ...(diagnostics.choiceTopK !== undefined ? { choiceTopK: diagnostics.choiceTopK } : {}),
-        selectedHints: hints.map((h) => ({
-          tip: h.tip,
-          ...(h.forkTip ? { forkTip: h.forkTip } : {}),
-          score: h.score,
-        })),
-        ...(diagnostics.errorMessage !== undefined ? { errorMessage: diagnostics.errorMessage } : {}),
-      });
-
-      // Opt-in out-of-band shadow evaluation: deferred off before_agent_start, never injects hints.
-      if (archiveHintsShadowCfg.enabled && metricsWriter.shouldRecord(persisted)) {
-        abortActiveShadow(smKey);
-        const shadowAc = new AbortController();
-        activeShadowControllers.set(smKey, shadowAc);
-        const capturedRunId = state.runId;
-        const capturedLeafId = leafIdBeforeUser;
-        const capturedLiveOutcome = !committed && diagnostics.outcome === "hit" ? "stale_dropped" : diagnostics.outcome;
-        const capturedLiveTips = hints.map((h) => h.tip);
-        const capturedSessionId = sm.getSessionId();
-        const capturedEnvelope = buildEnvelope(ctx, sm, {
-          entries: preEntries,
-          branch: preBranch,
-          index: preIndex,
-          leafId: capturedLeafId,
-        });
-        const shadowPromise = new Promise<void>((resolve) => {
-          setImmediate(() => {
-            void evaluateArchiveHintsShadow({
-              allEntries: preEntries,
-              activeBranch: preBranch,
-              sessionId: capturedSessionId,
-              activeLeafId: capturedLeafId,
-              userPrompt: rawPrompt,
-              ctx,
-              config: archiveHintsShadowCfg,
-              maxCandidates: archiveHintsCfg.maxCandidates,
-              signal: shadowAc.signal,
-            })
-              .then((res) => {
-                if (activeShadowControllers.get(smKey) === shadowAc) {
-                  activeShadowControllers.delete(smKey);
-                }
-                if (res.outcome === "no_candidates") return;
-                metricsWriter.record(
-                  {
-                    ...capturedEnvelope,
-                    ts: new Date().toISOString(),
-                    monoMs: Math.round(performance.now() * 100) / 100,
-                  },
-                  {
-                    event: "archive_hints_shadow_eval",
-                    promptVersion: res.promptVersion,
-                    outcome: res.outcome,
-                    elapsedMs: res.elapsedMs,
-                    evalRunId: capturedRunId ?? "",
-                    leafIdBeforeUser: capturedLeafId,
-                    promptChars: rawPrompt.length,
-                    liveOutcome: capturedLiveOutcome,
-                    liveSelectedTips: capturedLiveTips,
-                    classifierProvider: res.classifierProvider,
-                    classifierModel: res.classifierModel,
-                    threshold: res.threshold,
-                    queryTermCount: res.queryTermCount,
-                    matchedRefs: res.matchedRefs,
-                    ...(res.scores ? { scores: res.scores } : {}),
-                    ...(res.gateScore !== undefined ? { gateScore: res.gateScore } : {}),
-                    wouldSelectRefs: res.wouldSelectRefs,
-                    ...(res.stopReason !== undefined ? { stopReason: res.stopReason } : {}),
-                    ...(res.classifierAuthMissing ? { classifierAuthMissing: true } : {}),
-                    ...(res.errorMessage !== undefined ? { errorMessage: res.errorMessage } : {}),
-                  },
-                );
-              })
-              .catch(() => {
-                if (activeShadowControllers.get(smKey) === shadowAc) {
-                  activeShadowControllers.delete(smKey);
-                }
-              })
-              .finally(resolve);
-          });
-        });
-        activeShadowPromises.set(smKey, shadowPromise);
-      }
-
       return sysResult;
     });
 
@@ -2275,7 +1761,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           }
         }
       } else {
-        // Cancel pending shadow if followUp or steering delivered a new user message within the same run.
         let latestUserId: string | null = null;
         for (let i = branch.length - 1; i >= 0; i--) {
           const e = branch[i]!;
@@ -2285,7 +1770,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           }
         }
         if (latestUserId !== null && latestUserId !== state.runPromptUserId) {
-          abortActiveShadow(sm as object);
           state.runPromptUserId = latestUserId;
         }
       }
@@ -2296,7 +1780,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         for (let i = afterIdx + 1; i < branch.length; i++) {
           const e = branch[i]!;
           if (e.type === "message" && e.message.role === "user") {
-            ambientJev.markExtensionUserEntry(sm as object, sessionId, isSessionPersisted(sm), e.id);
+            queuedExtensionMessages.add(e.message);
             state.runExtensionUserTriggered = false;
             break;
           }
@@ -2312,7 +1796,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         branch,
         allEntries,
         sessionId,
-        ambientJev.extensionUserIds(sm as object, sessionId),
+        dialogueExtensionIds(allEntries),
       );
       if (projDiag.missingRefs.length > 0) {
         const anomalyKey = `${sm.getLeafId() ?? "root"}::${projDiag.missingRefs
@@ -2346,7 +1830,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             route: "skipped_disabled",
             decision: "suppressed",
             suppressReason: "disabled",
-            archiveHintsAttached: 0,
           },
           { entries: allEntries, windowInfo: winInfo },
         );
@@ -2377,7 +1860,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             route: "skipped_role",
             decision: "suppressed",
             suppressReason: "role",
-            archiveHintsAttached: 0,
           },
           { entries: allEntries, windowInfo: winInfo },
         );
@@ -2391,31 +1873,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           : isHostToolSetUpdateSystemMessage(messages[lastNonCustomIdx])
             ? findTrailingMidTurnToolResultIndex(messages, lastNonCustomIdx - 1)
             : -1;
-      let factualContinuation = false;
-      if (lastRole !== "user") {
-        const pendingCached = archiveHintCache.get(sm as object);
-        if (midToolIdx >= 0 && pendingCached?.delivered && pendingCached.hints.some(h => h.factualRecall) &&
-            resolveTrailingUserAnchorMatch(branch, pendingCached.leafIdBeforeUser).matched) {
-          factualContinuation = true;
-        } else if (pendingCached) {
-          archiveHintCache.delete(sm as object);
-          if (!pendingCached.delivered && pendingCached.hints.length > 0) {
-            emitMetric(
-              ctx,
-              sm,
-              {
-                event: "archive_hints_delivery",
-                status: "dropped_non_user_tail",
-                ...(pendingCached.evalRunId ? { evalRunId: pendingCached.evalRunId } : {}),
-                cachedLeafId: pendingCached.leafIdBeforeUser,
-                hintCount: pendingCached.hints.length,
-                tips: pendingCached.hints.map((h) => h.tip),
-              },
-              { entries: allEntries, branch, windowInfo: winInfo },
-            );
-          }
-        }
-      }
       if (lastRole !== "user" && midToolIdx < 0) {
         stagedMidViews.delete(sm as object);
         emitMetric(
@@ -2427,7 +1884,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             decision: "suppressed",
             suppressReason: "role",
             ...(lastRoleStr ? { lastNonCustomRole: lastRoleStr } : {}),
-            archiveHintsAttached: 0,
           },
           { entries: allEntries, branch, windowInfo: winInfo },
         );
@@ -2446,7 +1902,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             decision: "suppressed",
             suppressReason: "reentry",
             ...(lastRoleStr ? { lastNonCustomRole: lastRoleStr } : {}),
-            archiveHintsAttached: 0,
           },
           { entries: allEntries, windowInfo: winInfo },
         );
@@ -2464,96 +1919,33 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             decision: "suppressed",
             suppressReason: "invalid_window",
             ...(lastRoleStr ? { lastNonCustomRole: lastRoleStr } : {}),
-            archiveHintsAttached: 0,
           },
           { entries: allEntries, windowInfo: winInfo },
         );
         return returnBase();
       }
 
+      const viewContext = {
+        projectedMessages: messages,
+        priorSlot2EntryId: state.anchor?.boundaryId === resolveCurrentBoundaryId(branch) ? state.anchor?.entryId ?? null : null,
+        ...(state.runPromptUserId !== null ? { currentPromptUserId: state.runPromptUserId } : {}),
+        ...(isBranchedSession ? { isBranchedSession: true } : {}),
+      };
       if (lastRole === "user") {
         stagedMidViews.delete(sm as object);
         const target = messages[lastNonCustomIdx] as { role: "user"; content: unknown };
-        let matchedHints: ArchiveHint[] | undefined;
-        let matchedCacheRecord: CachedArchiveHints | undefined;
-        let matchedTrailingAnchorParentId: string | null = null;
-        const cached = archiveHintCache.get(sm as object);
-        if (!cached || cached.hints.length === 0) {
-          emitMetric(
-            ctx,
-            sm,
-            {
-              event: "archive_hints_delivery",
-              status: "cache_miss",
-              ...(cached?.evalRunId ? { evalRunId: cached.evalRunId } : {}),
-              ...(cached ? { cachedLeafId: cached.leafIdBeforeUser } : {}),
-              hintCount: 0,
-              tips: [],
-            },
-            { entries: allEntries, branch, windowInfo: winInfo },
-          );
-        } else {
-          const msgNorm = normalizePromptKey(extractUserMessageTextForHintMatch(target.content));
-          const anchorMatch = resolveTrailingUserAnchorMatch(branch, cached.leafIdBeforeUser);
-          const trailingAnchorParentId = anchorMatch.anchorParentId;
-          const leafMatches = anchorMatch.matched || cached.leafIdBeforeUser === sm.getLeafId();
-          const promptMatches = msgNorm === cached.normalizedPrompt;
-          const tips = cached.hints.map((h) => h.tip);
-          if (promptMatches && leafMatches) {
-            matchedHints = cached.hints;
-            matchedCacheRecord = cached;
-            matchedTrailingAnchorParentId = trailingAnchorParentId;
-          } else {
-            emitMetric(
-              ctx,
-              sm,
-              {
-                event: "archive_hints_delivery",
-                status: !promptMatches ? "prompt_mismatch" : "leaf_mismatch",
-                ...(cached.evalRunId ? { evalRunId: cached.evalRunId } : {}),
-                cachedLeafId: cached.leafIdBeforeUser,
-                trailingAnchorParentId,
-                hintCount: cached.hints.length,
-                tips,
-              },
-              { entries: allEntries, branch, windowInfo: winInfo },
-            );
-          }
-        }
         const liveSystemProjection = buildLiveSystemProjection(ctx, state);
-        const persisted = isSessionPersisted(sm);
-        const viewIndex = replayIndex;
-        const viewBoundaryId = resolveCurrentBoundaryId(branch);
-        const ambientCtx = {
-          ...ambientJev.getViewportAmbientContext(
-            sm as object,
-            sessionId,
-            persisted,
-            viewIndex,
-            branch,
-            viewBoundaryId,
-          ),
-          ...(state.runPromptUserId !== null ? { currentPromptUserId: state.runPromptUserId } : {}),
-          ...(isBranchedSession ? { isBranchedSession: true } : {}),
-        };
         const { text: viewText, diagnostics } = buildTurnViewportWithDiagnostics(
           branch,
           allEntries,
           sessionId,
           contextWindow,
           telemetryCfg,
-          matchedHints,
           liveSystemProjection,
-          { ...ambientCtx, projectedMessages: messages },
+          viewContext,
         );
         if (diagnostics.decision === "injected_expanded" && diagnostics.boundaryId) {
-          ambientJev.recordRenderedSlot2(
-            sm as object,
-            sessionId,
-            persisted,
-            diagnostics.boundaryId,
-            diagnostics.slot2EntryId ?? null,
-          );
+          state.anchor = { boundaryId: diagnostics.boundaryId, entryId: diagnostics.slot2EntryId ?? null };
         }
         if (
           diagnostics.totalTokens !== undefined &&
@@ -2585,42 +1977,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               sessionId,
               sourceEntryIds: diagnostics.sourceEntryIds ?? [],
             } satisfies AcmViewSnapshotData);
-          }
-        }
-
-        if (matchedCacheRecord) {
-          const tips = matchedCacheRecord.hints.map((h) => h.tip);
-          if (actuallyInjected) {
-            matchedCacheRecord.delivered = true;
-            emitMetric(
-              ctx,
-              sm,
-              {
-                event: "archive_hints_delivery",
-                status: "delivered",
-                ...(matchedCacheRecord.evalRunId ? { evalRunId: matchedCacheRecord.evalRunId } : {}),
-                cachedLeafId: matchedCacheRecord.leafIdBeforeUser,
-                trailingAnchorParentId: matchedTrailingAnchorParentId,
-                hintCount: matchedCacheRecord.hints.length,
-                tips,
-              },
-              { entries: allEntries, branch, windowInfo: winInfo },
-            );
-          } else {
-            emitMetric(
-              ctx,
-              sm,
-              {
-                event: "archive_hints_delivery",
-                status: "dropped_non_user_tail",
-                ...(matchedCacheRecord.evalRunId ? { evalRunId: matchedCacheRecord.evalRunId } : {}),
-                cachedLeafId: matchedCacheRecord.leafIdBeforeUser,
-                trailingAnchorParentId: matchedTrailingAnchorParentId,
-                hintCount: matchedCacheRecord.hints.length,
-                tips,
-              },
-              { entries: allEntries, branch, windowInfo: winInfo },
-            );
           }
         }
 
@@ -2658,8 +2014,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
               ? { compactedSegmentCount: diagnostics.compactedSegmentCount }
               : {}),
             ...(diagnostics.selectedAnchorRefs ? { selectedAnchorRefs: diagnostics.selectedAnchorRefs } : {}),
-            ...(diagnostics.openItemCount !== undefined ? { openItemCount: diagnostics.openItemCount } : {}),
-            archiveHintsAttached: actuallyInjected ? diagnostics.archiveHintsAttached : 0,
             ...(actuallyInjected && diagnostics.viewChars !== undefined ? { viewChars: diagnostics.viewChars } : {}),
             ...(actuallyInjected && diagnostics.viewTokens !== undefined ? { viewTokens: diagnostics.viewTokens } : {}),
             ...(actuallyInjected && viewText ? { viewText } : {}),
@@ -2681,21 +2035,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       // <acm_view> text block (cross-protocol safe on Anthropic, Bedrock, Gemini, and OpenAI).
       const sessionBaselines = midTurnBaselines.get(sm as object);
       const liveSystemProjection = buildLiveSystemProjection(ctx, state);
-      const persisted = isSessionPersisted(sm);
-      const midIndex = replayIndex;
-      const midBoundaryId = resolveCurrentBoundaryId(branch);
-      const midAmbientCtx = {
-        ...ambientJev.getViewportAmbientContext(
-          sm as object,
-          sessionId,
-          persisted,
-          midIndex,
-          branch,
-          midBoundaryId,
-        ),
-        ...(state.runPromptUserId !== null ? { currentPromptUserId: state.runPromptUserId } : {}),
-        ...(isBranchedSession ? { isBranchedSession: true } : {}),
-      };
       const { result: midView, diagnostics } = evaluateMidTurnViewportWithDiagnostics(
         branch,
         allEntries,
@@ -2704,16 +2043,10 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         sessionBaselines,
         telemetryCfg,
         liveSystemProjection,
-        { ...midAmbientCtx, projectedMessages: messages },
+        viewContext,
       );
       if (diagnostics.decision === "injected_expanded" && diagnostics.boundaryId) {
-        ambientJev.recordRenderedSlot2(
-          sm as object,
-          sessionId,
-          persisted,
-          diagnostics.boundaryId,
-          diagnostics.slot2EntryId ?? null,
-        );
+        state.anchor = { boundaryId: diagnostics.boundaryId, entryId: diagnostics.slot2EntryId ?? null };
       }
       if (
         diagnostics.totalTokens !== undefined &&
@@ -2768,8 +2101,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
             ? { compactedSegmentCount: diagnostics.compactedSegmentCount }
             : {}),
           ...(diagnostics.selectedAnchorRefs ? { selectedAnchorRefs: diagnostics.selectedAnchorRefs } : {}),
-          ...(diagnostics.openItemCount !== undefined ? { openItemCount: diagnostics.openItemCount } : {}),
-          archiveHintsAttached: 0,
           ...(diagnostics.viewChars !== undefined ? { viewChars: diagnostics.viewChars } : {}),
           ...(diagnostics.viewTokens !== undefined ? { viewTokens: diagnostics.viewTokens } : {}),
           ...(midView?.text ? { viewText: midView.text } : {}),
@@ -2780,10 +2111,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           windowInfo: winInfo,
         },
       );
-
-      const toolView = factualContinuation
-        ? (midView?.text ?? "<acm_view>\n</acm_view>").replace("\n</acm_view>", `\n${FACTUAL_RECALL_REMINDER}\n</acm_view>`)
-        : midView?.text;
+      const toolView = midView?.text;
       if (!toolView) {
         stagedMidViews.delete(sm as object);
         return returnBase();
@@ -2923,7 +2251,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           let index = buildHostSessionIndex(sm, entries, activeBranch);
           let boundaryBlocksGraft = false;
           if (boundaryDrafts.length > 0) {
-            index.extensionUserIds = ambientJev.extensionUserIds(sm as object, index.sessionId);
+            index.extensionUserIds = dialogueExtensionIds(index.entries);
             const exposedIds = collectGraftExposedIds(index, pending.prepared.targetId, pending.prepared.blocks);
             const canFlushAll = boundaryDrafts.every((d) => {
               if (d.type === "context_edit") {
@@ -3062,44 +2390,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
                 batchEntryId: pending.batchEntryId,
               },
             );
-
-            // Cancel stale background jobs from the departed branch and index the departed branch asynchronously.
-            const persisted = isSessionPersisted(sm);
-            abortActiveShadow(sm as object);
-            ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
-            if (!disableTelemetry && preCommitLeafId) {
-              const targetRawPath = pending.prepared.targetId
-                ? getPathToEntry(preCommitIndex.byId, pending.prepared.targetId)
-                : [];
-              const targetView = createBranchIndexView(preCommitIndex, targetRawPath);
-              const synthesis: string[] = [];
-              const carried = new Map<string, Set<string>>();
-              collectCarriedUserIdsInBlocks(targetView, pending.prepared.blocks, (entry, view) => {
-                const line = view.lineById.get(entry.id);
-                const txt = extractNodeText(entry, view.replacements).trim();
-                if (line === undefined || !txt || isSyntheticUserPrompt(txt)) return;
-                const ref = formatLine(line);
-                const versions = carried.get(ref) ?? new Set<string>();
-                versions.add(txt);
-                carried.set(ref, versions);
-              }, synthesis);
-              const graftCarriedUserRefs = [...carried].flatMap(([ref, versions]) =>
-                [...versions].map(preview => ({ ref, preview })));
-              const synthesisOnlyText = synthesis.map(text => text.trim()).filter(Boolean).join("\n\n");
-              ambientJev.scheduleDepartedBranchIndexing({
-                smKey: sm as object,
-                sm,
-                ctx,
-                sessionId: sm.getSessionId(),
-                persisted,
-                allEntries: postCommitEntries,
-                departedTipId: preCommitLeafId,
-                forkAncestorId: pending.prepared.targetId,
-                headline: pending.prepared.headline,
-                ...(synthesisOnlyText ? { graftCarriedSummary: synthesisOnlyText } : {}),
-                ...(graftCarriedUserRefs.length > 0 ? { graftCarriedUserRefs } : {}),
-              });
-            }
           }
         }
       }
@@ -3167,10 +2457,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         }
       }
 
-      // Pi retries and tool continuations reuse the prompt without another before_agent_start.
-      if (aborted || graftCommitted || (event.outcome !== "error" && !event.toolResults.length)) {
-        archiveHintCache.delete(sm as object);
-      }
       state.turnTools = [];
       if (graftCommitted) return consumedBoundaryDrafts ? { entries: [] } : undefined;
       return undefined;
@@ -3223,8 +2509,6 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       const key = sm as object;
       flushAbandonedStaging(cleanupEvent, ctx, sm);
       midTurnBaselines.delete(key);
-      bumpArchiveEpoch(key);
-      archiveHintCache.delete(key);
       const state = metricStates.get(key);
       if (state) {
         state.runId = null;
@@ -3237,11 +2521,11 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
         state.pendingInputSource = null;
         state.queuedSources.steer.length = 0;
         state.queuedSources.followUp.length = 0;
-        state.runRealUserTriggered = false;
         state.runLeafIdBeforeUser = null;
         state.runPromptUserId = null;
         state.lastCommittedGraft = null;
         if (cleanupEvent === "session_start" || cleanupEvent === "session_tree") {
+          delete state.anchor;
           state.lastViewport = null;
         }
       }
@@ -3252,34 +2536,13 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       if (!sm) return;
       flushAbandonedStaging("agent_end", ctx, sm);
     });
-    pi.on("agent_settled", (event, ctx) => {
-      const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
-      const prevState = sm ? metricStates.get(sm as object) : undefined;
-      const wasRealUserTriggered = prevState?.runRealUserTriggered === true;
-      const afterEntryId = prevState?.runLeafIdBeforeUser ?? null;
+    pi.on("agent_settled", (_event, ctx) => {
       clearPendingState("agent_settled", ctx);
-      if (!sm || disableTelemetry) return;
-      const aborted = Boolean((event as { aborted?: unknown } | undefined)?.aborted);
-      if (aborted || !wasRealUserTriggered) return;
-      ambientJev.scheduleTurnTagging({
-        smKey: sm as object,
-        sm,
-        ctx,
-        sessionId: sm.getSessionId(),
-        persisted: isSessionPersisted(sm),
-        allEntries: sm.getEntries(),
-        activeBranch: sm.getBranch(),
-        skipCurrentOpenTurn: false,
-        afterEntryId,
-      });
     });
     pi.on("session_start", (event, ctx) => {
       clearPendingState("session_start", ctx);
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return;
-      const persisted = isSessionPersisted(sm);
-      ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
-      void ambientJev.hydrateIfPersisted(sm as object, sm.getSessionId(), persisted);
       const ev = event as { reason?: unknown };
       emitMetric(ctx, sm, {
         event: "session_lifecycle",
@@ -3293,54 +2556,14 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
           maxStepTokens: telemetryCfg.maxStepTokens,
           minMidTurnSteps: resolveMidTurnStepBounds(telemetryCfg).minSteps,
           maxMidTurnSteps: resolveMidTurnStepBounds(telemetryCfg).maxSteps,
-          archiveHintsEnabled: archiveHintsCfg.enabled,
-          archiveHintsProvider: archiveHintsCfg.provider,
-          archiveHintsModel: archiveHintsCfg.model,
-          archiveHintsThreshold: archiveHintsCfg.threshold,
-          archiveHintsTimeoutMs: archiveHintsCfg.timeoutMs,
-          archiveHintsMaxHints: archiveHintsCfg.maxHints,
-          archiveHintsMaxCandidates: archiveHintsCfg.maxCandidates,
         },
       });
     });
     pi.on("session_tree", (event, ctx) => {
-      const treeSm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
-      if (treeSm) abortActiveShadow(treeSm as object);
       clearPendingState("session_tree", ctx);
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (!sm) return;
       const ev = event as { oldLeafId?: string | null; newLeafId?: string | null; fromExtension?: boolean };
-      const persisted = isSessionPersisted(sm);
-      const entries = sm.getEntries();
-      const idx = buildHostSessionIndex(sm, entries);
-      const newPathIds = ev.newLeafId ? new Set(getPathToEntry(idx.byId, ev.newLeafId).map((e) => e.id)) : new Set<string>();
-      const departedOldLeaf = Boolean(ev.oldLeafId && ev.oldLeafId !== ev.newLeafId && !newPathIds.has(ev.oldLeafId));
-      if (departedOldLeaf) {
-        ambientJev.cancelInFlight(sm as object, sm.getSessionId(), persisted);
-      }
-      if (!disableTelemetry && departedOldLeaf && ev.oldLeafId) {
-        {
-          // Find fork ancestor shared with newLeafId (if any) so indexing focuses on exclusive departed work.
-          const oldPath = getPathToEntry(idx.byId, ev.oldLeafId);
-          let forkAncestorId: string | null = null;
-          for (let i = oldPath.length - 1; i >= 0; i--) {
-            if (newPathIds.has(oldPath[i]!.id)) {
-              forkAncestorId = oldPath[i]!.id;
-              break;
-            }
-          }
-          ambientJev.scheduleDepartedBranchIndexing({
-            smKey: sm as object,
-            sm,
-            ctx,
-            sessionId: sm.getSessionId(),
-            persisted,
-            allEntries: entries,
-            departedTipId: ev.oldLeafId,
-            forkAncestorId,
-          });
-        }
-      }
       emitMetric(ctx, sm, {
         event: "session_lifecycle",
         phase: "tree",
@@ -3363,14 +2586,7 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
     pi.on("session_shutdown", async (event, ctx) => {
       const sm = (ctx as unknown as { sessionManager?: HostSessionManager } | undefined)?.sessionManager;
       if (sm) {
-        abortActiveShadow(sm as object);
         clearPendingState("session_shutdown", ctx);
-        const pendingShadow = activeShadowPromises.get(sm as object);
-        if (pendingShadow) {
-          activeShadowPromises.delete(sm as object);
-          await pendingShadow.catch(() => undefined);
-        }
-        await ambientJev.shutdown(sm as object);
         const ev = event as { reason?: string; targetSessionFile?: string };
         emitMetric(ctx, sm, {
           event: "session_lifecycle",

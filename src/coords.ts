@@ -1064,7 +1064,7 @@ const RESTART_CANCELLED_NOTE_RE =
 
 /**
  * Identifies host-synthesized prompts delivered with role/messageType "user" so preview/counting
- * and L1 archive hints skip automated scheduled tasks, subagent callbacks, and auto-resume turns
+ * skip automated scheduled tasks, subagent callbacks, and auto-resume turns
  * without affecting human messages (including <skill ...> invocations, pasted job notices, or
  * human turns preceded by a T3 cancelled-background-work note and `User message:` body).
  */
@@ -1099,22 +1099,11 @@ export function visitVisibleUsers(index: SessionIndex, effective: readonly Sessi
 export function visibleUserText(
   index: SessionIndex,
   effective: readonly SessionEntry[],
-  tagged?: ReadonlyMap<string, { preview: string }>,
 ): Map<string, string> {
   const users = new Map<string, string>();
   visitVisibleUsers(index, effective, (entry, view) => {
     const text = extractNodeText(entry, view.replacements);
-    // A turn tag can disambiguate two live quotes, but never supplies the text itself.
     const prior = users.get(entry.id);
-    const tag = tagged?.get(entry.id);
-    if (prior !== undefined && tag) {
-      const preview = previewText(tag.preview, 72);
-      const matches = previewText(text, 72) === preview;
-      if (matches !== (previewText(prior, 72) === preview)) {
-        if (matches) users.set(entry.id, text);
-        return;
-      }
-    }
     if (prior === undefined || view.replacements.get(entry.id) === index.replacements.get(entry.id)) users.set(entry.id, text);
   });
   return users;
@@ -1139,7 +1128,6 @@ export function collectCarriedUserIdsInGraft(
   out: UserCollector | undefined,
   visited = new Set<string>(),
   dialogue = false,
-  synthesis?: string[],
 ): void {
   if (visited.has(graftEntry.id) || index.hiddenIds.has(graftEntry.id)) return;
   if (graftEntry.type !== "branch_summary" || (dialogue && index.replacements.has(graftEntry.id))) return;
@@ -1148,7 +1136,7 @@ export function collectCarriedUserIdsInGraft(
 
   // Guard cycles on this path only: a sibling can quote the same graft through a different source view.
   visited.add(graftEntry.id);
-  collectCarriedUserIdsInBlocks(index, details.blocks, out, synthesis, visited, dialogue);
+  collectCarriedUserIdsInBlocks(index, details.blocks, out, visited, dialogue);
   visited.delete(graftEntry.id);
 }
 
@@ -1158,7 +1146,6 @@ export function collectCarriedUserIdsInBlocks(
   index: SessionIndex,
   blocks: readonly CarriedBlock[],
   out: UserCollector | undefined,
-  synthesis?: string[],
   visited = new Set<string>(),
   dialogue = false,
 ): void {
@@ -1170,15 +1157,13 @@ export function collectCarriedUserIdsInBlocks(
       if (typeof out === "function") out(target, view);
       else out.add(target.id);
     } else if (target?.type === "branch_summary") {
-      collectCarriedUserIdsInGraft(view, target, out, visited, inDialogue, synthesis);
+      collectCarriedUserIdsInGraft(view, target, out, visited, inDialogue);
     }
   };
 
   for (const block of blocks) {
     if (!block || typeof block !== "object") continue;
-    if (block.kind === "synthesis" && typeof block.text === "string") {
-      synthesis?.push(block.text);
-    } else if (block.kind === "verbatim" && block.ref) {
+    if (block.kind === "verbatim" && block.ref) {
       inspectRef(block.ref, index, dialogue);
     } else if (block.kind === "verbatim_range" && Array.isArray(block.refs)) {
       const view = dialogueSourceView(index, block.source);

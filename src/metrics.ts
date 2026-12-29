@@ -62,12 +62,6 @@ export interface AcmMetricEnvelope {
   contextWindowSource?: "usage" | "model" | "none";
 }
 
-export interface ArchiveHintCandidateMeta {
-  tip: string;
-  forkTip?: string;
-  mode: "full" | "compact";
-}
-
 export interface GraftBlockStats {
   total: number;
   verbatim: number;
@@ -105,13 +99,6 @@ export type AcmMetricEvent =
         maxStepTokens: number;
         minMidTurnSteps: number;
         maxMidTurnSteps: number;
-        archiveHintsEnabled: boolean;
-        archiveHintsProvider: string;
-        archiveHintsModel: string;
-        archiveHintsThreshold: number;
-        archiveHintsTimeoutMs: number;
-        archiveHintsMaxHints: number;
-        archiveHintsMaxCandidates: number;
       };
     }
   | {
@@ -120,98 +107,11 @@ export type AcmMetricEvent =
       messageType?: string;
     }
   | {
-      event: "archive_hints_eval";
-      belowReason?: import("./archive-hints.js").EvaluateArchiveHintsDiagnostics["belowReason"];
-      outcome:
-        | "hit"
-        | "below_threshold"
-        | "no_candidates"
-        | "budget_empty"
-        | "cache_hit"
-        | "skipped_disabled"
-        | "skipped_non_user"
-        | "skipped_synthetic_user"
-        | "skipped_empty_prompt"
-        | "skipped_no_recall_cue"
-        | "no_classifier"
-        | "timeout"
-        | "error"
-        | "bad_response"
-        | "stale_dropped";
-      elapsedMs: number;
-      leafIdBeforeUser: string | null;
-      promptChars: number;
-      totalArchivedTips?: number;
-      validCandidates?: number;
-      redactedOmitted?: number;
-      keptFull?: number;
-      keptCompact?: number;
-      droppedByBudget?: number;
-      wireStateChars?: number;
-      estJevTokens?: number;
-      keptTips?: ArchiveHintCandidateMeta[];
-      classifierProvider?: string;
-      classifierModel?: string;
-      stopReason?: string;
-      classifierAuthMissing?: true;
-      threshold?: number;
-      boolProbs?: {
-        resumes_archived: number;
-        recalls_archived: number;
-        repeats_dead_end: number;
-      };
-      gateScore?: number;
-      choiceTopK?: Array<{ tip: string; prob: number }>;
-      selectedHints: Array<{ tip: string; forkTip?: string; score: number }>;
-      errorMessage?: string;
-    }
-  | {
-      event: "archive_hints_shadow_eval";
-      promptVersion: string;
-      outcome:
-        | "would_hit"
-        | "below_threshold"
-        | "no_keyword_match"
-        | "no_candidates"
-        | "skipped_disabled"
-        | "no_classifier"
-        | "timeout"
-        | "error"
-        | "bad_response"
-        | "aborted";
-      elapsedMs: number;
-      evalRunId: string;
-      leafIdBeforeUser: string | null;
-      promptChars: number;
-      liveOutcome: string;
-      liveSelectedTips: string[];
-      classifierProvider: string;
-      classifierModel: string;
-      threshold: number;
-      queryTermCount: number;
-      matchedRefs: Array<{ ref: string; tip: string; matchedTerms: number }>;
-      scores?: { link: number; extra: number };
-      gateScore?: number;
-      wouldSelectRefs: Array<{ ref: string; tip: string; score: number }>;
-      stopReason?: string;
-      classifierAuthMissing?: true;
-      errorMessage?: string;
-    }
-  | {
-      event: "archive_hints_delivery";
-      status: "delivered" | "cache_miss" | "prompt_mismatch" | "leaf_mismatch" | "dropped_non_user_tail";
-      evalRunId?: string;
-      cachedLeafId?: string | null;
-      trailingAnchorParentId?: string | null;
-      hintCount: number;
-      tips: string[];
-    }
-  | {
       event: "viewport_eval";
       route: "user_turn" | "mid_turn" | "skipped_disabled" | "skipped_role" | "skipped_reentry" | "skipped_no_window";
-      decision: "injected_expanded" | "injected_compact" | "injected_hints_only" | "suppressed";
-      triggerReason?: "redline" | "fog" | "tokens_bucket" | "tokens_delta" | "steps" | "hints_only";
-      suppressReason?: "no_prior_tools_no_hints" | "step_floor" | "no_trigger" | "no_content" | "invalid_window" | "disabled" | "role" | "reentry";
+      decision: "injected_expanded" | "injected_compact" | "suppressed";
+      triggerReason?: "redline" | "fog" | "tokens_bucket" | "tokens_delta" | "steps";
+      suppressReason?: "no_prior_tools" | "step_floor" | "no_trigger" | "no_content" | "invalid_window" | "disabled" | "role" | "reentry";
       lastNonCustomRole?: string;
       totalTokens?: number;
       totalSource?: "actual" | "projected" | "estimated";
@@ -235,8 +135,6 @@ export type AcmMetricEvent =
       priorSegmentCount?: number;
       compactedSegmentCount?: number;
       selectedAnchorRefs?: string[];
-      openItemCount?: number;
-      archiveHintsAttached: number;
       viewChars?: number;
       viewTokens?: number;
       viewText?: string;
@@ -300,7 +198,6 @@ export type AcmMetricEvent =
       resolvedTarget?: string;
       resolvedTargetId?: string | null;
       preserveVm?: boolean;
-      forceRoot?: boolean;
       headlineChars?: number;
       blockStats?: GraftBlockStats;
       preTokens?: number;
@@ -349,63 +246,6 @@ export type AcmMetricEvent =
       departedUserTurns?: number;
       departedTokens?: number;
       departedEntryIds?: string[];
-    }
-  | {
-      event: "ambient_jev_eval";
-      trigger: "turn_tag" | "departed_branch";
-      outcome:
-        | "tagged"
-        | "indexed"
-        | "skipped_disabled"
-        | "skipped_cached"
-        | "skipped_no_target"
-        | "no_classifier"
-        | "timeout"
-        | "error"
-        | "bad_response"
-        | "aborted";
-      elapsedMs: number;
-      targetEntryId?: string;
-      targetRef?: string;
-      estJevTokens?: number;
-      classifierProvider?: string;
-      classifierModel?: string;
-      stopReason?: string;
-      turnOutcome?: "completed" | "partial_ongoing" | "dead_end" | "chat_or_ack";
-      pivotsFromPrev?: boolean;
-      openedKind?: "deferred" | "unaddressed" | "constraint";
-      resolvedCount?: number;
-      branchStatus?: "completed" | "paused_unfinished" | "dead_end_failed";
-      hasOpenAsk?: boolean;
-      errorMessage?: string;
-    }
-  | {
-      event: "graft_preflight";
-      outcome:
-        | "fast_pass"
-        | "allowed"
-        | "blocked_dropped_open"
-        | "blocked_prefer_anchor"
-        | "bypassed_redline"
-        | "skipped_disabled"
-        | "no_classifier"
-        | "timeout"
-        | "error"
-        | "bad_response";
-      elapsedMs: number;
-      rawTo?: string;
-      resolvedTarget?: string;
-      droppedUserCount: number;
-      candidateDroppedRefs: string[];
-      checkedSameThread: boolean;
-      forceRoot: boolean;
-      estJevTokens?: number;
-      droppedHasOpenProb?: number;
-      payloadCoversProb?: number;
-      continuesAnchorProb?: number;
-      recommendedAnchorRef?: string;
-      classifierAuthMissing?: true;
-      errorMessage?: string;
     }
   | {
       event: "context_projection_anomaly";
@@ -544,13 +384,6 @@ export class AcmMetricsWriter {
       case "viewport_eval":
         return ev.viewText !== undefined
           ? { ...ev, viewText: sanitizeMetricText(ev.viewText, this.maxViewChars) }
-          : ev;
-      case "archive_hints_eval":
-      case "archive_hints_shadow_eval":
-      case "graft_preflight":
-      case "ambient_jev_eval":
-        return ev.errorMessage !== undefined
-          ? { ...ev, errorMessage: sanitizeMetricText(ev.errorMessage, this.maxErrorChars) }
           : ev;
       case "acm_query":
         return {

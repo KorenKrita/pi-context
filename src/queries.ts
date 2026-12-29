@@ -25,10 +25,10 @@ import {
   sliceEffectiveBranch,
   type NodeEffectSummary,
   type SessionIndex,
+  collectCarriedUserIdsInGraft,
 } from "./coords.js";
 import {
   buildDepartedHeadlineMaps,
-  collectCarriedUserIdsInGraft,
   extractGraftSummaryPreview,
   extractVisibleToolResultText,
   isGraftOnlyAssistantEntry,
@@ -125,10 +125,6 @@ export const TreeOutputSchema = Type.Object({
       lastGraftTarget: Type.Optional(Type.String()),
       lastGraftOrigin: Type.Optional(Type.String()),
       headline: Type.Optional(Type.String()),
-      status: Type.Optional(
-        Type.Union([Type.Literal("completed"), Type.Literal("paused_unfinished"), Type.Literal("dead_end_failed")]),
-      ),
-      hasOpenAsk: Type.Optional(Type.Boolean()),
       preview: Type.String(),
     }),
   ),
@@ -246,7 +242,6 @@ export function buildTreePayload(
   index: SessionIndex,
   activeBranch: readonly SessionEntry[],
   activeLeafId: string | null,
-  departedBranchMeta?: ReadonlyMap<string, { status?: "completed" | "paused_unfinished" | "dead_end_failed"; hasOpenAsk?: boolean }>,
   systemProjection?: EffectiveSystemProjection,
 ) {
   const activeSet = new Set(activeBranch.map((e) => e.id));
@@ -370,12 +365,6 @@ export function buildTreePayload(
       ...(lastGraftTarget ? { lastGraftTarget } : {}),
       ...(lastGraftOrigin ? { lastGraftOrigin } : {}),
       ...(headline ? { headline } : {}),
-      ...(!activeSet.has(tip.id) && departedBranchMeta?.get(tip.id)?.status
-        ? { status: departedBranchMeta.get(tip.id)!.status }
-        : {}),
-      ...(!activeSet.has(tip.id) && departedBranchMeta?.get(tip.id)?.hasOpenAsk
-        ? { hasOpenAsk: true }
-        : {}),
       preview: tipPreview,
     };
   });
