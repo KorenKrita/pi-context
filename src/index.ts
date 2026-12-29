@@ -314,18 +314,24 @@ function isAcmInjectedMessage(message: unknown): boolean {
   return Boolean(message && typeof message === "object" && (message as Record<string, unknown>)[ACM_VIEW_INJECTED] === true);
 }
 
+const acmViewProjectionCache = new WeakMap<object, { viewText: string; result: unknown }>();
+const replyReminderProjectionCache = new WeakMap<AgentMessage, { reminder: string; result: AgentMessage }>();
+
 function appendAcmViewToMessage<T extends { content?: unknown }>(target: T, viewText: string): T {
+  const cached = acmViewProjectionCache.get(target);
+  if (cached && cached.viewText === viewText) return cached.result as T;
+  let result: T = target;
   if (typeof target.content === "string") {
-    return { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true };
-  }
-  if (Array.isArray(target.content)) {
-    return {
+    result = { ...target, content: `${target.content}\n\n${viewText}`, [ACM_VIEW_INJECTED]: true };
+  } else if (Array.isArray(target.content)) {
+    result = {
       ...target,
       content: [...target.content, { type: "text" as const, text: `\n\n${viewText}` }],
       [ACM_VIEW_INJECTED]: true,
     };
   }
-  return target;
+  if (result !== target) acmViewProjectionCache.set(target, { viewText, result });
+  return result;
 }
 
 function resolveActiveBranchWindow(branch: readonly SessionEntry[]): readonly SessionEntry[] {
@@ -514,14 +520,21 @@ function projectReplyReminders(messages: AgentMessage[], reminder: string): Agen
       const target = messages[lastResult]!;
       if (batches % 12 === 6 && target.role === "toolResult" && !("__acmReplyReminder" in target)) {
         projected ??= messages.slice();
-        const text = `\n\n<shared_context>\n${reminder}\n</shared_context>`;
-        const content = target.content;
-        const updated = {
-          ...target,
-          content: typeof content === "string" ? content + text : [...content, { type: "text" as const, text }],
-          __acmReplyReminder: true,
-        };
-        projected[lastResult] = updated as AgentMessage;
+        const cached = replyReminderProjectionCache.get(target);
+        let updated: AgentMessage;
+        if (cached && cached.reminder === reminder) {
+          updated = cached.result;
+        } else {
+          const text = `\n\n<shared_context>\n${reminder}\n</shared_context>`;
+          const content = target.content;
+          updated = {
+            ...target,
+            content: typeof content === "string" ? content + text : [...content, { type: "text" as const, text }],
+            __acmReplyReminder: true,
+          } as AgentMessage;
+          replyReminderProjectionCache.set(target, { reminder, result: updated });
+        }
+        projected[lastResult] = updated;
       }
       lastResult = -1;
     }

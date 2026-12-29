@@ -5388,10 +5388,44 @@ describe("pi-context (ACM time-tree primitives)", () => {
     sm.branchWithSummary(sm.getLeafId(), "graft", { kind: "acm_graft", blocks: [], collapseSystem: true }, true);
     const messages = buildSessionContext(sm.getEntries(), sm.getLeafId()).messages;
     const projected = projectAcmContext(messages, sm.getBranch(), sm.getEntries(), sm.getSessionId());
+    const projectedAgain = projectAcmContext(messages, sm.getBranch(), sm.getEntries(), sm.getSessionId());
     expect(projected.map(m => m.role)).toEqual(["system", "user", "assistant", "custom"]);
+    expect(projected[0]).toBe(projectedAgain[0]);
     expect(projected[0]).toMatchObject({ sections: { a: "keep" }, toolsAdded: [live] });
     expect(JSON.stringify(projected)).not.toMatch(/retired|OLD|remove/);
     expect(messages.filter(m => m.role === "system")).toHaveLength(2);
+  });
+
+  test("preserves projected message object identity across repeated context_with_system calls for replayed <acm_view> and <shared_context>", async () => {
+    const prevReminder = process.env.PI_ACM_REPLY_REMINDER;
+    process.env.PI_ACM_REPLY_REMINDER = "Keep answers self-contained.";
+    try {
+      const h = createHarness();
+      const sm = createFakeSession("sess-ref-stability");
+      sm.append({ type: "message", message: { role: "user", content: "start" } } as any);
+      for (let s = 1; s <= 6; s++) {
+        sm.append({
+          type: "message",
+          message: { role: "assistant", content: [{ type: "toolCall", id: `tc-${s}`, name: "read", arguments: {} }] },
+        } as any);
+        sm.append({
+          type: "message",
+          message: { role: "toolResult", toolCallId: `tc-${s}`, toolName: "read", isError: false, content: [{ type: "text", text: `res-${s}` }] },
+        } as any);
+      }
+      const msgs = sm.getBranch().filter((e: any) => e.type === "message").map((e: any) => e.message);
+      const r1 = await h.emit("context_with_system", { messages: msgs }, { sessionManager: sm, model: { contextWindow: 1_000_000 } });
+      const r2 = await h.emit("context_with_system", { messages: msgs }, { sessionManager: sm, model: { contextWindow: 1_000_000 } });
+      expect(r1?.messages).toBeDefined();
+      expect(r2?.messages).toBeDefined();
+      // The 6th toolResult receives <shared_context> and must reuse the exact same projected object reference
+      const lastIdx = msgs.length - 1;
+      expect(JSON.stringify(r1!.messages[lastIdx])).toContain("<shared_context>");
+      expect(r1!.messages[lastIdx]).toBe(r2!.messages[lastIdx]);
+    } finally {
+      if (prevReminder === undefined) delete process.env.PI_ACM_REPLY_REMINDER;
+      else process.env.PI_ACM_REPLY_REMINDER = prevReminder;
+    }
   });
 
   test("50. Batch ACM-C regressions (ACM-05/11/12/13/14/17): system token load, native bash errors & absolute search paths, context_with_system graft projection, B->A model switch, compaction segment split, and sections anchor", async () => {

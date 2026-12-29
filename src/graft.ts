@@ -1311,6 +1311,19 @@ interface CachedGraftProjection {
 // Preserves projected custom-message object identity across turns so Pi-Bolt's request-cache
 // Checkpoint can continue past grafted summaries; invalidated by any context_edit or session change.
 const projectedGraftCache = new WeakMap<AgentMessage, CachedGraftProjection>();
+const collapsedSystemCache = new WeakMap<AgentMessage, { systems: readonly AgentMessage[]; head: AgentMessage }>();
+
+function getCachedCollapsedSystem(systems: readonly AgentMessage[]): AgentMessage | undefined {
+  if (systems.length === 0) return undefined;
+  const key = systems[systems.length - 1]!;
+  const cached = collapsedSystemCache.get(key);
+  if (cached && cached.systems.length === systems.length && cached.systems.every((s, i) => s === systems[i])) {
+    return cached.head;
+  }
+  const head = getCurrentSystemMessage(systems as Parameters<typeof getCurrentSystemMessage>[0]) as AgentMessage | undefined;
+  if (head) collapsedSystemCache.set(key, { systems, head });
+  return head;
+}
 
 function computeContextEditStamp(
   allEntries: readonly SessionEntry[],
@@ -1407,7 +1420,7 @@ export function projectAcmContextWithDiagnostics(
     while (end < out.length && (out[end]!.role === "system" || out[end]!.role === "custom")) end++;
     const prefix = out.slice(0, end);
     const systems = prefix.filter((m) => m.role === "system");
-    const head = getCurrentSystemMessage(systems);
+    const head = getCachedCollapsedSystem(systems);
     if (head) out.splice(0, end, head, ...prefix.filter((m) => m.role !== "system"));
   }
   return {
