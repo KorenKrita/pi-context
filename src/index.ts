@@ -1700,9 +1700,9 @@ export function createAcmExtension(opts: AcmExtensionOptions = {}) {
       return { action: "continue" as const };
     });
 
-    // Pi drains steering before follow-ups. The delivered message object is the one
-    // appended to the session, but no longer carries the input event's source.
-    pi.on("message_start", (event, ctx) => {
+    // Pi drains steering before follow-ups. User messages emit message_end right after
+    // message_start before context hooks; using message_end keeps Pi-Bolt's stream fast path active.
+    pi.on("message_end", (event, ctx) => {
       if (event.message.role !== "user") return;
       const state = metricStates.get(ctx.sessionManager);
       if (!state || (state.runPromptUserId === null && state.turnSeq === 1)) return;
