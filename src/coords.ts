@@ -853,14 +853,19 @@ export function collectEffectiveViewSnapshots(
       continue;
     }
 
+    // Older snapshots also persisted classifier suggestions. Drop only that generated block on replay.
+    const viewText = raw.viewText.replace(
+      /^archived branches:\n(?:  L\d+(?: \(fork L\d+\))? ".*"(?: \(dialogue L\d+(?:, L\d+)*\))?\n)+(?:For factual recall, match the exact source, field and scope\. Without direct evidence or an explicit shared rule, do not propose a value, even provisionally; state what to verify\.\n)?/m,
+      "",
+    );
     snapshots.set(raw.targetEntryId, {
       snapshotEntryId: entry.id,
       targetEntryId: raw.targetEntryId,
       targetRole: raw.targetRole,
-      viewText: raw.viewText,
+      viewText,
       ...(snapSessionId !== undefined ? { sessionId: snapSessionId } : {}),
       ...(Array.isArray(raw.sourceEntryIds) ? { sourceEntryIds: raw.sourceEntryIds } : {}),
-      tokens: estimateTextTokens(raw.viewText),
+      tokens: estimateTextTokens(viewText),
     });
   }
   return snapshots;

@@ -380,6 +380,30 @@ describe("pi-context real Pi host integration regressions", () => {
     } finally { await host.dispose(); }
   });
 
+  test("legacy archive hints stay on disk but not in replayed views", async () => {
+    const host = await createRealPiHost({ queue: [{ text: "First" }, { text: "Next" }] });
+    try {
+      await host.session.prompt("Start");
+      const user = host.sm.getBranch().find((e) => e.type === "message" && e.message.role === "user")!;
+      const viewText = [
+        "<acm_view>", "branch: ~81k tokens", "archived branches:",
+        '  L18 (fork L5) "retired hint" (dialogue L6, L8)', '  L23 "another hint"',
+        "For factual recall, match the exact source, field and scope. Without direct evidence or an explicit shared rule, do not propose a value, even provisionally; state what to verify.",
+        "safe anchors:", "  L5  before_current_turn", "</acm_view>",
+      ].join("\n");
+      host.sm.appendCustomEntry("acm:view_snapshot", {
+        targetEntryId: user.id, targetRole: "user", viewText, sessionId: host.sm.getSessionId(), sourceEntryIds: [user.id],
+      });
+      await host.session.prompt("Continue");
+      const sent = JSON.stringify(host.llm.requests.at(-1)?.messages);
+      expect(sent).toContain("branch: ~81k tokens");
+      expect(sent).toContain("L5  before_current_turn");
+      expect(sent).not.toMatch(/archived branches:|retired hint|another hint|For factual recall/);
+      const stored = SessionManager.open(host.sm.getSessionFile()!).getEntries();
+      expect(stored.some((e) => e.type === "custom" && (e.data as { viewText?: string }).viewText === viewText)).toBe(true);
+    } finally { await host.dispose(); }
+  });
+
   test("A16 & A17: hidden declarations, forced system prompt, compaction single-count, and post-usage shrink floor", async () => {
     const BIG = "Document the verification path and invariant.\n".repeat(260);
     const state: {
